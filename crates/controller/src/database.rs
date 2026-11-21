@@ -44,6 +44,8 @@ pub struct DeviceSummary {
     /// Readable name of the user who enrolled the device (their email, else
     /// their preferred username, else their name), when the identity provider
     /// supplied one. Only this derived value is returned, never the raw claims.
+    /// On a device enrolled with an enrollment token, the `enrolled_by_*`
+    /// fields name the user signed in on it, if any.
     pub enrolled_by_name: Option<String>,
     /// Issuer of the enrollment token the device enrolled with, if any.
     pub enrollment_token_issuer: Option<String>,
@@ -474,6 +476,35 @@ impl Database {
                 .zip(token_id)
                 .map(|(issuer, id)| EnrollmentToken { issuer, id }),
         })
+    }
+
+    /// Sets the user signed in on a device that was enrolled with an
+    /// enrollment token, or clears it with `None`.
+    pub async fn set_device_user(
+        &self,
+        device_id: &str,
+        user: Option<&EnrolledUser>,
+    ) -> anyhow::Result<()> {
+        let idp_claims = user
+            .map(|user| serde_json::to_string(&user.idp_claims))
+            .transpose()
+            .context("encode verified IdP claims")?;
+        let updated = sqlx::query(
+            "UPDATE devices
+             SET enrolled_by_issuer = $2, enrolled_by_subject = $3, idp_claims_json = $4
+             WHERE id = $1 AND enrollment_token_issuer IS NOT NULL",
+        )
+        .bind(device_id)
+        .bind(user.map_or("", |user| &user.issuer))
+        .bind(user.map_or("", |user| &user.subject))
+        .bind(idp_claims)
+        .execute(&self.pool)
+        .await
+        .context("update device user")?;
+        if updated.rows_affected() == 0 {
+            anyhow::bail!("device {device_id} was not enrolled with an enrollment token");
+        }
+        Ok(())
     }
 
     pub async fn list_devices(&self) -> anyhow::Result<Vec<DeviceSummary>> {
@@ -1241,6 +1272,55 @@ mod tests {
             detail.device.enrollment_token_id.as_deref(),
             Some("batch-1")
         );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_device_list_tells_a_signed_in_user_from_who_enrolled_the_device() {
+        let (database, path) = test_database("token-user").await;
+        sqlx::query("UPDATE devices SET enrollment_token_issuer = 'operator' WHERE id = 'device'")
+            .execute(database.pool())
+            .await
+            .expect("mark the device as enrolled with a token");
+        let user = crate::oidc::EnrolledUser {
+            issuer: "issuer".to_owned(),
+            subject: "subject-3".to_owned(),
+            idp_claims: serde_json::Map::from_iter([(
+                "email".to_owned(),
+                serde_json::json!("sam@example.com"),
+            )]),
+        };
+        database
+            .set_device_user("device", Some(&user))
+            .await
+            .expect("sign in a user");
+
+        let devices = database.list_devices().await.expect("list devices");
+        assert_eq!(
+            devices[0].enrollment_token_issuer.as_deref(),
+            Some("operator")
+        );
+        assert_eq!(
+            devices[0].enrolled_by_name.as_deref(),
+            Some("sam@example.com")
+        );
+
+        database
+            .set_device_user("device", None)
+            .await
+            .expect("sign the user out");
+        let detail = database
+            .get_device("device")
+            .await
+            .expect("load device")
+            .expect("device exists");
+        assert_eq!(
+            detail.device.enrollment_token_issuer.as_deref(),
+            Some("operator")
+        );
+        assert_eq!(detail.device.enrolled_by_name, None);
 
         drop(database);
         let _ = std::fs::remove_file(path);

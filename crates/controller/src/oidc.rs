@@ -58,17 +58,18 @@ pub struct CompletedEnrollment {
     pub credential: EnrollmentCredential,
 }
 
-/// Why [`OidcProvider::authenticate_enrollment`] refused an enrollment.
+/// Why [`OidcProvider::authenticate_enrollment`] refused an enrollment, or
+/// [`OidcProvider::authenticate_user`] a sign-in (`T` = [`EnrolledUser`]).
 #[derive(Debug)]
-pub struct EnrollmentRejected {
+pub struct EnrollmentRejected<T = CompletedEnrollment> {
     /// The sign-in and a stable reason code for the audit log, once the ID token
     /// was verified. `None` when the attempt failed before that, so nobody
     /// verified can be named.
-    pub verified: Option<(CompletedEnrollment, &'static str)>,
+    pub verified: Option<(T, &'static str)>,
     pub error: anyhow::Error,
 }
 
-impl From<anyhow::Error> for EnrollmentRejected {
+impl<T> From<anyhow::Error> for EnrollmentRejected<T> {
     fn from(error: anyhow::Error) -> Self {
         Self {
             verified: None,
@@ -215,6 +216,29 @@ impl OidcProvider {
         device_key_nonce: &str,
     ) -> Result<CompletedEnrollment, EnrollmentRejected> {
         validate_hostname(&hostname)?;
+        let enrollment = |user| CompletedEnrollment {
+            hostname: hostname.clone(),
+            credential: EnrollmentCredential::User(user),
+        };
+        self.authenticate_user(id_token, access_token, device_key_nonce)
+            .await
+            .map(enrollment)
+            .map_err(|rejected| EnrollmentRejected {
+                verified: rejected
+                    .verified
+                    .map(|(user, reason)| (enrollment(user), reason)),
+                error: rejected.error,
+            })
+    }
+
+    /// Authenticates a user signing in on a device. `device_key_nonce` is
+    /// [`agentdesktop_proto::enrollment_nonce`] of the device's key.
+    pub async fn authenticate_user(
+        &self,
+        id_token: &str,
+        access_token: &str,
+        device_key_nonce: &str,
+    ) -> Result<EnrolledUser, EnrollmentRejected<EnrolledUser>> {
         if id_token.is_empty() || access_token.is_empty() {
             return Err(anyhow::anyhow!("ID token and access token are required").into());
         }
@@ -233,20 +257,17 @@ impl OidcProvider {
         let mut idp_claims = claims.additional;
         idp_claims.insert("sub".to_owned(), claims.sub.clone().into());
         // From here on the ID token is verified, so a refusal can name its user.
-        let verified = CompletedEnrollment {
-            hostname,
-            credential: EnrollmentCredential::User(EnrolledUser {
-                issuer: self.inner.issuer.clone(),
-                subject: claims.sub.clone(),
-                idp_claims: idp_claims.clone(),
-            }),
+        let verified = EnrolledUser {
+            issuer: self.inner.issuer.clone(),
+            subject: claims.sub.clone(),
+            idp_claims: idp_claims.clone(),
         };
         let reject = |reason, error| EnrollmentRejected {
             verified: Some((verified.clone(), reason)),
             error,
         };
         // A browser sign-in carries the nonce the agent derived from the device
-        // key, so only a sign-in made for this key can enroll it. The device
+        // key, so only a sign-in made for this key is accepted for it. The device
         // authorization grant has no nonce; tokens without one are accepted only
         // when the IdP offers that grant, as they were before.
         match claims.nonce.as_deref() {
@@ -254,14 +275,14 @@ impl OidcProvider {
             Some(_) => {
                 return Err(reject(
                     "nonce_mismatch",
-                    anyhow::anyhow!("ID token nonce is not bound to the enrolling device key"),
+                    anyhow::anyhow!("ID token nonce is not bound to the device key"),
                 ));
             }
             None if self.inner.device_authorization_endpoint.is_some() => {}
             None => {
                 return Err(reject(
                     "nonce_missing",
-                    anyhow::anyhow!("ID token has no nonce bound to the enrolling device key"),
+                    anyhow::anyhow!("ID token has no nonce bound to the device key"),
                 ));
             }
         }
@@ -280,13 +301,10 @@ impl OidcProvider {
             idp_claims.insert("nonce".to_owned(), nonce.into());
         }
 
-        Ok(CompletedEnrollment {
-            credential: EnrollmentCredential::User(EnrolledUser {
-                issuer: access_principal.issuer,
-                subject: access_principal.subject,
-                idp_claims,
-            }),
-            ..verified
+        Ok(EnrolledUser {
+            issuer: access_principal.issuer,
+            subject: access_principal.subject,
+            idp_claims,
         })
     }
 
