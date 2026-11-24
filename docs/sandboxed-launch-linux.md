@@ -1,9 +1,10 @@
 # Sandboxed launch on Linux (preview)
 
-`agentdesktop run claude` works on Linux as it does on Windows (see
-**Sandboxed launch** in the README): the daemon starts Claude Code in an OS
-container with the workspace, its own state and little else, no credential
-inside, and the daemon's relay as its only way to the model and to git.
+`agentdesktop run claude` (and `opencode`, `copilot`) works on Linux as it
+does on Windows (see **Sandboxed launch** in the README): the daemon starts
+the program in an OS container with the workspace, its own state and little
+else, no credential inside, and the daemon's relay as its only way to the
+model and to git.
 
 On Linux the container is the **bubblewrap backend of Microsoft's MXC
 executor** (`lxc-exec`). This page covers what a Linux host needs and where
@@ -61,6 +62,15 @@ relay on this host (`lxc-exec --available-backends`). When it cannot,
 carries the executor's reason, for example a missing `slirp4netns` or refused
 user namespaces. `agentdesktop run` then fails with that reason instead of
 starting a weaker box.
+
+## What the box sees of the host
+
+The backend's baseline is the system directories read-only (`/usr`, `/bin`,
+`/lib*`, `/etc`) and nothing of the home directory. The daemon adds the
+workspace and the program's own state read-write, and `/usr/local` and `/opt`
+read-only, so tools an administrator installed there (Node.js, an MCP server,
+a browser for Playwright) work in the box. The box's temp directory is its own
+private `/tmp`, which lives in memory.
 
 ## How the box reaches the relay
 
