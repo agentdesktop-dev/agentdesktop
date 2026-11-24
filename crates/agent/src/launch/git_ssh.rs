@@ -57,6 +57,10 @@ fn is_absolute_windows(path: &str) -> bool {
 /// otherwise, and always off Windows. Stdio is inherited: git talks to ssh
 /// through it.
 pub fn run_if_invoked() -> Option<i32> {
+    #[cfg(unix)]
+    if let Some(code) = connect_if_invoked() {
+        return Some(code);
+    }
     if !cfg!(windows) {
         return None;
     }
@@ -75,6 +79,76 @@ pub fn run_if_invoked() -> Option<i32> {
             }
         },
     )
+}
+
+/// The socket a connector invocation names, or `None` when `args` (the full
+/// argv, program first) is not one: exactly `<program> --box-ssh-connect
+/// <absolute socket path>`.
+#[cfg(unix)]
+pub(crate) fn connect_invocation(args: &[OsString]) -> Option<PathBuf> {
+    match args {
+        [_, flag, socket] if flag == super::BOX_SSH_CONNECT_ARG => {
+            let socket = PathBuf::from(socket);
+            socket.is_absolute().then_some(socket)
+        }
+        _ => None,
+    }
+}
+
+/// Connects standard input and output to a Unix socket when this process was
+/// started as the box's ssh connector (`ProxyCommand` in the generated
+/// `ssh_config`), and returns the exit code; `None` otherwise.
+#[cfg(unix)]
+fn connect_if_invoked() -> Option<i32> {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let socket = connect_invocation(&args)?;
+    let stream = match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(error) => {
+            eprintln!("agentdesktop: cannot connect {}: {error}", socket.display());
+            return Some(255);
+        }
+    };
+    let Ok(mut to_socket) = stream.try_clone() else {
+        return Some(255);
+    };
+    // The raw descriptors, unbuffered: ssh's stream is binary, and the
+    // standard handles buffer by line.
+    // SAFETY: descriptors 0 and 1 are open for the life of the process; the
+    // files are never dropped, so they are never closed.
+    let (mut input, mut output) = unsafe {
+        use std::os::fd::FromRawFd;
+        (
+            std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(0)),
+            std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(1)),
+        )
+    };
+    // Input to the socket on its own thread; the socket's end of stream ends
+    // the process, whatever standard input still holds.
+    std::thread::spawn(move || {
+        let _ = pump(&mut *input, &mut to_socket);
+        let _ = to_socket.shutdown(std::net::Shutdown::Write);
+    });
+    let mut from_socket = stream;
+    Some(if pump(&mut from_socket, &mut *output).is_ok() {
+        0
+    } else {
+        255
+    })
+}
+
+/// Copies `from` to `to` until end of stream, writing each chunk at once.
+#[cfg(unix)]
+fn pump(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => to.write_all(&buffer[..read])?,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -160,5 +234,32 @@ mod tests {
                 "{args:?} is not a launcher call"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_connector_takes_exactly_the_flag_and_an_absolute_socket_path() {
+        let socket = "/home/dev/.local/state/agentdesktop/launches/0123456789abcdef/ssh/leg-0.sock";
+        assert_eq!(
+            connect_invocation(&argv(&["agentdesktop", "--box-ssh-connect", socket])),
+            Some(PathBuf::from(socket))
+        );
+        for other in [
+            vec!["agentdesktop", "--box-ssh-connect"],
+            vec!["agentdesktop", "--box-ssh-connect", "relative.sock"],
+            vec!["agentdesktop", "--box-ssh-connect", socket, "extra"],
+            vec!["agentdesktop", "run", socket],
+        ] {
+            assert_eq!(connect_invocation(&argv(&other)), None, "{other:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pump_passes_binary_data_through_unchanged() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+        let mut out = Vec::new();
+        pump(&mut data.as_slice(), &mut out).unwrap();
+        assert_eq!(out, data);
     }
 }

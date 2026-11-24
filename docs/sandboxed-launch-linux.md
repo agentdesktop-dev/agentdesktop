@@ -86,7 +86,7 @@ tool in the box that tries to reach another site through the proxy fails.
 | Programs | Claude Code, OpenCode, Copilot CLI | Claude Code, OpenCode, Copilot CLI |
 | Network | egress denied by default, host loopback shared; `egress: allow` available | the relay is the only destination; `daemon.containment.egress: allow` is refused |
 | Git over HTTPS through the relay | yes | yes |
-| Git over ssh (`daemon.containment.git.ssh`) | yes | not yet; a launch with ssh hosts configured is refused |
+| Git over ssh (`daemon.containment.git.ssh`) | agent broker on a named pipe, one host-loopback port per host | agent broker and one leg per host on Unix sockets in the launch directory; the same `hosts` and `keys` settings |
 | Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is denied; an empty directory stands at each such path while the launch runs |
 | Configuration files that exist | read-only | read-only |
 | Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
@@ -112,6 +112,19 @@ executable carries no version the daemon could read without running it.
 An absent `.mcp.json`, `opencode.json` or `opencode.jsonc` in the workspace is
 held by an empty file, not a directory: OpenCode and Copilot CLI read those
 files and fail on a directory.
+
+Git over ssh: the box reaches no port but the relay's, so the daemon serves
+ssh on Unix sockets in the launch directory. `SSH_AUTH_SOCK` names the agent
+broker (only listing and signing with the keys in `git.ssh.keys`, as on
+Windows), and the generated `ssh_config` sends each host in `git.ssh.hosts`
+through its socket with `ProxyCommand`; the daemon connects to the host's port
+22. The daemon needs `SSH_AUTH_SOCK` in its own environment (the user's
+agent); without it a launch with ssh hosts fails. Terminal mode stays on with
+ssh hosts, unlike on Windows.
+
+`.git/commondir`: git fails on anything there that is not a valid pointer, so
+an absent one is not denied. If the box creates one, the daemon removes it
+when the launch ends and logs a warning.
 
 Placeholder directories: the bubblewrap backend masks a denied path by
 mounting over it, and for a path that does not exist inside a writable

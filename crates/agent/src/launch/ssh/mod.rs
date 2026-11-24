@@ -26,6 +26,8 @@ use crate::llm_proxy::REVOCATION_POLL;
 use crate::llm_proxy::sessions::SessionRegistry;
 
 pub mod pipe;
+#[cfg(unix)]
+pub(crate) mod unix;
 
 /// Maximum agent message size (framing length): 256 KiB.
 pub const MAX_AGENT_MESSAGE: usize = 256 * 1024;
@@ -783,15 +785,17 @@ pub(crate) async fn serve_leg(
 
 /// Dials `host:22` (connect timeout [`LEG_CONNECT_TIMEOUT`]; failure closes
 /// the client side) and pumps until EOF or revocation.
-async fn serve_leg_connection(
-    client: tokio::net::TcpStream,
+pub(crate) async fn serve_leg_connection<C>(
+    client: C,
     permit: ConnectionPermit,
     host: &str,
     port: u16,
     sessions: &SessionRegistry,
     session_id: &str,
     launch_id: &str,
-) {
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
     let started = tokio::time::Instant::now();
     let upstream = tokio::time::timeout(
         LEG_CONNECT_TIMEOUT,

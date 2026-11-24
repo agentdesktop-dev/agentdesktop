@@ -507,6 +507,9 @@ const POSIX_MASKED_SYSTEM_CONFIG: [(&str, &str); 2] = [
     ("copilot", "/etc/github-copilot"),
 ];
 
+/// The `.git` entry a POSIX plan cannot deny while it is absent.
+const POSIX_GIT_COMMONDIR: &str = "commondir";
+
 /// The temp directory of a POSIX box: the backend's private `/tmp`.
 const POSIX_BOX_TMP: &str = "/tmp";
 
@@ -661,7 +664,19 @@ pub(crate) fn plan_program(
     // travels in SSH_AUTH_SOCK) and git runs ssh with the generated
     // per-launch client configuration. The pipe itself is created after
     // spawn, once the box's AppContainer SID can be read.
-    if input.ssh_enabled {
+    if input.ssh_enabled && posix {
+        // A POSIX box: the agent is a Unix socket in the launch directory,
+        // and git runs ssh through `sh`, which works there.
+        let sockets = join(&launch_dir, POSIX_SSH_SOCKET_DIR);
+        env.insert(
+            "SSH_AUTH_SOCK".into(),
+            join(&sockets, POSIX_SSH_AGENT_SOCKET),
+        );
+        env.insert(
+            "GIT_SSH_COMMAND".into(),
+            format!("ssh -F {}", sh_quote(&join(&launch_dir, SSH_CONFIG_FILE))),
+        );
+    } else if input.ssh_enabled {
         env.insert(
             "SSH_AUTH_SOCK".into(),
             format!("{}{}", ssh::pipe::AGENT_PIPE_PREFIX, input.launch_id),
@@ -724,7 +739,12 @@ pub(crate) fn plan_program(
     // like the gitconfig).
     if input.ssh_enabled {
         readonly.push(join(&launch_dir, SSH_CONFIG_FILE));
-        readonly.push(join(&launch_dir, GIT_SSH_FILE));
+        if posix {
+            // The directory with the agent and leg sockets.
+            readonly.push(join(&launch_dir, POSIX_SSH_SOCKET_DIR));
+        } else {
+            readonly.push(join(&launch_dir, GIT_SSH_FILE));
+        }
     }
     // Executable configuration: read-only when present, denied when absent, so
     // the box can neither change nor create it.
@@ -828,6 +848,16 @@ pub(crate) fn plan_program(
             readonly.push(path);
         } else {
             denied.push(path);
+        }
+    }
+    // Git fails on anything at `.git/commondir` that is not a valid pointer,
+    // and the backend can deny a missing path only by putting a directory
+    // there. So a POSIX plan leaves an absent `commondir` out; the daemon
+    // removes one the box creates when the launch ends (`FORBIDDEN_NEW_FILE`).
+    if posix {
+        let commondir = join(&join(&cwd, ".git"), POSIX_GIT_COMMONDIR);
+        if !exists(&commondir) {
+            denied.retain(|path| path != &commondir);
         }
     }
     // System-wide configuration a POSIX box must not see (see
@@ -1693,19 +1723,6 @@ async fn start_launch(
     // the host-side address the engine names as the box's proxy.
     let box_relay = state.engine.box_relay(style, input.proxy_address);
     let host_proxy = (box_relay != input.proxy_address).then_some(input.proxy_address);
-    if style == plan::PathStyle::Posix
-        && state
-            .git
-            .as_ref()
-            .and_then(|git| git.ssh.as_ref())
-            .is_some_and(|ssh| !ssh.hosts.is_empty())
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "daemon.containment.git.ssh.hosts is not supported on this operating system yet"
-                .to_owned(),
-        ));
-    }
     let session = match state.sessions.register(
         profile.program,
         &format!("run {}", launch_id),
@@ -1773,7 +1790,8 @@ async fn start_launch(
     // The ssh agent pipe server identifies the box by the executor's pid; in
     // attach mode that pid is the helper's, not the box's. Keep the windowed
     // launch until the helper reports the box pid (PR 7 residual).
-    let console = match (input.console, git_ssh.is_some()) {
+    let windows_ssh = git_ssh.is_some() && style == plan::PathStyle::Windows;
+    let console = match (input.console, windows_ssh) {
         (plan::ConsolePlan::Attach { .. }, true) => {
             tracing::warn!(
                 launch_id,
@@ -1815,10 +1833,29 @@ async fn start_launch(
                 .await
                 .unwrap_or_default()
         };
+        #[cfg(unix)]
+        if style == plan::PathStyle::Posix
+            && let Err(error) = start_posix_ssh(
+                &launch_dir,
+                &launch_id,
+                ssh,
+                &seeds,
+                &host,
+                &state.sessions,
+                &session_id,
+            )
+        {
+            return fail(&launch_dir, format!("prepare launch: {error:#}"));
+        }
         // AC 5: one loopback leg per ssh host, bound BEFORE spawn so the
         // assigned ports go into the generated ssh_config.
         let mut legs = Vec::new();
-        for ssh_host in &ssh.hosts {
+        let ssh_hosts_for_tcp: &[String] = if style == plan::PathStyle::Posix {
+            &[]
+        } else {
+            &ssh.hosts
+        };
+        for ssh_host in ssh_hosts_for_tcp {
             let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
                 Ok(listener) => listener,
                 Err(error) => {
@@ -1843,8 +1880,9 @@ async fn start_launch(
             .iter()
             .map(|(ssh_host, _, port)| (ssh_host.clone(), *port))
             .collect();
-        if let Err(error) =
-            generate_ssh_files(&launch_dir, &leg_ports, &seeds, &host.client_exe_name())
+        if style == plan::PathStyle::Windows
+            && let Err(error) =
+                generate_ssh_files(&launch_dir, &leg_ports, &seeds, &host.client_exe_name())
         {
             return fail(&launch_dir, format!("prepare launch: {error:#}"));
         }
@@ -1906,6 +1944,14 @@ async fn start_launch(
         file_names.push(profile::SHARED.mcp_json);
         if let Err(error) =
             record_denied_stubs(&launch_dir, &launch_plan.denied, &|path| host.exists(path))
+                .and_then(|()| {
+                    record_forbidden_new(
+                        &launch_dir,
+                        &input.cwd,
+                        &|path| host.exists(path),
+                        &|path| host.is_dir(path),
+                    )
+                })
                 .and_then(|()| create_file_placeholders(&launch_dir, &input.cwd, &file_names))
         {
             return fail(&launch_dir, format!("prepare launch: {error}"));
@@ -2009,6 +2055,7 @@ async fn start_launch(
     // box. The `fail` closure revokes the session, which also closes the
     // legs bound above (D7).
     if let Some(ssh) = &git_ssh
+        && style == plan::PathStyle::Windows
         && let Err(error) = ssh::pipe::start_agent_pipe_server(
             &launch_id,
             child.pid(),
@@ -2541,10 +2588,61 @@ fn create_file_placeholders(launch_dir: &Path, cwd: &Path, file_names: &[&str]) 
     Ok(())
 }
 
+/// The file in a launch directory that names paths which did not exist when
+/// the launch started, could not be denied, and must not exist after it.
+const FORBIDDEN_NEW_FILE: &str = "forbidden-new";
+
+/// Records `<cwd>/.git/commondir` for removal when `.git` is a directory
+/// without one (see the plan's note on `commondir`).
+fn record_forbidden_new(
+    launch_dir: &Path,
+    cwd: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+    is_dir: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
+    let git = cwd.join(".git");
+    let commondir = git.join(POSIX_GIT_COMMONDIR);
+    match commondir.to_str() {
+        Some(path) if is_dir(&git) && !exists(&commondir) && !path.contains('\n') => {
+            std::fs::write(launch_dir.join(FORBIDDEN_NEW_FILE), path)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Removes whatever a box created at a recorded forbidden path, and says so.
+fn remove_forbidden_new(launch_dir: &Path) {
+    let Ok(list) = std::fs::read_to_string(launch_dir.join(FORBIDDEN_NEW_FILE)) else {
+        return;
+    };
+    for path in list.lines().filter(|line| !line.is_empty()) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        let removed = if metadata.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        match removed {
+            Ok(()) => tracing::warn!(
+                path,
+                "the box created a forbidden configuration path; removed"
+            ),
+            Err(error) => tracing::warn!(
+                path,
+                %error,
+                "the box created a forbidden configuration path; it could not be removed"
+            ),
+        }
+    }
+}
+
 /// Removes the placeholders at the recorded paths: an empty directory (the
 /// backend's) or an empty file (the daemon's). Anything with content that
 /// appeared at such a path stays for the user to see.
 fn remove_denied_stubs(launch_dir: &Path) {
+    remove_forbidden_new(launch_dir);
     let Ok(list) = std::fs::read_to_string(launch_dir.join(DENIED_STUBS_FILE)) else {
         return;
     };
@@ -2582,6 +2680,15 @@ pub(crate) const GIT_CONFIG_FILE: &str = "git_config";
 
 /// File name of the generated per-launch ssh client configuration.
 pub(crate) const SSH_CONFIG_FILE: &str = "ssh_config";
+
+/// The directory in a POSIX launch directory that holds the ssh agent and
+/// leg sockets, and the agent socket in it (see `ssh::unix`).
+pub(crate) const POSIX_SSH_SOCKET_DIR: &str = "ssh";
+pub(crate) const POSIX_SSH_AGENT_SOCKET: &str = "agent.sock";
+
+/// The argument that makes the agentdesktop executable a stdio connector to
+/// a Unix socket: the box's ssh reaches a leg through it (`ProxyCommand`).
+pub const BOX_SSH_CONNECT_ARG: &str = "--box-ssh-connect";
 
 /// File name of the per-launch `known_hosts` the generated `ssh_config`
 /// points at.
@@ -2817,6 +2924,92 @@ pub(crate) fn generate_ssh_files(
     let script = launch_dir.join(GIT_SSH_FILE);
     secure_fs::atomic_write(&script, git_ssh_script(client_exe_name).as_bytes(), 0o600)
         .with_context(|| format!("write {}", script.display()))?;
+    Ok(())
+}
+
+/// The ssh client configuration of a POSIX launch: each allowlisted host
+/// is reached through its leg socket (`ProxyCommand`, the agentdesktop
+/// executable as the connector), with the per-launch `known_hosts`. The host
+/// name stays the real one, so no `HostKeyAlias` is needed.
+pub(crate) fn posix_ssh_config_contents(
+    launch_dir: &Path,
+    legs: &[(String, PathBuf)],
+    connector: &Path,
+) -> String {
+    let known_hosts = launch_dir.join(KNOWN_HOSTS_FILE);
+    let mut contents =
+        String::from("# Generated by agentdesktop for one sandboxed launch; do not edit.\n");
+    for (host, socket) in legs {
+        contents.push_str(&format!(
+            "Host {host}\n\tProxyCommand {} {BOX_SSH_CONNECT_ARG} {}\n\tUserKnownHostsFile \"{}\"\n\tStrictHostKeyChecking accept-new\n\tIdentitiesOnly no\n",
+            sh_quote(&connector.to_string_lossy()),
+            sh_quote(&socket.to_string_lossy()),
+            known_hosts.display(),
+        ));
+    }
+    contents
+}
+
+/// Everything git over ssh needs in a POSIX launch, before the box starts:
+/// the socket directory, the agent broker, one leg per host, `ssh_config`
+/// and `known_hosts`. All of it dies with the launch directory and the
+/// session.
+#[cfg(unix)]
+fn start_posix_ssh(
+    launch_dir: &Path,
+    launch_id: &str,
+    ssh: &agentdesktop_core::config::GitSshConfig,
+    seeds: &[String],
+    host: &Arc<dyn LaunchHost>,
+    sessions: &crate::llm_proxy::sessions::SessionRegistry,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    use ssh::unix;
+    let sockets = launch_dir.join(POSIX_SSH_SOCKET_DIR);
+    secure_fs::ensure_private_dir(launch_dir)?;
+    secure_fs::ensure_private_dir(&sockets)?;
+    let agent = unix::bind_private(&sockets.join(POSIX_SSH_AGENT_SOCKET))?;
+    unix::start_agent_socket_server(
+        agent,
+        std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|socket| !socket.is_empty())
+            .map(PathBuf::from),
+        ssh::AgentPolicy::from_config_keys(&ssh.keys),
+        sessions.clone(),
+        session_id.to_owned(),
+        launch_id.to_owned(),
+        session_clock(host),
+    )?;
+    let mut legs = Vec::new();
+    for (index, ssh_host) in ssh.hosts.iter().enumerate() {
+        let socket = sockets.join(unix::leg_socket_name(index));
+        let listener = unix::bind_private(&socket)
+            .with_context(|| format!("bind an ssh leg for {ssh_host}"))?;
+        tokio::spawn(unix::serve_unix_leg(
+            listener,
+            ssh_host.clone(),
+            sessions.clone(),
+            session_id.to_owned(),
+            launch_id.to_owned(),
+            session_clock(host),
+        ));
+        legs.push((ssh_host.clone(), socket));
+    }
+    let connector = host.client_exe_dir().join(host.client_exe_name());
+    let config = launch_dir.join(SSH_CONFIG_FILE);
+    secure_fs::atomic_write(
+        &config,
+        posix_ssh_config_contents(launch_dir, &legs, &connector).as_bytes(),
+        0o600,
+    )
+    .with_context(|| format!("write {}", config.display()))?;
+    let mut known = seeds.join("\n");
+    if !known.is_empty() {
+        known.push('\n');
+    }
+    let known_hosts = launch_dir.join(KNOWN_HOSTS_FILE);
+    secure_fs::atomic_write(&known_hosts, known.as_bytes(), 0o600)
+        .with_context(|| format!("write {}", known_hosts.display()))?;
     Ok(())
 }
 

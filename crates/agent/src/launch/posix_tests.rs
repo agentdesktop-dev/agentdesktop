@@ -113,6 +113,15 @@ fn a_posix_plan_denies_absent_configuration_paths() {
     for path in ["/ws/.mcp.json", "/ws/.claude", "/ws/.git/hooks", "/ws/HEAD"] {
         assert!(plan.denied.contains(&PathBuf::from(path)), "{path}");
     }
+    // An absent `commondir` cannot be denied without breaking git; an
+    // existing one is pinned.
+    assert!(!plan.denied.contains(&PathBuf::from("/ws/.git/commondir")));
+    let worktree = posix_plan(&["/ws/.git", "/ws/.git/commondir"], deny(), &[]);
+    assert!(
+        worktree
+            .readonly
+            .contains(&PathBuf::from("/ws/.git/commondir"))
+    );
     // What exists and configures the program is read-only, not denied.
     let plan = posix_plan(
         &["/ws/.git", "/ws/.git/config", "/ws/.mcp.json"],
@@ -360,4 +369,119 @@ fn the_copilot_package_cache_probe_reads_the_linux_platform_directory() {
     let error = probe_copilot_pkg_cache_for(cache.path(), None, "linux-x64").unwrap_err();
     assert!(error.contains("exactly one primed version"), "{error}");
     assert!(!error.contains("copilot.exe"), "{error}");
+}
+
+/// Git over ssh in a POSIX box: Unix sockets in the launch directory, no
+/// port and no launcher script.
+#[test]
+fn a_posix_plan_with_ssh_points_git_and_ssh_at_the_launch_sockets() {
+    let existing: BTreeSet<String> = BTreeSet::new();
+    let exists = |path: &Path| existing.contains(path.to_str().unwrap());
+    let is_dir = |_: &Path| false;
+    let plan = plan_program(
+        &LaunchInput {
+            style: PathStyle::Posix,
+            host_proxy: Some(relay()),
+            launch_id: "0123456789abcdef".into(),
+            executable: PathBuf::from("/home/dev/.local/share/claude/versions/2.1.0"),
+            client_exe_dir: PathBuf::from("/usr/local/bin"),
+            cwd: PathBuf::from("/ws"),
+            args: Vec::new(),
+            home: PathBuf::from(HOME),
+            state_dir: PathBuf::from("/home/dev/.local/state/agentdesktop"),
+            launch_dir: PathBuf::from(LAUNCH_DIR),
+            git_dir: None,
+            program_files_claude: None,
+            egress: deny(),
+            relay_base_url: crate::llm_proxy::sessions::sandbox_base_url(
+                MxcEngine.box_relay(PathStyle::Posix, relay()),
+            ),
+            pairing: "test-pairing".into(),
+            base_env: BTreeMap::new(),
+            ssh_enabled: true,
+            exists: &exists,
+            is_dir: &is_dir,
+            console: ConsolePlan::Window,
+        },
+        &profile::CLAUDE_CODE,
+        None,
+    );
+    let env = &plan.env;
+    assert_eq!(env["SSH_AUTH_SOCK"], format!("{LAUNCH_DIR}/ssh/agent.sock"));
+    assert_eq!(
+        env["GIT_SSH_COMMAND"],
+        format!("ssh -F '{LAUNCH_DIR}/ssh_config'")
+    );
+    assert!(!env.contains_key("GIT_SSH"));
+    assert!(
+        plan.readonly
+            .contains(&PathBuf::from(format!("{LAUNCH_DIR}/ssh")))
+    );
+    assert!(
+        plan.readonly
+            .contains(&PathBuf::from(format!("{LAUNCH_DIR}/ssh_config")))
+    );
+    assert!(
+        !plan
+            .readonly
+            .contains(&PathBuf::from(format!("{LAUNCH_DIR}/git_ssh")))
+    );
+    assert!(
+        plan.readwrite
+            .contains(&PathBuf::from(format!("{LAUNCH_DIR}/known_hosts")))
+    );
+}
+
+#[test]
+fn the_posix_ssh_config_reaches_each_host_through_its_socket() {
+    let legs = vec![
+        (
+            "github.com".to_owned(),
+            PathBuf::from(format!("{LAUNCH_DIR}/ssh/leg-0.sock")),
+        ),
+        (
+            "git.example.com".to_owned(),
+            PathBuf::from(format!("{LAUNCH_DIR}/ssh/leg-1.sock")),
+        ),
+    ];
+    let contents = posix_ssh_config_contents(
+        Path::new(LAUNCH_DIR),
+        &legs,
+        Path::new("/usr/local/bin/agentdesktop"),
+    );
+    assert!(contents.contains(&format!(
+        "Host github.com\n\tProxyCommand '/usr/local/bin/agentdesktop' --box-ssh-connect '{LAUNCH_DIR}/ssh/leg-0.sock'\n\tUserKnownHostsFile \"{LAUNCH_DIR}/known_hosts\"\n\tStrictHostKeyChecking accept-new\n"
+    )));
+    assert!(contents.contains("Host git.example.com\n"));
+    assert!(contents.contains("leg-1.sock"));
+    assert!(!contents.contains("HostName 127.0.0.1"));
+}
+
+/// What a box creates at `.git/commondir` is removed when the launch ends;
+/// one that was there before is never recorded.
+#[test]
+fn a_commondir_the_box_creates_is_removed_after_the_launch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let launch = tempfile::tempdir().unwrap();
+    let git = workspace.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let record = |launch: &Path| {
+        record_forbidden_new(launch, workspace.path(), &|path| path.exists(), &|path| {
+            path.is_dir()
+        })
+        .unwrap()
+    };
+    record(launch.path());
+    remove_denied_stubs(launch.path());
+    assert!(git.is_dir());
+    std::fs::write(git.join("commondir"), b"/tmp/elsewhere").unwrap();
+    remove_denied_stubs(launch.path());
+    assert!(!git.join("commondir").exists());
+    // Present before the launch: left alone.
+    std::fs::write(git.join("commondir"), b"../main/.git").unwrap();
+    let second = tempfile::tempdir().unwrap();
+    record(second.path());
+    assert!(!second.path().join(FORBIDDEN_NEW_FILE).exists());
+    remove_denied_stubs(second.path());
+    assert!(git.join("commondir").exists());
 }
