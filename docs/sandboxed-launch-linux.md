@@ -112,7 +112,8 @@ to `agentdesktop run`, not to the program:
   handles itself.
 - Outside it (`claude -p ...`), Ctrl+C ends `agentdesktop run`, and the daemon
   then stops the box. Closing the terminal does the same.
-- Resizing the terminal window is not passed on to the program.
+- Resizing the terminal window reaches the program within a quarter of a
+  second: the daemon watches the terminal's size and signals the box.
 
 Without a terminal, `run --wait` hands the program the caller's standard
 streams as they are: a pipe, a redirect to a file (appended to), or

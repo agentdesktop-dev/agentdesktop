@@ -302,6 +302,8 @@ impl Executor for ProcessExecutor {
                 .map_err(|error| io::Error::other(format!("{error:#}")))?;
             let started = process_start_ticks(client_pid)
                 .ok_or_else(|| io::Error::other("the terminal client is gone"))?;
+            // Kept by the resize watcher; `None` when output is no terminal.
+            let terminal = streams.stdout.try_clone().ok();
             let mut child = Command::new(executor)
                 .arg("--log-file")
                 .arg(log)
@@ -324,6 +326,9 @@ impl Executor for ProcessExecutor {
                     )));
                 }
             };
+            if let Some(terminal) = terminal {
+                super::console::watch_resize(terminal, pid);
+            }
             return Ok(Box::new(ProcessChild {
                 child,
                 pid,

@@ -155,6 +155,83 @@ mod linux {
         Ok(file)
     }
 
+    /// The size of the terminal behind `tty` (rows, columns), or `None` when
+    /// the descriptor is no terminal.
+    pub(crate) fn terminal_size(tty: &File) -> Option<(u16, u16)> {
+        // SAFETY: winsize is plain data; the ioctl fills it or fails.
+        let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
+        (unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut size) } == 0)
+            .then_some((size.ws_row, size.ws_col))
+    }
+
+    /// `root` and every process below it, from `(pid, parent)` pairs.
+    pub(crate) fn process_tree(root: u32, processes: &[(u32, u32)]) -> Vec<u32> {
+        let mut tree = vec![root];
+        let mut next = 0;
+        while next < tree.len() {
+            let parent = tree[next];
+            next += 1;
+            for &(pid, ppid) in processes {
+                if ppid == parent && !tree.contains(&pid) {
+                    tree.push(pid);
+                }
+            }
+        }
+        tree
+    }
+
+    /// Every process of this host as `(pid, parent)`.
+    fn host_processes() -> Vec<(u32, u32)> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                // The command name (field 2) may contain spaces and parentheses.
+                let rest = &stat[stat.rfind(')')? + 1..];
+                Some((pid, rest.split_whitespace().nth(1)?.parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// How often the daemon looks at the size of a launch's terminal.
+    const RESIZE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// Passes terminal resizes on to a boxed program. The program runs on the
+    /// client's terminal but in a session of its own, without a controlling
+    /// terminal, so the kernel's SIGWINCH never reaches it. This thread
+    /// watches the terminal's size and, when it changes, signals SIGWINCH to
+    /// the executor `root` and everything below it; a program that cares
+    /// reads the new size from its standard output, the others ignore the
+    /// signal. It ends when the executor is gone.
+    pub(crate) fn watch_resize(tty: File, root: u32) {
+        let Some(mut size) = terminal_size(&tty) else {
+            return;
+        };
+        let Some(started) = process_start_ticks(root) else {
+            return;
+        };
+        let watcher = std::thread::Builder::new().name("launch-resize".into());
+        let _ = watcher.spawn(move || {
+            while process_start_ticks(root) == Some(started) {
+                std::thread::sleep(RESIZE_POLL);
+                let Some(current) = terminal_size(&tty) else {
+                    return;
+                };
+                if current != size {
+                    size = current;
+                    for pid in process_tree(root, &host_processes()) {
+                        // SAFETY: kill with a signal whose default is ignore.
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGWINCH) };
+                    }
+                }
+            }
+        });
+    }
+
     /// The start time of process `pid` in clock ticks since boot (field 22
     /// of `/proc/<pid>/stat`): with the pid, the identity of a process.
     pub(crate) fn process_start_ticks(pid: u32) -> Option<u64> {
@@ -198,7 +275,7 @@ mod linux_tests {
         path::Path,
     };
 
-    use super::linux::{client_streams, open_stream};
+    use super::linux::{client_streams, open_stream, process_tree, terminal_size};
 
     fn uid() -> u32 {
         // SAFETY: geteuid has no preconditions.
@@ -275,6 +352,21 @@ mod linux_tests {
         let zero = std::fs::File::open("/dev/zero").unwrap();
         assert!(open(&zero, 0).is_err());
         assert!(open_stream(Path::new("/proc/self"), 9999, uid()).is_err());
+    }
+
+    #[test]
+    fn the_process_tree_is_the_root_and_everything_below_it() {
+        let processes = [(10, 1), (11, 10), (12, 11), (13, 10), (20, 1), (21, 20)];
+        let mut tree = process_tree(10, &processes);
+        tree.sort_unstable();
+        assert_eq!(tree, [10, 11, 12, 13]);
+        assert_eq!(process_tree(99, &processes), [99]);
+    }
+
+    #[test]
+    fn a_pipe_has_no_terminal_size() {
+        let (read_end, _write_end) = pipe();
+        assert_eq!(terminal_size(&read_end), None);
     }
 
     #[test]
