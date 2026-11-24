@@ -97,26 +97,13 @@ fn a_posix_plan_writes_posix_paths_and_environment() {
     assert!(plan.readwrite.contains(&PathBuf::from("/home/dev/.claude")));
 }
 
-/// The backend creates a missing denied path on the host before masking it,
-/// so a POSIX plan denies only what exists.
+/// Absent configuration paths are denied on Linux as on Windows.
 #[test]
-fn a_posix_plan_denies_only_paths_that_exist() {
-    let plan = posix_plan(
-        &[
-            "/ws/.git",
-            "/home/dev/.ssh",
-            "/home/dev/.claude/.credentials.json",
-        ],
-        deny(),
-        &[],
-    );
-    assert_eq!(
-        plan.denied,
-        vec![
-            PathBuf::from("/home/dev/.claude/.credentials.json"),
-            PathBuf::from("/home/dev/.ssh"),
-        ]
-    );
+fn a_posix_plan_denies_absent_configuration_paths() {
+    let plan = posix_plan(&["/ws/.git"], deny(), &[]);
+    for path in ["/ws/.mcp.json", "/ws/.claude", "/ws/.git/hooks", "/ws/HEAD"] {
+        assert!(plan.denied.contains(&PathBuf::from(path)), "{path}");
+    }
     // What exists and configures the program is read-only, not denied.
     let plan = posix_plan(
         &["/ws/.git", "/ws/.git/config", "/ws/.mcp.json"],
@@ -125,7 +112,43 @@ fn a_posix_plan_denies_only_paths_that_exist() {
     );
     assert!(plan.readonly.contains(&PathBuf::from("/ws/.git/config")));
     assert!(plan.readonly.contains(&PathBuf::from("/ws/.mcp.json")));
-    assert!(plan.denied.is_empty());
+    assert!(!plan.denied.contains(&PathBuf::from("/ws/.mcp.json")));
+}
+
+/// The backend leaves an empty directory at a denied path that did not exist;
+/// the daemon records those paths and removes exactly the empty directories.
+#[test]
+fn placeholder_directories_of_denied_paths_are_removed_after_the_launch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let launch = tempfile::tempdir().unwrap();
+    let path = |name: &str| workspace.path().join(name);
+    std::fs::write(path("existing"), b"keep").unwrap();
+    let denied = vec![
+        path("existing"),
+        path("stub"),
+        path("filled"),
+        path("file"),
+        path("never"),
+    ];
+    record_denied_stubs(launch.path(), &denied, &|path| path.exists()).unwrap();
+    let listed = std::fs::read_to_string(launch.path().join(DENIED_STUBS_FILE)).unwrap();
+    assert!(!listed.contains("existing"));
+    // What a launch can leave: the backend's empty directory, a directory
+    // with content, a file.
+    std::fs::create_dir(path("stub")).unwrap();
+    std::fs::create_dir(path("filled")).unwrap();
+    std::fs::write(path("filled").join("x"), b"x").unwrap();
+    std::fs::write(path("file"), b"x").unwrap();
+    remove_denied_stubs(launch.path());
+    assert!(!path("stub").exists());
+    assert!(path("filled").join("x").exists());
+    assert!(path("file").exists());
+    assert!(path("existing").exists());
+    // Nothing recorded, nothing done.
+    let empty = tempfile::tempdir().unwrap();
+    record_denied_stubs(empty.path(), &[path("existing")], &|path| path.exists()).unwrap();
+    assert!(!empty.path().join(DENIED_STUBS_FILE).exists());
+    remove_denied_stubs(empty.path());
 }
 
 #[test]

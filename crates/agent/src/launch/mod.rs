@@ -856,15 +856,6 @@ pub(crate) fn plan_program(
         }
     }
 
-    if posix {
-        // The bubblewrap backend masks a denied path by mounting over it,
-        // and a path that does not exist under a writable grant is first
-        // created on the host as an empty directory. So only what exists is
-        // denied here; something the box creates at one of these paths is
-        // reported by the integrity watch when the launch ends.
-        denied.retain(|path| exists(path));
-    }
-
     let mut readwrite = vec![PathBuf::from(cwd)];
     if let Some(claude_dir) = claude_dir {
         readwrite.push(PathBuf::from(claude_dir));
@@ -1712,6 +1703,7 @@ async fn start_launch(
             %message,
             "sandboxed launch failed; its session is revoked"
         );
+        remove_denied_stubs(launch_dir);
         let _ = std::fs::remove_dir_all(launch_dir);
         Err((StatusCode::INTERNAL_SERVER_ERROR, message))
     };
@@ -1871,6 +1863,12 @@ async fn start_launch(
         Ok(path) => path,
         Err(error) => return fail(&launch_dir, format!("prepare launch: {error:#}")),
     };
+    if style == plan::PathStyle::Posix
+        && let Err(error) =
+            record_denied_stubs(&launch_dir, &launch_plan.denied, &|path| host.exists(path))
+    {
+        return fail(&launch_dir, format!("prepare launch: {error}"));
+    }
 
     // Take the integrity snapshot before spawn
     let integrity_roots = integrity::integrity_paths_for(profile, &host.home(), &input.cwd);
@@ -2338,6 +2336,8 @@ async fn poll_task(
         // Stop the background tasks, then verify once against the launch
         // snapshot before the launch is recorded as exited.
         periodic.abort();
+        // The box is gone, and with it the mounts over the stubs.
+        remove_denied_stubs(&launch_dir);
 
         if integrity_check.verify_and_log(&launch_id).await {
             registry.set_integrity_drift(&launch_id);
@@ -2434,11 +2434,54 @@ pub fn sweep(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> anyhow::Resu
                 launch_id,
                 "launch {launch_id} still running; the restart revoked its relay session"
             );
-        } else if let Err(error) = std::fs::remove_dir_all(&dir) {
-            tracing::warn!(launch_id, %error, "failed to remove a stale launch directory");
+        } else {
+            remove_denied_stubs(&dir);
+            if let Err(error) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!(launch_id, %error, "failed to remove a stale launch directory");
+            }
         }
     }
     Ok(())
+}
+
+/// The file in a launch directory that lists the denied paths which did not
+/// exist when the launch started, one per line.
+const DENIED_STUBS_FILE: &str = "denied-stubs";
+
+/// Records the denied paths of a POSIX launch that do not exist yet. The
+/// bubblewrap backend masks a denied path by mounting over it; a missing one
+/// under a writable grant is first created on the host as an empty directory.
+/// The list lets the daemon take those directories away again.
+fn record_denied_stubs(
+    launch_dir: &Path,
+    denied: &[PathBuf],
+    exists: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
+    let missing: Vec<&str> = denied
+        .iter()
+        .filter(|path| !exists(path))
+        .filter_map(|path| path.to_str())
+        .filter(|path| !path.contains('\n'))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    std::fs::write(launch_dir.join(DENIED_STUBS_FILE), missing.join("\n"))
+}
+
+/// Removes the empty directories the backend left at the recorded paths.
+/// Only an empty directory is removed (`rmdir`), so a file or a directory
+/// with content that appeared at such a path stays for the user to see.
+fn remove_denied_stubs(launch_dir: &Path) {
+    let Ok(list) = std::fs::read_to_string(launch_dir.join(DENIED_STUBS_FILE)) else {
+        return;
+    };
+    for path in list.lines().filter(|line| !line.is_empty()) {
+        let is_directory = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+        if is_directory && let Err(error) = std::fs::remove_dir(path) {
+            tracing::warn!(path, %error, "a denied path's placeholder directory was not removed");
+        }
+    }
 }
 
 fn parse_pid_file(text: &str) -> Option<(u32, u64)> {

@@ -87,16 +87,20 @@ tool in the box that tries to reach another site through the proxy fails.
 | Network | egress denied by default, host loopback shared; `egress: allow` available | the relay is the only destination; `daemon.containment.egress: allow` is refused |
 | Git over HTTPS through the relay | yes | yes |
 | Git over ssh (`daemon.containment.git.ssh`) | yes | not yet; a launch with ssh hosts configured is refused |
-| Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is not prevented; the integrity watch reports it when the launch ends |
+| Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is denied; an empty directory stands at each such path while the launch runs |
 | Configuration files that exist | read-only | read-only |
 | Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
 | Wrap mode, managed shim and packaging | yes | not tested |
 | Cleanup of launches left by a previous daemon | at startup | not yet |
 
-Why creation of missing configuration files is not prevented: the bubblewrap
-backend masks a denied path by mounting over it, and for a path that does not
-exist inside a writable directory it first creates that path on the host. The
-daemon therefore denies only paths that exist.
+Placeholder directories: the bubblewrap backend masks a denied path by
+mounting over it, and for a path that does not exist inside a writable
+directory it first creates an empty directory there on the host. While a launch
+runs, the workspace therefore shows empty directories such as `.mcp.json`,
+`HEAD`, `.claude` or `.github`. The daemon records these paths before the box
+starts and removes the empty directories when the launch ends. If the daemon
+is stopped while a launch runs, they stay until removed by hand. Another program that reads the same
+workspace during the launch sees a directory where it expects a file.
 
 ### Terminal behaviour
 
