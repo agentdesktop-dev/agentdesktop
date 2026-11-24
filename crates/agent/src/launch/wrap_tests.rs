@@ -403,11 +403,66 @@ async fn the_scan_loop_ticks_every_thirty_seconds_and_folds_into_the_ledger() {
     assert_eq!(ticks.load(Ordering::SeqCst), 3);
 }
 
-/// D3: off Windows the production snapshot source is a typed error (the
-/// daemon never spawns the scan there).
-#[cfg(not(windows))]
+/// D3: where there is no scan (neither Windows nor Linux) the production
+/// snapshot source is a typed error; the daemon never spawns the scan there.
+#[cfg(all(not(windows), not(target_os = "linux")))]
 #[test]
-fn the_native_snapshot_source_is_windows_only() {
+fn the_native_snapshot_source_is_an_error_without_a_scan() {
     let error = super::wrap::native_process_snapshot(&[claude_entry()]).unwrap_err();
-    assert!(error.contains("Windows-only"), "{error}");
+    assert!(error.contains("not available"), "{error}");
+}
+
+/// The Linux snapshot reads real processes: this test process, watched by its
+/// own executable, is found, in the daemon's user namespace and with the
+/// test's own uid, so it would count as a violation.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_snapshot_finds_a_native_process_by_its_executable() {
+    let executable = std::fs::read_link("/proc/self/exe").unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() }.to_string();
+    let wrap = vec![WrapEntry {
+        program: "claude-code",
+        executable,
+        daemon_user_sid: user.clone(),
+    }];
+    let facts = super::wrap::native_process_snapshot(&wrap).unwrap();
+    let own = facts
+        .iter()
+        .find(|fact| fact.pid == std::process::id())
+        .expect("this process is in the snapshot");
+    assert!(!own.app_container);
+    assert_eq!(own.user_sid.as_deref(), Some(user.as_str()));
+    assert!(
+        super::wrap::violations(&facts, &wrap)
+            .iter()
+            .any(|violation| violation.pid == std::process::id())
+    );
+    // Nothing is watched: nothing is reported.
+    assert!(
+        super::wrap::native_process_snapshot(&[])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launcher_script_is_recognised_by_its_hand_over_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = directory.path().join("claude");
+    std::fs::write(
+        &launcher,
+        "#!/bin/sh\nexec \"/usr/bin/agentdesktop\" --socket \"$S\" run --wait claude -- \"$@\"\n",
+    )
+    .unwrap();
+    assert!(super::wrap::launcher_script(&launcher, "claude"));
+    assert!(!super::wrap::launcher_script(&launcher, "opencode"));
+    let binary = directory.path().join("bin");
+    std::fs::write(&binary, [0x7f, b'E', b'L', b'F', 0, 159, 146]).unwrap();
+    assert!(!super::wrap::launcher_script(&binary, "claude"));
+    assert!(!super::wrap::launcher_script(
+        &directory.path().join("none"),
+        "claude"
+    ));
 }

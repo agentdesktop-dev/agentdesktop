@@ -90,7 +90,7 @@ tool in the box that tries to reach another site through the proxy fails.
 | Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is denied; an empty directory stands at each such path while the launch runs |
 | Configuration files that exist | read-only | read-only |
 | Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
-| Wrap mode | launchers on the machine PATH, MSI recipe | a launcher script and `linuxExecutable`; no package recipe, no violation scan, no posture yet |
+| Wrap mode | launchers on the machine PATH, MSI recipe, violation scan, posture | launcher scripts, `linuxExecutable`, violation scan, posture; no package recipe |
 | Cleanup of launches left by a previous daemon | at startup | at startup |
 
 OpenCode: the box masks `/etc/opencode`. The system-wide configuration there
@@ -210,8 +210,15 @@ containment:
 With the `copilot` launcher installed, prime the package cache with the vendor
 binary's full path, not with `copilot`.
 
-Not there yet on Linux: the scan for a vendor binary that runs outside the
-box, the `aliasesPresent` posture, and a package recipe. In `mode: native` the
-daemon searches `~/.local/bin` and PATH; with the launcher installed and no
-copy in the home directory it finds the launcher itself, and the launch fails
-with the launcher's refusal.
+Posture and the violation scan work as on Windows. Every 30 seconds the daemon
+looks for processes of its user whose executable is a managed one and that run
+in the daemon's own user namespace, that is, outside a box; each such run
+counts once in `containment.programs.<program>.violations` of daemon-info. A
+copy of the program somewhere else (in the home directory, for instance) is
+not the managed executable and is not counted. `aliasesPresent` is true when
+`/usr/local/bin/<program>` is a launcher script.
+
+Not there on Linux: a package recipe (the steps above are manual). In
+`mode: native` the daemon searches `~/.local/bin` and PATH; with the launcher
+installed and no copy in the home directory it finds the launcher itself, and
+the launch fails with the launcher's refusal.

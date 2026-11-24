@@ -271,11 +271,22 @@ pub(crate) fn wrap_entries(
             }
             Some(WrapEntry {
                 program: profile.program,
-                executable: canonical_executable(entry.executable.clone()?),
+                executable: canonical_executable(managed_executable(entry)?),
                 daemon_user_sid: daemon_user_sid.to_owned(),
             })
         })
         .collect()
+}
+
+/// The managed executable a daemon on this system watches and launches: on
+/// Linux `linuxExecutable` when the policy has one, otherwise `executable`.
+fn managed_executable(
+    entry: &agentdesktop_core::config::ContainmentProgramPolicy,
+) -> Option<PathBuf> {
+    if cfg!(target_os = "linux") && entry.linux_executable.is_some() {
+        return entry.linux_executable.clone();
+    }
+    entry.executable.clone()
 }
 
 /// The scan compares canonical with canonical: the launch-side resolver
@@ -355,12 +366,54 @@ pub(crate) fn native_process_snapshot(wrap: &[WrapEntry]) -> Result<Vec<ProcessF
     super::host::windows::wrap_process_snapshot(wrap)
 }
 
-/// The production snapshot source, off Windows: the violation scan reads
-/// Windows process tokens and is Windows-only.
-#[cfg(not(windows))]
-#[cfg_attr(not(windows), allow(dead_code))] // scan consumer: the Windows daemon (and tests)
+/// The production snapshot source on Linux: every process whose executable
+/// (`/proc/<pid>/exe`) is a watched one. A process counts as boxed when its
+/// user namespace is not the daemon's: every box gets its own. The user is
+/// the process's uid as text; when the namespace cannot be read the user is
+/// left out, and such a process never counts as a violation.
+#[cfg(target_os = "linux")]
+pub(crate) fn native_process_snapshot(wrap: &[WrapEntry]) -> Result<Vec<ProcessFact>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let own_namespace = std::fs::read_link("/proc/self/ns/user")
+        .map_err(|error| format!("read the daemon's user namespace: {error}"))?;
+    let entries = std::fs::read_dir("/proc").map_err(|error| format!("list processes: {error}"))?;
+    let mut facts = Vec::new();
+    for pid in entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+    {
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        let Ok(image) = std::fs::read_link(process.join("exe")) else {
+            continue;
+        };
+        if !wrap.iter().any(|entry| entry.executable == image) {
+            continue;
+        }
+        let Some(start_time) = super::console::process_start_ticks(pid) else {
+            continue;
+        };
+        let namespace = std::fs::read_link(process.join("ns/user")).ok();
+        let user = std::fs::metadata(&process)
+            .ok()
+            .map(|metadata| metadata.uid().to_string());
+        facts.push(ProcessFact {
+            pid,
+            start_time,
+            image,
+            app_container: namespace
+                .as_ref()
+                .is_some_and(|namespace| *namespace != own_namespace),
+            user_sid: namespace.and(user),
+        });
+    }
+    Ok(facts)
+}
+
+/// The production snapshot source elsewhere: there is no scan.
+#[cfg(all(not(windows), not(target_os = "linux")))]
+#[allow(dead_code)]
 pub(crate) fn native_process_snapshot(_wrap: &[WrapEntry]) -> Result<Vec<ProcessFact>, String> {
-    Err("the violation scan is Windows-only".to_owned())
+    Err("the violation scan is not available on this operating system".to_owned())
 }
 
 /// Per-program posture for `ContainmentInfo.programs`, keyed by launch
@@ -383,9 +436,7 @@ pub(crate) fn program_postures(
             profile.program.to_owned(),
             ProgramPosture {
                 mode: entry.mode,
-                executable: entry
-                    .executable
-                    .as_ref()
+                executable: managed_executable(entry)
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 aliases_present: launchers_present(profile.exe_name),
@@ -444,9 +495,31 @@ fn machine_path_value() -> Option<String> {
     .and_then(|(_, value)| value.as_str().map(str::to_owned))
 }
 
-/// Off Windows no launcher package exists; posture is absent there anyway
-/// (the ledger is `Some` only in a Windows user-mode daemon).
-#[cfg(not(windows))]
+/// The directory the Linux launchers are installed in
+/// (`docs/sandboxed-launch-linux.md`).
+#[cfg(target_os = "linux")]
+const LINUX_LAUNCHER_DIR: &str = "/usr/local/bin";
+
+/// `aliasesPresent` on Linux: `/usr/local/bin/<program>` is a script that
+/// hands the command to `agentdesktop run --wait`. It does not prove PATH
+/// order in a given session (a copy in `~/.local/bin` precedes it in most
+/// login shells).
+#[cfg(target_os = "linux")]
+fn launchers_present(exe_name: &str) -> bool {
+    let stem = exe_name.trim_end_matches(".exe");
+    launcher_script(&Path::new(LINUX_LAUNCHER_DIR).join(stem), stem)
+}
+
+/// Whether `path` is a launcher script for `program`.
+#[cfg(target_os = "linux")]
+pub(crate) fn launcher_script(path: &Path, program: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        text.starts_with("#!") && text.contains(&format!(" run --wait {program} "))
+    })
+}
+
+/// Elsewhere no launcher exists and no posture is reported.
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn launchers_present(_exe_name: &str) -> bool {
     false
 }

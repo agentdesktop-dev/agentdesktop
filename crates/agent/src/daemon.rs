@@ -818,15 +818,17 @@ where
     // The violation ledger exists only in a Windows user-mode daemon whose
     // `daemon.containment` is present: the same daemons whose launch routes
     // work. The system daemon receives the same policy and must not scan.
-    let violation_ledger = (cfg!(windows) && args.user && args.containment.is_some())
-        .then(|| std::sync::Arc::new(std::sync::Mutex::new(launch::wrap::ViolationLedger::new())));
+    let violation_ledger = (cfg!(any(windows, target_os = "linux"))
+        && args.user
+        && args.containment.is_some())
+    .then(|| std::sync::Arc::new(std::sync::Mutex::new(launch::wrap::ViolationLedger::new())));
     // A device that receives a `containment` policy block without the local
     // `daemon.containment` prerequisite reports no posture and refuses
     // launches with the existing 409; warn so the gap is visible, at startup
     // (the initial watch value) and on each applied configuration. Windows
     // only: launches, the scan and the posture exist only there, so a macOS
     // or Linux user daemon receiving the same fleet policy stays quiet.
-    if cfg!(windows) && args.user && args.containment.is_none() {
+    if cfg!(any(windows, target_os = "linux")) && args.user && args.containment.is_none() {
         let mut configs = current_config.subscribe();
         tokio::spawn(async move {
             loop {
@@ -883,7 +885,25 @@ where
             },
         ));
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let Some(ledger) = violation_ledger {
+        // SAFETY: geteuid has no preconditions.
+        let daemon_user = unsafe { libc::geteuid() }.to_string();
+        tokio::spawn(launch::wrap::scan_loop(
+            state.config.clone(),
+            state.state_dir.clone(),
+            daemon_user,
+            ledger,
+            launch::wrap::native_process_snapshot,
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0)
+            },
+        ));
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
     drop(violation_ledger);
     // Sandbox sessions (`/sandbox` route): one registry shared by the proxy,
     // the local API that mints and revokes sessions, and the sweep.
