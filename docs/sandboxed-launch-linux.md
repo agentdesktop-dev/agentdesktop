@@ -83,7 +83,7 @@ tool in the box that tries to reach another site through the proxy fails.
 
 | Topic | Windows | Linux |
 |---|---|---|
-| Programs | Claude Code, OpenCode, Copilot CLI | Claude Code only |
+| Programs | Claude Code, OpenCode, Copilot CLI | Claude Code and OpenCode; Copilot CLI is refused |
 | Network | egress denied by default, host loopback shared; `egress: allow` available | the relay is the only destination; `daemon.containment.egress: allow` is refused |
 | Git over HTTPS through the relay | yes | yes |
 | Git over ssh (`daemon.containment.git.ssh`) | yes | not yet; a launch with ssh hosts configured is refused |
@@ -92,6 +92,12 @@ tool in the box that tries to reach another site through the proxy fails.
 | Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
 | Wrap mode | launchers on the machine PATH, MSI recipe | a launcher script and `linuxExecutable`; no package recipe, no violation scan, no posture yet |
 | Cleanup of launches left by a previous daemon | at startup | at startup |
+
+OpenCode: the box masks `/etc/opencode`. The system-wide configuration there
+carries the daemon's credential plugin, which needs the daemon's socket; the
+box gets its provider inline instead. An absent `opencode.json` or
+`opencode.jsonc` in the workspace is held by an empty file, not a directory,
+because OpenCode reads those files whatever its settings.
 
 Placeholder directories: the bubblewrap backend masks a denied path by
 mounting over it, and for a path that does not exist inside a writable

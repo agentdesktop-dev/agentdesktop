@@ -139,6 +139,23 @@ fn placeholder_directories_of_denied_paths_are_removed_after_the_launch() {
     std::fs::create_dir(path("filled")).unwrap();
     std::fs::write(path("filled").join("x"), b"x").unwrap();
     std::fs::write(path("file"), b"x").unwrap();
+    // The daemon's own placeholder: an empty file for a named JSON entry,
+    // never for another recorded path and never over something that exists.
+    let denied_json = vec![path("opencode.json"), path("stub"), path(".opencode")];
+    let second = tempfile::tempdir().unwrap();
+    record_denied_stubs(second.path(), &denied_json, &|path| path.exists()).unwrap();
+    create_file_placeholders(
+        second.path(),
+        workspace.path(),
+        &["opencode.json", "opencode.jsonc", ".opencode"],
+    )
+    .unwrap();
+    assert_eq!(std::fs::metadata(path("opencode.json")).unwrap().len(), 0);
+    assert!(!path("opencode.jsonc").exists());
+    assert!(path("stub").is_dir());
+    assert!(!path(".opencode").exists());
+    remove_denied_stubs(second.path());
+    assert!(!path("opencode.json").exists());
     remove_denied_stubs(launch.path());
     assert!(!path("stub").exists());
     assert!(path("filled").join("x").exists());

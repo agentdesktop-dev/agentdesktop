@@ -491,6 +491,11 @@ pub(crate) fn join_segments(base: &Path, relative: &str) -> PathBuf {
 
 /// The search path of a POSIX box before the program's own directories: the
 /// directories the engine's read-only baseline provides.
+/// OpenCode's launch id and its system-wide configuration directory on a
+/// POSIX host.
+const OPENCODE_PROGRAM: &str = "opencode";
+const POSIX_OPENCODE_SYSTEM_CONFIG: &str = "/etc/opencode";
+
 /// The temp directory of a POSIX box: the backend's private `/tmp`.
 const POSIX_BOX_TMP: &str = "/tmp";
 
@@ -801,13 +806,25 @@ pub(crate) fn plan_program(
         .map(|entry| join_relative(&harness_root, entry))
         .collect();
     for path in executable_config {
+        // The read-only-when-absent variant is a Windows need (a denied
+        // absent path answers EPERM there). A POSIX box cannot bind a path
+        // that does not exist; denied, it shows an empty read-only directory.
         let always_readonly = pre_created.contains(&path)
-            || (profile.workspace_union_readonly_when_absent && workspace_union.contains(&path));
+            || (!posix
+                && profile.workspace_union_readonly_when_absent
+                && workspace_union.contains(&path));
         if exists(&path) || always_readonly {
             readonly.push(path);
         } else {
             denied.push(path);
         }
+    }
+    // OpenCode's system-wide configuration on a POSIX host carries the
+    // daemon's credential plugin, which talks to the daemon's socket. That
+    // socket is not in the box, and the box gets its provider inline, so the
+    // directory is masked.
+    if posix && profile.program == OPENCODE_PROGRAM && exists(POSIX_OPENCODE_SYSTEM_CONFIG) {
+        denied.push(POSIX_OPENCODE_SYSTEM_CONFIG.to_owned());
     }
     // Harness-home entries denied whether or not they exist; their parents
     // are created before the plan runs. No program lists one today.
@@ -1394,7 +1411,7 @@ async fn launch(
     };
     // Linux preview: only the Claude Code profile has been run in a
     // bubblewrap box; the others are refused until they have been.
-    if state.host.path_style() == plan::PathStyle::Posix && !profile.is_claude() {
+    if state.host.path_style() == plan::PathStyle::Posix && profile.program == "copilot" {
         return Err((
             StatusCode::CONFLICT,
             format!(
@@ -1878,11 +1895,14 @@ async fn start_launch(
         Ok(path) => path,
         Err(error) => return fail(&launch_dir, format!("prepare launch: {error:#}")),
     };
-    if style == plan::PathStyle::Posix
-        && let Err(error) =
+    if style == plan::PathStyle::Posix {
+        let file_names = profile::SHARED.workspace_union_entries;
+        if let Err(error) =
             record_denied_stubs(&launch_dir, &launch_plan.denied, &|path| host.exists(path))
-    {
-        return fail(&launch_dir, format!("prepare launch: {error}"));
+                .and_then(|()| create_file_placeholders(&launch_dir, &input.cwd, file_names))
+        {
+            return fail(&launch_dir, format!("prepare launch: {error}"));
+        }
     }
 
     // Take the integrity snapshot before spawn
@@ -2484,17 +2504,56 @@ fn record_denied_stubs(
     std::fs::write(launch_dir.join(DENIED_STUBS_FILE), missing.join("\n"))
 }
 
-/// Removes the empty directories the backend left at the recorded paths.
-/// Only an empty directory is removed (`rmdir`), so a file or a directory
-/// with content that appeared at such a path stays for the user to see.
+/// Creates an empty file at each recorded path directly under `cwd` whose
+/// name is one of `file_names` and ends in `.json` or `.jsonc`. The backend
+/// masks a denied file with `/dev/null` but a missing path with a directory,
+/// and a harness that reads such a configuration file whatever its settings
+/// (OpenCode reads `opencode.json`) fails on a directory. With the
+/// placeholder it reads an empty file. Never over an existing path.
+fn create_file_placeholders(launch_dir: &Path, cwd: &Path, file_names: &[&str]) -> io::Result<()> {
+    let Ok(list) = std::fs::read_to_string(launch_dir.join(DENIED_STUBS_FILE)) else {
+        return Ok(());
+    };
+    for path in list.lines().map(Path::new) {
+        let named = file_names.iter().any(|name| {
+            (name.ends_with(".json") || name.ends_with(".jsonc")) && path == cwd.join(name)
+        });
+        if !named {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Removes the placeholders at the recorded paths: an empty directory (the
+/// backend's) or an empty file (the daemon's). Anything with content that
+/// appeared at such a path stays for the user to see.
 fn remove_denied_stubs(launch_dir: &Path) {
     let Ok(list) = std::fs::read_to_string(launch_dir.join(DENIED_STUBS_FILE)) else {
         return;
     };
     for path in list.lines().filter(|line| !line.is_empty()) {
-        let is_directory = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-        if is_directory && let Err(error) = std::fs::remove_dir(path) {
-            tracing::warn!(path, %error, "a denied path's placeholder directory was not removed");
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        let removed = if metadata.is_dir() {
+            std::fs::remove_dir(path)
+        } else if metadata.is_file() && metadata.len() == 0 {
+            std::fs::remove_file(path)
+        } else {
+            continue;
+        };
+        if let Err(error) = removed {
+            tracing::warn!(path, %error, "a denied path's placeholder was not removed");
         }
     }
 }
