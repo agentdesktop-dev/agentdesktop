@@ -181,6 +181,22 @@ box. Three pieces, all installed by an administrator:
 Arguments, piped input and output, the exit code and the terminal behave as
 with `agentdesktop run claude --wait`.
 
+OpenCode and Copilot CLI work the same way, with the templates
+`opencode.tmpl` and `copilot.tmpl` and the policy entries `openCode` and
+`copilot`:
+
+```yaml
+containment:
+  programs:
+    openCode:
+      linuxExecutable: /opt/opencode/opencode
+    copilot:
+      linuxExecutable: /opt/github-copilot/copilot
+```
+
+With the `copilot` launcher installed, prime the package cache with the vendor
+binary's full path, not with `copilot`.
+
 Not there yet on Linux: the scan for a vendor binary that runs outside the
 box, the `aliasesPresent` posture, and a package recipe. In `mode: native` the
 daemon searches `~/.local/bin` and PATH; with the launcher installed and no

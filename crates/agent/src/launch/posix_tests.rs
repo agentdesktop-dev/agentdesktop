@@ -20,6 +20,15 @@ fn posix_plan(
     egress: agentdesktop_core::config::ContainmentEgress,
     args: &[&str],
 ) -> plan::LaunchPlan {
+    posix_plan_for(&profile::CLAUDE_CODE, existing, egress, args)
+}
+
+fn posix_plan_for(
+    profile: &profile::ProgramProfile,
+    existing: &[&str],
+    egress: agentdesktop_core::config::ContainmentEgress,
+    args: &[&str],
+) -> plan::LaunchPlan {
     let existing: BTreeSet<String> = existing.iter().map(|path| (*path).to_owned()).collect();
     let exists = |path: &Path| existing.contains(path.to_str().unwrap());
     let is_dir = |path: &Path| path.to_str() == Some("/ws/.git");
@@ -49,8 +58,8 @@ fn posix_plan(
             is_dir: &is_dir,
             console: ConsolePlan::Window,
         },
-        &profile::CLAUDE_CODE,
-        None,
+        profile,
+        (!profile.is_claude()).then_some("claude-haiku-4-5"),
     )
 }
 
@@ -295,4 +304,60 @@ fn a_posix_plan_grants_system_tool_directories_read_only() {
     }
     let plan = posix_plan(&["/usr/local"], deny(), &[]);
     assert!(!plan.readonly.contains(&PathBuf::from("/opt")));
+}
+
+/// A program's system-wide configuration that cannot work in the box is
+/// masked for that program only, and only when it exists.
+#[test]
+fn a_posix_plan_masks_system_configuration_the_box_cannot_use() {
+    let existing = ["/etc/opencode", "/etc/github-copilot"];
+    let denied = |profile| posix_plan_for(profile, &existing, deny(), &[]).denied;
+    let opencode = denied(&profile::OPENCODE);
+    assert!(opencode.contains(&PathBuf::from("/etc/opencode")));
+    assert!(!opencode.contains(&PathBuf::from("/etc/github-copilot")));
+    let copilot = denied(&profile::COPILOT);
+    assert!(copilot.contains(&PathBuf::from("/etc/github-copilot")));
+    assert!(!copilot.contains(&PathBuf::from("/etc/opencode")));
+    let claude = denied(&profile::CLAUDE_CODE);
+    assert!(!claude.iter().any(|path| path.starts_with("/etc")));
+    let absent = posix_plan_for(&profile::OPENCODE, &[], deny(), &[]).denied;
+    assert!(!absent.contains(&PathBuf::from("/etc/opencode")));
+}
+
+/// Windows grants OpenCode's absent workspace pins read-only; a POSIX box
+/// cannot bind a missing path, so they are denied there.
+#[test]
+fn a_posix_opencode_plan_denies_absent_workspace_pins() {
+    let plan = posix_plan_for(&profile::OPENCODE, &[], deny(), &[]);
+    for pin in ["/ws/opencode.json", "/ws/opencode.jsonc", "/ws/.opencode"] {
+        assert!(plan.denied.contains(&PathBuf::from(pin)), "{pin}");
+        assert!(!plan.readonly.contains(&PathBuf::from(pin)), "{pin}");
+    }
+    let plan = posix_plan_for(&profile::OPENCODE, &["/ws/opencode.json"], deny(), &[]);
+    assert!(plan.readonly.contains(&PathBuf::from("/ws/opencode.json")));
+}
+
+/// The Copilot package cache on Linux: its own platform directory, and
+/// exactly one primed version because the executable carries none.
+#[test]
+fn the_copilot_package_cache_probe_reads_the_linux_platform_directory() {
+    let cache = tempfile::tempdir().unwrap();
+    let version = |name: &str| {
+        let directory = cache.path().join("pkg").join("linux-x64").join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("index.js"), b"// extracted").unwrap();
+        directory
+    };
+    assert!(probe_copilot_pkg_cache_for(cache.path(), None, "linux-x64").is_err());
+    let primed = version("1.0.88");
+    assert_eq!(
+        probe_copilot_pkg_cache_for(cache.path(), None, "linux-x64"),
+        Ok(primed)
+    );
+    // A Windows cache beside it is another platform's.
+    assert!(probe_copilot_pkg_cache_for(cache.path(), None, "win32-x64").is_err());
+    version("1.0.89");
+    let error = probe_copilot_pkg_cache_for(cache.path(), None, "linux-x64").unwrap_err();
+    assert!(error.contains("exactly one primed version"), "{error}");
+    assert!(!error.contains("copilot.exe"), "{error}");
 }
