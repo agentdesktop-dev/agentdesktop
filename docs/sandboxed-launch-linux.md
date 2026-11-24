@@ -90,7 +90,7 @@ tool in the box that tries to reach another site through the proxy fails.
 | Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is denied; an empty directory stands at each such path while the launch runs |
 | Configuration files that exist | read-only | read-only |
 | Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
-| Wrap mode, managed shim and packaging | yes | not tested |
+| Wrap mode | launchers on the machine PATH, MSI recipe | a launcher script and `linuxExecutable`; no package recipe, no violation scan, no posture yet |
 | Cleanup of launches left by a previous daemon | at startup | not yet |
 
 Placeholder directories: the bubblewrap backend masks a denied path by
@@ -120,3 +120,48 @@ streams as they are: a pipe, a redirect to a file (appended to), or
 `echo "..." | agentdesktop run claude --wait -- -p` work as they do without a
 box, and the program's exit code is the command's exit code. A stream the
 daemon cannot open (a socket) falls back to the launch log.
+
+### The plain `claude` command (wrap mode)
+
+With wrap mode a user types `claude` as before and gets Claude Code in the
+box. Three pieces, all installed by an administrator:
+
+1. The vendor binary in a root-owned directory that is not on PATH, for
+   example `/opt/anthropic/claude-code/claude`. No copy in the user's home
+   (`~/.local/bin/claude` precedes the system directories on PATH in most
+   login shells and would run unboxed).
+2. The launcher `claude` in a directory on PATH, for example
+   `/usr/local/bin`. Render it from
+   `scripts/linux-package/templates/claude.tmpl` with the path of the
+   `agentdesktop` binary:
+
+   ```sh
+   sed 's|{{agentdesktopPath}}|/usr/bin/agentdesktop|' \
+     scripts/linux-package/templates/claude.tmpl > claude
+   sudo install -m 755 claude /usr/local/bin/claude
+   ```
+
+   The launcher runs `agentdesktop run --wait claude -- "$@"` against the
+   user's daemon socket and refuses to run inside a box.
+3. The policy, delivered by the controller:
+
+   ```yaml
+   containment:
+     programs:
+       claudeCode:
+         linuxExecutable: /opt/anthropic/claude-code/claude
+   ```
+
+   A Linux daemon in wrap mode launches only this file. It must be an absolute
+   path, named `claude`, and outside every home directory. `executable` (the
+   Windows path) and `linuxExecutable` can stand side by side in one policy;
+   each daemon uses its own.
+
+Arguments, piped input and output, the exit code and the terminal behave as
+with `agentdesktop run claude --wait`.
+
+Not there yet on Linux: the scan for a vendor binary that runs outside the
+box, the `aliasesPresent` posture, and a package recipe. In `mode: native` the
+daemon searches `~/.local/bin` and PATH; with the launcher installed and no
+copy in the home directory it finds the launcher itself, and the launch fails
+with the launcher's refusal.

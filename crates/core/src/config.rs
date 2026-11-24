@@ -724,9 +724,15 @@ pub struct ContainmentProgramPolicy {
     pub mode: ContainmentMode,
     /// Absolute Windows path to the program's managed executable (`X:\...`
     /// or `\\server\share\...`, ending in `.exe`, not under `\Users\`).
-    /// Required in wrap mode; ignored (and may be omitted) in native mode.
+    /// Wrap mode requires this or `linuxExecutable`; a Windows daemon needs
+    /// this one. Ignored (and may be omitted) in native mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable: Option<PathBuf>,
+    /// Absolute path to the program's managed executable on Linux
+    /// (`/opt/...`, not under `/home/`). A Linux daemon in wrap mode launches
+    /// only this file; a Windows daemon ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_executable: Option<PathBuf>,
 }
 
 /// Whether a profiled program launches into the box by default (`Wrap`) or
@@ -755,7 +761,30 @@ pub fn validate_containment_policy(policy: &ContainmentPolicy) -> Result<(), Str
             continue;
         }
         let path_field = format!("containment.programs.{field}.executable");
+        if let Some(linux) = &program.linux_executable {
+            let linux_field = format!("containment.programs.{field}.linuxExecutable");
+            let text = linux.to_string_lossy();
+            if !text.starts_with('/') || text.ends_with('/') {
+                return Err(format!(
+                    "{linux_field} must be an absolute path to a file (/...)"
+                ));
+            }
+            if text.split('/').any(|part| part == ".." || part == ".") {
+                return Err(format!("{linux_field} must not contain . or .. segments"));
+            }
+            if text.starts_with("/home/") || text.starts_with("/root/") {
+                return Err(format!("{linux_field} must not be under a home directory"));
+            }
+            if text.contains(['\'', '"', '\\', '\n', '$', '`']) {
+                return Err(format!(
+                    "{linux_field} must not contain quotes, backslashes, $ or backticks"
+                ));
+            }
+        }
         let Some(executable) = &program.executable else {
+            if program.linux_executable.is_some() {
+                continue;
+            }
             return Err(format!("{path_field} is required in wrap mode"));
         };
         let text = executable.to_string_lossy();
@@ -4475,6 +4504,44 @@ programs:
             error.contains("containment.programs.claudeCode.executable"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn containment_wrap_accepts_a_linux_executable_alone_or_beside_the_windows_one() {
+        let linux = "containment:\n  programs:\n    claudeCode:\n      linuxExecutable: /opt/anthropic/claude-code/claude\n";
+        let config = super::parse_local_daemon(linux).unwrap();
+        let program = config.containment.unwrap().programs.claude_code.unwrap();
+        assert_eq!(
+            program.linux_executable.as_deref(),
+            Some(std::path::Path::new("/opt/anthropic/claude-code/claude"))
+        );
+        assert!(program.executable.is_none());
+        let both = format!(
+            "{linux}      executable: C:\\Program Files\\Anthropic\\ClaudeCode\\claude.exe\n"
+        );
+        assert!(super::parse_local_daemon(&both).is_ok());
+    }
+
+    #[test]
+    fn containment_wrap_refuses_a_bad_linux_executable_naming_the_field() {
+        for path in [
+            "claude",
+            "/opt/claude/",
+            "/opt/../home/dev/claude",
+            "/home/dev/.local/bin/claude",
+            "/root/claude",
+            "/opt/it's/claude",
+            "/opt/$HOME/claude",
+        ] {
+            let yaml = format!(
+                "containment:\n  programs:\n    claudeCode:\n      linuxExecutable: \"{path}\"\n"
+            );
+            let error = super::parse_local_daemon(&yaml).unwrap_err().to_string();
+            assert!(
+                error.contains("containment.programs.claudeCode.linuxExecutable"),
+                "{path}: {error}"
+            );
+        }
     }
 
     #[test]

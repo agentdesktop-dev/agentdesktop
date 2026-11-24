@@ -1439,19 +1439,34 @@ async fn launch(
         .filter(|entry| entry.mode == agentdesktop_core::config::ContainmentMode::Wrap);
     let executable = match wrap_entry {
         Some(entry) => {
-            // Validation requires the path in wrap mode; refuse defensively
-            // if an applied config ever lacks it.
-            let configured = entry.executable.clone().ok_or_else(|| {
+            // Each daemon launches only the managed executable named for its
+            // own system; a policy that lacks it is refused here.
+            let posix = host.path_style() == plan::PathStyle::Posix;
+            let (configured, key) = if posix {
+                (entry.linux_executable.clone(), "linuxExecutable")
+            } else {
+                (entry.executable.clone(), "executable")
+            };
+            let configured = configured.ok_or_else(|| {
                 (
                     StatusCode::CONFLICT,
                     format!(
-                        "containment.programs.{}.executable is required in wrap mode",
+                        "containment.programs.{}.{key} is required in wrap mode",
                         profile.containment_field
                     ),
                 )
             })?;
-            wrap::resolve_managed_program(profile, &configured, &host.home(), host.program_fs())
-                .map_err(|message| (StatusCode::CONFLICT, message))?
+            let resolved = if posix {
+                wrap::resolve_managed_program_posix(
+                    profile,
+                    &configured,
+                    &host.home(),
+                    host.program_fs(),
+                )
+            } else {
+                wrap::resolve_managed_program(profile, &configured, &host.home(), host.program_fs())
+            };
+            resolved.map_err(|message| (StatusCode::CONFLICT, message))?
         }
         None => resolve_program_styled(
             profile,

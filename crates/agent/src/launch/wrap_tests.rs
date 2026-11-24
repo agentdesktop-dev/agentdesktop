@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use super::ProgramFs;
 use super::profile::{CLAUDE_CODE, COPILOT, OPENCODE};
-use super::wrap::{ProcessFact, Violation, ViolationLedger, WrapEntry, resolve_managed_program};
+use super::wrap::{
+    ProcessFact, Violation, ViolationLedger, WrapEntry, resolve_managed_program,
+    resolve_managed_program_posix,
+};
 
 struct FakeFs(Vec<PathBuf>);
 
@@ -22,6 +25,40 @@ impl ProgramFs for FakeFs {
 }
 
 // --- AC-7: resolve_managed_program -----------------------------------------
+
+#[test]
+fn a_linux_executable_resolves_when_it_is_a_file_not_under_home_with_the_right_name() {
+    let home = PathBuf::from("/home/dev");
+    let configured = PathBuf::from("/opt/anthropic/claude-code/claude");
+    let fs = FakeFs(vec![
+        configured.clone(),
+        PathBuf::from("/opt/anthropic/claude-code/claude.exe"),
+        PathBuf::from("/home/dev/.local/bin/claude"),
+    ]);
+    assert_eq!(
+        resolve_managed_program_posix(&CLAUDE_CODE, &configured, &home, &fs),
+        Ok(configured)
+    );
+    for (path, reason) in [
+        ("/opt/missing/claude", "is not a file"),
+        (
+            "/opt/anthropic/claude-code/claude.exe",
+            "must name the program's executable claude",
+        ),
+        (
+            "/home/dev/.local/bin/claude",
+            "must not be under the user's home",
+        ),
+    ] {
+        let error =
+            resolve_managed_program_posix(&CLAUDE_CODE, Path::new(path), &home, &fs).unwrap_err();
+        assert!(
+            error.contains("containment.programs.claudeCode.linuxExecutable")
+                && error.contains(reason),
+            "{error}"
+        );
+    }
+}
 
 #[test]
 fn a_configured_executable_resolves_when_it_is_a_file_not_under_home_with_the_right_name() {
@@ -219,6 +256,7 @@ fn a_non_canonical_configured_spelling_still_matches_the_canonical_image() {
             claude_code: Some(ContainmentProgramPolicy {
                 mode: agentdesktop_core::config::ContainmentMode::Wrap,
                 executable: Some(configured.clone()),
+                linux_executable: None,
             }),
             open_code: None,
             copilot: None,

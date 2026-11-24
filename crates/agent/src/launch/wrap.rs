@@ -76,6 +76,51 @@ pub(crate) fn resolve_managed_program(
     Ok(canonical)
 }
 
+/// The Linux form of [`resolve_managed_program`], for
+/// `containment.programs.<p>.linuxExecutable`: canonical, a file, named like
+/// the program (no `.exe`), and not under the user's home directory.
+pub(crate) fn resolve_managed_program_posix(
+    profile: &ProgramProfile,
+    configured: &Path,
+    home: &Path,
+    fs: &dyn ProgramFs,
+) -> Result<PathBuf, String> {
+    let field = format!(
+        "containment.programs.{}.linuxExecutable",
+        profile.containment_field
+    );
+    if !fs.is_file(configured) {
+        return Err(format!(
+            "{field} ({}) is not a file on this device",
+            configured.display()
+        ));
+    }
+    let canonical = fs
+        .canonicalize(configured)
+        .map_err(|error| format!("{field} ({}): {error}", configured.display()))?;
+    let wanted = profile.exe_name.trim_end_matches(".exe");
+    let name = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name != wanted {
+        return Err(format!(
+            "{field} must name the program's executable {wanted} (found {name})"
+        ));
+    }
+    let mut homes = vec![home.to_owned()];
+    if let Ok(canonical_home) = fs.canonicalize(home) {
+        homes.push(canonical_home);
+    }
+    if homes.iter().any(|root| canonical.starts_with(root)) {
+        return Err(format!(
+            "{field} ({}) must not be under the user's home directory",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
 /// One fact about a running process, read host-side (Windows only in
 /// production; a plain data struct here so the detector is pure and
 /// Linux-testable).

@@ -243,7 +243,14 @@
       "type": "object",
       "properties": {
         "executable": {
-          "description": "Absolute Windows path to the program's managed executable (`X:\\...`\nor `\\\\server\\share\\...`, ending in `.exe`, not under `\\Users\\`).\nRequired in wrap mode; ignored (and may be omitted) in native mode.",
+          "description": "Absolute Windows path to the program's managed executable (`X:\\...`\nor `\\\\server\\share\\...`, ending in `.exe`, not under `\\Users\\`).\nWrap mode requires this or `linuxExecutable`; a Windows daemon needs\nthis one. Ignored (and may be omitted) in native mode.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "linuxExecutable": {
+          "description": "Absolute path to the program's managed executable on Linux\n(`/opt/...`, not under `/home/`). A Linux daemon in wrap mode launches\nonly this file; a Windows daemon ignores it.",
           "type": [
             "string",
             "null"

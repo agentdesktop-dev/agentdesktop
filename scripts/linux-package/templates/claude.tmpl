@@ -1,0 +1,13 @@
+#!/bin/sh
+# Managed launcher for Claude Code on Linux. Install it as `claude` in a
+# directory that precedes the vendor binary on PATH (see
+# docs/sandboxed-launch-linux.md). Rendered by your organization's own package
+# build; neither this file nor the program binary is distributed by the
+# agentdesktop project.
+# Every Claude box sets CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: refuse to start
+# a boxed launch from inside a box.
+if [ -n "$CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST" ]; then
+  echo "claude: refusing to launch claude from inside an agentdesktop box" >&2
+  exit 1
+fi
+exec "{{agentdesktopPath}}" --socket "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agentdesktop.sock" run --wait claude -- "$@"
