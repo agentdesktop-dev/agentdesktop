@@ -505,7 +505,31 @@ pub(crate) fn copilot_policies() -> Vec<serde_json::Value> {
     policies
 }
 
-#[cfg(not(windows))]
+/// Copilot CLI's managed settings on Linux.
+#[cfg(target_os = "linux")]
+const COPILOT_MANAGED_SETTINGS: &str = "/etc/github-copilot/managed-settings.json";
+
+/// Copilot CLI's local managed-policy document on Linux, parsed: an absent
+/// file is skipped; an unreadable or invalid one is logged and skipped.
+#[cfg(target_os = "linux")]
+pub(crate) fn copilot_policies() -> Vec<serde_json::Value> {
+    match std::fs::read_to_string(COPILOT_MANAGED_SETTINGS) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(document) => vec![document],
+            Err(error) => {
+                tracing::warn!(path = COPILOT_MANAGED_SETTINGS, %error, "Copilot managed settings are not valid JSON; ignored by the launch pre-flight");
+                Vec::new()
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            tracing::warn!(path = COPILOT_MANAGED_SETTINGS, %error, "Copilot managed settings unreadable; ignored by the launch pre-flight");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub(crate) fn copilot_policies() -> Vec<serde_json::Value> {
     Vec::new()
 }

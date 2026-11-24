@@ -83,7 +83,7 @@ tool in the box that tries to reach another site through the proxy fails.
 
 | Topic | Windows | Linux |
 |---|---|---|
-| Programs | Claude Code, OpenCode, Copilot CLI | Claude Code and OpenCode; Copilot CLI is refused |
+| Programs | Claude Code, OpenCode, Copilot CLI | Claude Code, OpenCode, Copilot CLI |
 | Network | egress denied by default, host loopback shared; `egress: allow` available | the relay is the only destination; `daemon.containment.egress: allow` is refused |
 | Git over HTTPS through the relay | yes | yes |
 | Git over ssh (`daemon.containment.git.ssh`) | yes | not yet; a launch with ssh hosts configured is refused |
@@ -95,9 +95,23 @@ tool in the box that tries to reach another site through the proxy fails.
 
 OpenCode: the box masks `/etc/opencode`. The system-wide configuration there
 carries the daemon's credential plugin, which needs the daemon's socket; the
-box gets its provider inline instead. An absent `opencode.json` or
-`opencode.jsonc` in the workspace is held by an empty file, not a directory,
-because OpenCode reads those files whatever its settings.
+box gets its provider inline instead.
+
+Copilot CLI: the box masks `/etc/github-copilot`. Copilot accepts its managed
+settings only from a file owned by root, and inside the box's user namespace a
+root-owned file does not show root as its owner. Copilot then treats the device
+policy as undetermined and turns its own sandbox on, which cannot run inside
+the box. So the device's managed settings do not apply to a boxed Copilot CLI
+on Linux; the daemon's pre-flight still reads the real file and refuses the
+launch when it requires Copilot's sandbox. The package cache is primed as on
+Windows, once outside the box:
+`COPILOT_PKG_CACHE_HOME=~/.agentdesktop/harness/copilot-pkg copilot --version`.
+With more than one primed version the launch is refused, because a Linux
+executable carries no version the daemon could read without running it.
+
+An absent `.mcp.json`, `opencode.json` or `opencode.jsonc` in the workspace is
+held by an empty file, not a directory: OpenCode and Copilot CLI read those
+files and fail on a directory.
 
 Placeholder directories: the bubblewrap backend masks a denied path by
 mounting over it, and for a path that does not exist inside a writable

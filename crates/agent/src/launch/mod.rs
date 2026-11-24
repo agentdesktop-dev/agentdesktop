@@ -491,10 +491,21 @@ pub(crate) fn join_segments(base: &Path, relative: &str) -> PathBuf {
 
 /// The search path of a POSIX box before the program's own directories: the
 /// directories the engine's read-only baseline provides.
-/// OpenCode's launch id and its system-wide configuration directory on a
-/// POSIX host.
-const OPENCODE_PROGRAM: &str = "opencode";
-const POSIX_OPENCODE_SYSTEM_CONFIG: &str = "/etc/opencode";
+/// System-wide configuration directories masked in a POSIX box, by program.
+///
+/// OpenCode's carries the daemon's credential plugin, which talks to the
+/// daemon's socket; the socket is not in the box and the box gets its
+/// provider inline.
+///
+/// Copilot CLI accepts its managed settings only from a file owned by root.
+/// In the box's user namespace a root-owned file shows the overflow owner,
+/// so Copilot rejects it, treats the device policy as undetermined and turns
+/// its own sandbox on, which cannot run inside the box. Masked, the file is
+/// simply absent. The daemon's pre-flight reads the real file on the host.
+const POSIX_MASKED_SYSTEM_CONFIG: [(&str, &str); 2] = [
+    ("opencode", "/etc/opencode"),
+    ("copilot", "/etc/github-copilot"),
+];
 
 /// The temp directory of a POSIX box: the backend's private `/tmp`.
 const POSIX_BOX_TMP: &str = "/tmp";
@@ -819,12 +830,14 @@ pub(crate) fn plan_program(
             denied.push(path);
         }
     }
-    // OpenCode's system-wide configuration on a POSIX host carries the
-    // daemon's credential plugin, which talks to the daemon's socket. That
-    // socket is not in the box, and the box gets its provider inline, so the
-    // directory is masked.
-    if posix && profile.program == OPENCODE_PROGRAM && exists(POSIX_OPENCODE_SYSTEM_CONFIG) {
-        denied.push(POSIX_OPENCODE_SYSTEM_CONFIG.to_owned());
+    // System-wide configuration a POSIX box must not see (see
+    // `POSIX_MASKED_SYSTEM_CONFIG`).
+    if posix {
+        for (program, directory) in POSIX_MASKED_SYSTEM_CONFIG {
+            if profile.program == program && exists(directory) {
+                denied.push(directory.to_owned());
+            }
+        }
     }
     // Harness-home entries denied whether or not they exist; their parents
     // are created before the plan runs. No program lists one today.
@@ -1409,17 +1422,6 @@ async fn launch(
     let Some(profile) = profile::program_profile(&request.program) else {
         return Err(bad_request(unknown_program()));
     };
-    // Linux preview: only the Claude Code profile has been run in a
-    // bubblewrap box; the others are refused until they have been.
-    if state.host.path_style() == plan::PathStyle::Posix && profile.program == "copilot" {
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "{} is not supported in a sandboxed launch on this operating system yet",
-                profile.display_name
-            ),
-        ));
-    }
     let console = console_plan(request.console);
     // Only the Claude box reads `<home>\.claude\settings.json`, so a
     // redirected Claude settings path refuses Claude launches only.
@@ -1649,7 +1651,11 @@ pub(crate) fn copilot_launch_checks(
     copilot_sandbox_preflight(&host.copilot_policies())?;
     let version = host.product_version(executable);
     let cache_home = harness_path(&host.home(), profile::COPILOT_PKG_CACHE);
-    probe_copilot_pkg_cache(&cache_home, version.as_deref())?;
+    let platform = match host.path_style() {
+        plan::PathStyle::Windows => COPILOT_PKG_WINDOWS,
+        plan::PathStyle::Posix => COPILOT_PKG_LINUX,
+    };
+    probe_copilot_pkg_cache_for(&cache_home, version.as_deref(), platform)?;
     Ok(Some(model))
 }
 
@@ -1896,10 +1902,11 @@ async fn start_launch(
         Err(error) => return fail(&launch_dir, format!("prepare launch: {error:#}")),
     };
     if style == plan::PathStyle::Posix {
-        let file_names = profile::SHARED.workspace_union_entries;
+        let mut file_names = profile::SHARED.workspace_union_entries.to_vec();
+        file_names.push(profile::SHARED.mcp_json);
         if let Err(error) =
             record_denied_stubs(&launch_dir, &launch_plan.denied, &|path| host.exists(path))
-                .and_then(|()| create_file_placeholders(&launch_dir, &input.cwd, file_names))
+                .and_then(|()| create_file_placeholders(&launch_dir, &input.cwd, &file_names))
         {
             return fail(&launch_dir, format!("prepare launch: {error}"));
         }
@@ -2981,11 +2988,32 @@ fn non_empty_dir(path: &Path) -> bool {
 /// (`None` when it has none: then exactly one version directory must be
 /// present). Returns the non-empty `<cache_home>\pkg\win32-x64\<version>`
 /// directory, or the 409 text naming the priming command.
+#[cfg(test)]
 pub(crate) fn probe_copilot_pkg_cache(
     cache_home: &Path,
     product_version: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let versions = cache_home.join("pkg").join("win32-x64");
+    probe_copilot_pkg_cache_for(cache_home, product_version, COPILOT_PKG_WINDOWS)
+}
+
+/// The platform directory of Copilot CLI's package cache on Windows.
+const COPILOT_PKG_WINDOWS: &str = "win32-x64";
+/// The same on Linux, for the architecture this daemon is built for.
+const COPILOT_PKG_LINUX: &str = if cfg!(target_arch = "aarch64") {
+    "linux-arm64"
+} else {
+    "linux-x64"
+};
+
+/// [`probe_copilot_pkg_cache`] for the package cache's `platform` directory
+/// (`win32-x64`, `linux-x64`). A Linux executable carries no version
+/// resource, so there exactly one primed version must be present.
+pub(crate) fn probe_copilot_pkg_cache_for(
+    cache_home: &Path,
+    product_version: Option<&str>,
+    platform: &str,
+) -> Result<PathBuf, String> {
+    let versions = cache_home.join("pkg").join(platform);
     let refusal = |version: &str| {
         format!(
             "Copilot package cache not found for {version}: run copilot --version once outside the box with COPILOT_PKG_CACHE_HOME={}",
@@ -3016,8 +3044,11 @@ pub(crate) fn probe_copilot_pkg_cache(
                 .unwrap_or_default();
             match directories.as_slice() {
                 [only] if non_empty_dir(only) => Ok(only.clone()),
-                _ => Err(refusal(
+                _ if platform == COPILOT_PKG_WINDOWS => Err(refusal(
                     "this copilot.exe (it carries no version; exactly one primed version is expected)",
+                )),
+                _ => Err(refusal(
+                    "this copilot executable (exactly one primed version is expected)",
                 )),
             }
         }
