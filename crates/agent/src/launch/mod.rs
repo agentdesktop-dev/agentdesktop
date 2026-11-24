@@ -1543,7 +1543,7 @@ fn console_plan(request: Option<ConsoleAttach>) -> plan::ConsolePlan {
     }
     #[cfg(target_os = "linux")]
     if let Some(attach) = request {
-        match crate::launch::console::client_tty(attach.client_pid) {
+        match crate::launch::console::client_streams(attach.client_pid) {
             Ok(_) => {
                 return plan::ConsolePlan::Attach {
                     client_pid: attach.client_pid,
@@ -1553,7 +1553,7 @@ fn console_plan(request: Option<ConsoleAttach>) -> plan::ConsolePlan {
                 tracing::warn!(
                     client_pid = attach.client_pid,
                     error = format!("{error:#}"),
-                    "terminal attach refused; launching without a terminal"
+                    "the client's standard streams cannot be used; output goes to the launch log"
                 );
             }
         }

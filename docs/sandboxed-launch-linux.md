@@ -89,7 +89,7 @@ tool in the box that tries to reach another site through the proxy fails.
 | Git over ssh (`daemon.containment.git.ssh`) | yes | not yet; a launch with ssh hosts configured is refused |
 | Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is not prevented; the integrity watch reports it when the launch ends |
 | Configuration files that exist | read-only | read-only |
-| Terminal | same-terminal hosting, or a window | the caller's terminal; without one, output goes to the daemon log |
+| Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
 | Wrap mode, managed shim and packaging | yes | not tested |
 | Cleanup of launches left by a previous daemon | at startup | not yet |
 
@@ -109,3 +109,10 @@ to `agentdesktop run`, not to the program:
 - Outside it (`claude -p ...`), Ctrl+C ends `agentdesktop run`, and the daemon
   then stops the box. Closing the terminal does the same.
 - Resizing the terminal window is not passed on to the program.
+
+Without a terminal, `run --wait` hands the program the caller's standard
+streams as they are: a pipe, a redirect to a file (appended to), or
+`/dev/null`. `agentdesktop run claude --wait -- -p "..." > answer.txt` and
+`echo "..." | agentdesktop run claude --wait -- -p` work as they do without a
+box, and the program's exit code is the command's exit code. A stream the
+daemon cannot open (a socket) falls back to the launch log.

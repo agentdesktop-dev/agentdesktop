@@ -43,23 +43,41 @@ pub(crate) use linux::*;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
-        os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        fs::File,
+        os::{
+            fd::AsRawFd,
+            unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        },
         path::{Path, PathBuf},
     };
 
     use anyhow::{Context, bail};
 
-    /// Whether this process has one terminal as standard input, output and
-    /// error. The daemon applies the same rule to the pid it is given.
+    /// Whether `run --wait` offers this process's standard streams to the
+    /// daemon. Always, on Linux: there is no window to fall back to, so a
+    /// caller without a terminal (a script, a pipe, a redirect) gets the
+    /// program's output on its own streams too. The daemon decides.
     pub(crate) fn client_console_available() -> bool {
-        // SAFETY: isatty only inspects the descriptor.
-        (0..=2).all(|fd| unsafe { libc::isatty(fd) } == 1)
+        true
     }
 
-    /// The terminal of process `client_pid`: the one device its standard
-    /// input, output and error all name. It must be a pseudo-terminal owned
-    /// by this daemon's user, and the process must be that user's too.
-    pub(crate) fn client_tty(client_pid: u32) -> anyhow::Result<PathBuf> {
+    /// The standard streams of a client process, opened for a boxed program.
+    #[derive(Debug)]
+    pub(crate) struct ClientStreams {
+        pub stdin: File,
+        pub stdout: File,
+        pub stderr: File,
+    }
+
+    /// Opens the standard input, output and error of process `client_pid`,
+    /// which must belong to this daemon's user. Each stream is a
+    /// pseudo-terminal of that user, a pipe, a regular file or `/dev/null`;
+    /// anything else (a socket, another device) is refused.
+    pub(crate) fn client_streams(client_pid: u32) -> anyhow::Result<ClientStreams> {
+        // The daemon never hands a box its own streams.
+        if client_pid == std::process::id() {
+            bail!("process {client_pid} is the daemon itself");
+        }
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         let process = PathBuf::from(format!("/proc/{client_pid}"));
@@ -69,30 +87,72 @@ mod linux {
         if owner != uid {
             bail!("process {client_pid} belongs to another user");
         }
-        let link = |fd: u32| std::fs::read_link(process.join(format!("fd/{fd}")));
-        let tty = link(0).context("read the client's standard input")?;
-        if link(1).ok().as_ref() != Some(&tty) || link(2).ok().as_ref() != Some(&tty) {
-            bail!("the client's standard streams are not one terminal");
-        }
-        if !tty.starts_with("/dev/pts") {
-            bail!("{} is not a pseudo-terminal", tty.display());
-        }
-        let metadata = std::fs::symlink_metadata(&tty)
-            .with_context(|| format!("inspect {}", tty.display()))?;
-        if !metadata.file_type().is_char_device() || metadata.uid() != uid {
-            bail!("{} is not a terminal of this user", tty.display());
-        }
-        Ok(tty)
+        Ok(ClientStreams {
+            stdin: open_stream(&process, 0, uid).context("the client's standard input")?,
+            stdout: open_stream(&process, 1, uid).context("the client's standard output")?,
+            stderr: open_stream(&process, 2, uid).context("the client's standard error")?,
+        })
     }
 
-    /// Opens `tty` for a child's standard stream, without making it this
-    /// process's controlling terminal.
-    pub(crate) fn open_tty(tty: &Path) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(tty)
+    /// Opens descriptor `fd` of the process at `process` (`/proc/<pid>`):
+    /// descriptor 0 for reading, the others for writing. Never becomes this
+    /// process's controlling terminal and never blocks on a pipe whose other
+    /// end is gone.
+    pub(crate) fn open_stream(process: &Path, fd: u32, uid: u32) -> anyhow::Result<File> {
+        let link = process.join(format!("fd/{fd}"));
+        let metadata =
+            std::fs::metadata(&link).with_context(|| format!("inspect {}", link.display()))?;
+        let kind = metadata.file_type();
+        let mut options = std::fs::OpenOptions::new();
+        let flags = libc::O_NOCTTY | libc::O_NONBLOCK;
+        let file = if kind.is_char_device() {
+            let device =
+                std::fs::canonicalize(&link).with_context(|| format!("read {}", link.display()))?;
+            if device == Path::new("/dev/null") {
+                options.read(true).write(true);
+            } else if device.starts_with("/dev/pts") {
+                if metadata.uid() != uid {
+                    bail!("{} is not a terminal of this user", device.display());
+                }
+                options.read(true).write(true);
+            } else {
+                bail!(
+                    "{} is neither a pseudo-terminal nor /dev/null",
+                    device.display()
+                );
+            }
+            options
+                .custom_flags(flags)
+                .open(&device)
+                .with_context(|| format!("open {}", device.display()))?
+        } else if kind.is_fifo() || kind.is_file() {
+            if fd == 0 {
+                options.read(true);
+            } else if kind.is_file() {
+                // A second open starts at offset 0; append so nothing the
+                // client already wrote is overwritten.
+                options.append(true);
+            } else {
+                options.write(true);
+            }
+            options
+                .custom_flags(flags)
+                .open(&link)
+                .with_context(|| format!("open {}", link.display()))?
+        } else {
+            bail!("it is not a terminal, a pipe or a file");
+        };
+        // The program expects blocking streams.
+        // SAFETY: fcntl on a descriptor this function owns.
+        unsafe {
+            let current = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+            if current < 0
+                || libc::fcntl(file.as_raw_fd(), libc::F_SETFL, current & !libc::O_NONBLOCK) < 0
+            {
+                return Err(std::io::Error::last_os_error()).context("make the stream blocking");
+            }
+        }
+        Ok(file)
     }
 
     /// The start time of process `pid` in clock ticks since boot (field 22
@@ -116,9 +176,110 @@ mod linux {
 
     pub(crate) fn restore_terminal(state: Option<TerminalState>) {
         if let Some(TerminalState(state)) = state {
-            // SAFETY: a termios read from this descriptor by save_terminal.
-            unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &state) };
+            // A client in a background process group (`timeout`, a job
+            // started with `&`) is stopped by SIGTTOU when it changes the
+            // terminal; ignore the signal for this one call.
+            // SAFETY: a termios read from this descriptor by save_terminal;
+            // the previous SIGTTOU disposition is put back.
+            unsafe {
+                let previous = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                libc::tcsetattr(0, libc::TCSADRAIN, &state);
+                libc::signal(libc::SIGTTOU, previous);
+            }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use std::{
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        path::Path,
+    };
+
+    use super::linux::{client_streams, open_stream};
+
+    fn uid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn pipe() -> (std::fs::File, std::fs::File) {
+        let mut fds = [0; 2];
+        // SAFETY: pipe fills the two descriptors, which the files then own.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        }
+    }
+
+    /// `open_stream` with a descriptor of this process standing in for a
+    /// client's standard stream: `as_fd` is the role (0 reads, 1 writes).
+    fn open(file: &std::fs::File, as_fd: u32) -> anyhow::Result<std::fs::File> {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("fd")).unwrap();
+        std::os::unix::fs::symlink(
+            format!("/proc/self/fd/{}", file.as_raw_fd()),
+            directory.path().join(format!("fd/{as_fd}")),
+        )
+        .unwrap();
+        open_stream(directory.path(), as_fd, uid())
+    }
+
+    #[test]
+    fn a_pipe_is_opened_for_the_box_in_the_right_direction() {
+        let (mut read_end, write_end) = pipe();
+        let mut output = open(&write_end, 1).unwrap();
+        output.write_all(b"from the box").unwrap();
+        drop(output);
+        drop(write_end);
+        let mut text = String::new();
+        read_end.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "from the box");
+
+        let (read_end, mut write_end) = pipe();
+        let mut input = open(&read_end, 0).unwrap();
+        write_end.write_all(b"to the box").unwrap();
+        drop(write_end);
+        let mut text = String::new();
+        input.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "to the box");
+    }
+
+    #[test]
+    fn output_to_a_file_is_appended() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("out.txt");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"client line\n").unwrap();
+        let mut output = open(&file, 1).unwrap();
+        output.write_all(b"box line\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "client line\nbox line\n"
+        );
+    }
+
+    #[test]
+    fn dev_null_is_accepted_and_a_socket_or_another_device_is_refused() {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert!(open(&null, 0).is_ok());
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // SAFETY: a duplicate descriptor the file owns.
+        let socket = unsafe { std::fs::File::from_raw_fd(libc::dup(socket.as_raw_fd())) };
+        assert!(open(&socket, 1).is_err());
+        let zero = std::fs::File::open("/dev/zero").unwrap();
+        assert!(open(&zero, 0).is_err());
+        assert!(open_stream(Path::new("/proc/self"), 9999, uid()).is_err());
+    }
+
+    #[test]
+    fn a_process_that_is_gone_has_no_streams() {
+        assert!(client_streams(u32::MAX - 1).is_err());
     }
 }
 

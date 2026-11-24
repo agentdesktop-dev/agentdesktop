@@ -297,18 +297,18 @@ impl Executor for ProcessExecutor {
         }
         #[cfg(target_os = "linux")]
         if let super::plan::ConsolePlan::Attach { client_pid } = console {
-            use super::console::{client_tty, open_tty, process_start_ticks};
-            let tty =
-                client_tty(client_pid).map_err(|error| io::Error::other(format!("{error:#}")))?;
+            use super::console::{client_streams, process_start_ticks};
+            let streams = client_streams(client_pid)
+                .map_err(|error| io::Error::other(format!("{error:#}")))?;
             let started = process_start_ticks(client_pid)
                 .ok_or_else(|| io::Error::other("the terminal client is gone"))?;
             let mut child = Command::new(executor)
                 .arg("--log-file")
                 .arg(log)
                 .arg(request)
-                .stdin(open_tty(&tty)?)
-                .stdout(open_tty(&tty)?)
-                .stderr(open_tty(&tty)?)
+                .stdin(streams.stdin)
+                .stdout(streams.stdout)
+                .stderr(streams.stderr)
                 .spawn()?;
             // From here an early exit is the program's own result.
             if let Some(launch_dir) = request.parent() {
