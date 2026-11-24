@@ -59,6 +59,14 @@ impl PathStyle {
         }
     }
 
+    /// The MXC executor's name on this kind of host, for messages.
+    pub const fn executor_name(self) -> &'static str {
+        match self {
+            Self::Windows => "wxc-exec",
+            Self::Posix => "lxc-exec",
+        }
+    }
+
     pub const fn sep(self) -> char {
         match self {
             Self::Windows => '\\',

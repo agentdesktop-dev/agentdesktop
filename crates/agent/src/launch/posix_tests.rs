@@ -76,7 +76,7 @@ fn a_posix_plan_writes_posix_paths_and_environment() {
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/dev/.local/share/claude/versions:/usr/local/bin"
     );
     assert_eq!(env["HOME"], HOME);
-    assert_eq!(env["TMPDIR"], format!("{LAUNCH_DIR}/tmp"));
+    assert_eq!(env["TMPDIR"], "/tmp");
     assert_eq!(env["CLAUDE_CONFIG_DIR"], "/home/dev/.claude");
     assert_eq!(env["GIT_CONFIG_GLOBAL"], format!("{LAUNCH_DIR}/git_config"));
     assert_eq!(env["ANTHROPIC_BASE_URL"], "http://10.0.2.2:4000/sandbox");
@@ -242,4 +242,17 @@ fn the_program_has_no_exe_suffix_on_a_posix_host() {
         )
         .is_err()
     );
+}
+
+/// `/usr/local` and `/opt` are outside the backend's baseline; a POSIX plan
+/// grants them read-only when they exist, and never writable.
+#[test]
+fn a_posix_plan_grants_system_tool_directories_read_only() {
+    let plan = posix_plan(&["/usr/local", "/opt"], deny(), &[]);
+    for directory in ["/usr/local", "/opt"] {
+        assert!(plan.readonly.contains(&PathBuf::from(directory)));
+        assert!(!plan.readwrite.contains(&PathBuf::from(directory)));
+    }
+    let plan = posix_plan(&["/usr/local"], deny(), &[]);
+    assert!(!plan.readonly.contains(&PathBuf::from("/opt")));
 }

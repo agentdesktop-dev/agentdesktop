@@ -491,6 +491,13 @@ pub(crate) fn join_segments(base: &Path, relative: &str) -> PathBuf {
 
 /// The search path of a POSIX box before the program's own directories: the
 /// directories the engine's read-only baseline provides.
+/// The temp directory of a POSIX box: the backend's private `/tmp`.
+const POSIX_BOX_TMP: &str = "/tmp";
+
+/// System tool directories outside the MXC bubblewrap baseline, granted
+/// read-only to a POSIX box when they exist.
+const POSIX_SYSTEM_TOOL_DIRS: [&str; 2] = ["/usr/local", "/opt"];
+
 const POSIX_SYSTEM_PATH: [&str; 6] = [
     "/usr/local/sbin",
     "/usr/local/bin",
@@ -568,7 +575,11 @@ pub(crate) fn plan_program(
     let mut env = input.base_env.clone();
     env.insert("PATH".into(), path);
     if posix {
-        env.insert("TMPDIR".into(), tmp.clone());
+        // The box has a private `/tmp` of its own. The launch directory is no
+        // temp directory here: Unix socket paths are limited to 108 bytes, and
+        // programs that put sockets under `TMPDIR` (Chromium does) fail with a
+        // path as long as the launch directory's.
+        env.insert("TMPDIR".into(), POSIX_BOX_TMP.into());
     } else {
         env.insert("TEMP".into(), tmp.clone());
         env.insert("TMP".into(), tmp.clone());
@@ -665,6 +676,17 @@ pub(crate) fn plan_program(
     for candidate in runtime.into_iter().flatten() {
         if exists(&candidate) && !readonly.contains(&candidate) {
             readonly.push(candidate);
+        }
+    }
+    // The MXC bubblewrap baseline leaves `/usr/local` (apart from its `bin`)
+    // and `/opt` out of the box. Tools an administrator installed there (a
+    // Node.js tree, an MCP server, a browser) are system software like `/usr`:
+    // readable, never writable.
+    if posix {
+        for directory in POSIX_SYSTEM_TOOL_DIRS {
+            if exists(directory) && !readonly.iter().any(|path| path == directory) {
+                readonly.push(directory.to_owned());
+            }
         }
     }
     // Harness directories whose contents the program executes (Copilot's
@@ -1920,7 +1942,12 @@ async fn start_launch(
         launch_plan.console,
     ) {
         Ok(child) => child,
-        Err(error) => return fail(&launch_dir, format!("start wxc-exec: {error}")),
+        Err(error) => {
+            return fail(
+                &launch_dir,
+                format!("start {}: {error}", style.executor_name()),
+            );
+        }
     };
     let started_at = host.now();
     // The pid file is the sweep's only way to tell a live box from a stale
@@ -1958,7 +1985,8 @@ async fn start_launch(
         // executor's log tail, rather than as a missing box process.
         let message = match child.try_wait() {
             Ok(Some(code)) => format!(
-                "wxc-exec exited with code {code} within {}s: {}",
+                "{} exited with code {code} within {}s: {}",
+                style.executor_name(),
                 EARLY_EXIT_WATCH.as_secs(),
                 log_tail(&log_path)
             ),
@@ -1989,7 +2017,8 @@ async fn start_launch(
                 return fail(
                     &launch_dir,
                     format!(
-                        "wxc-exec exited with code {code} within {}s: {tail}",
+                        "{} exited with code {code} within {}s: {tail}",
+                        style.executor_name(),
                         EARLY_EXIT_WATCH.as_secs()
                     ),
                 );
@@ -1997,7 +2026,10 @@ async fn start_launch(
             Err(error) => {
                 stop_executor(child.as_mut(), &launch_id);
                 integrity_check.verify_and_log(&launch_id).await;
-                return fail(&launch_dir, format!("watch wxc-exec: {error}"));
+                return fail(
+                    &launch_dir,
+                    format!("watch {}: {error}", style.executor_name()),
+                );
             }
         }
         if tokio::time::Instant::now() >= deadline {
