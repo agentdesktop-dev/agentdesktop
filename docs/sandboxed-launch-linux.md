@@ -91,15 +91,15 @@ tool in the box that tries to reach another site through the proxy fails.
 | Configuration files that exist | read-only | read-only |
 | Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
 | Wrap mode | launchers on the machine PATH, MSI recipe | a launcher script and `linuxExecutable`; no package recipe, no violation scan, no posture yet |
-| Cleanup of launches left by a previous daemon | at startup | not yet |
+| Cleanup of launches left by a previous daemon | at startup | at startup |
 
 Placeholder directories: the bubblewrap backend masks a denied path by
 mounting over it, and for a path that does not exist inside a writable
 directory it first creates an empty directory there on the host. While a launch
 runs, the workspace therefore shows empty directories such as `.mcp.json`,
 `HEAD`, `.claude` or `.github`. The daemon records these paths before the box
-starts and removes the empty directories when the launch ends. If the daemon
-is stopped while a launch runs, they stay until removed by hand. Another program that reads the same
+starts and removes the empty directories when the launch ends, or at its next
+start when it was stopped while a launch ran. Another program that reads the same
 workspace during the launch sees a directory where it expects a file.
 
 ### Terminal behaviour

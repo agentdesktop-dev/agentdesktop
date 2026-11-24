@@ -391,7 +391,13 @@ fn process_start_time(child: &Child) -> anyhow::Result<u64> {
     windows::creation_time(child.as_raw_handle() as _)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn process_start_time(child: &Child) -> anyhow::Result<u64> {
+    use anyhow::Context;
+    super::console::process_start_ticks(child.id()).context("the process is already gone")
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn process_start_time(_child: &Child) -> anyhow::Result<u64> {
     Ok(0)
 }
@@ -566,6 +572,13 @@ pub(crate) fn product_version(_executable: &Path) -> Option<String> {
 #[cfg(windows)]
 pub fn process_alive(pid: u32, start_time: u64) -> bool {
     windows::process_alive(pid, start_time)
+}
+
+/// Whether the process `pid` that started at `start_time` (clock ticks since
+/// boot) is still alive: the pid alone is not an identity.
+#[cfg(target_os = "linux")]
+pub fn process_alive(pid: u32, start_time: u64) -> bool {
+    super::console::process_start_ticks(pid) == Some(start_time)
 }
 
 #[cfg(windows)]

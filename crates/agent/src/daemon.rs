@@ -635,6 +635,21 @@ where
     } else {
         None
     };
+    // On Linux a second daemon would take the socket over, so the sweep runs
+    // only when no daemon answers on it: launch directories a previous daemon
+    // left behind lose their secrets, and those of a box that is gone are
+    // removed with the placeholder directories the box left in its workspace.
+    #[cfg(target_os = "linux")]
+    if args.user {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            tracing::warn!(
+                socket = %socket.display(),
+                "another daemon answers on the socket; previous launches are left as they are"
+            );
+        } else if let Err(error) = launch::sweep(&args.state_dir, &launch::host::process_alive) {
+            tracing::warn!(error = %format!("{error:#}"), "sweep of previous sandboxed launches failed");
+        }
+    }
     // The sandbox engine is read at startup only; `mxc` is the only engine.
     let engine: Arc<dyn launch::engine::Engine> = match args.containment_engine {
         config::ContainmentEngine::Mxc => Arc::new(launch::engine::mxc::MxcEngine),
