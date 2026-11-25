@@ -100,7 +100,7 @@ tool in the box that tries to reach another site through the proxy fails.
 | Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is denied; an empty directory stands at each such path while the launch runs |
 | Configuration files that exist | read-only | read-only |
 | Terminal | same-terminal hosting, or a window | the caller's terminal, pipes or files; there is no window |
-| Wrap mode | launchers on the machine PATH, MSI recipe, violation scan, posture | launcher scripts, `linuxExecutable`, violation scan, posture; no package recipe |
+| Wrap mode | launchers on the machine PATH, MSI recipe, violation scan, posture | launcher scripts, `linuxExecutable`, `.deb` recipe for Claude Code, violation scan, posture |
 | Cleanup of launches left by a previous daemon | at startup | at startup |
 
 OpenCode: the box masks `/etc/opencode`. The system-wide configuration there
@@ -119,9 +119,19 @@ Windows, once outside the box:
 With more than one primed version the launch is refused, because a Linux
 executable carries no version the daemon could read without running it.
 
-An absent `.mcp.json`, `opencode.json` or `opencode.jsonc` in the workspace is
-held by an empty file, not a directory: OpenCode and Copilot CLI read those
-files and fail on a directory.
+An absent configuration file whose name ends in `.json` or `.jsonc`
+(`.mcp.json`, `opencode.json`, `.claude/settings.json` in a workspace that has
+a `.claude` directory) is held by an empty file that the box gets read-only,
+not by a directory and not by a masked path. The programs read those files:
+OpenCode and Copilot CLI fail on a directory, and Claude Code reports a
+settings error on a directory or a device file. The daemon removes the empty
+file when the launch ends.
+
+The box's environment: the bubblewrap backend passes the environment in its
+request to `bwrap` as arguments, and process arguments are readable by every
+local user. The environment carries the session pairing, so the request has no
+environment; the box's shell reads it from a file in the launch directory
+(mode 0600) before it starts the program.
 
 Git over ssh: the box reaches no port but the relay's, so the daemon serves
 ssh on Unix sockets in the launch directory. `SSH_AUTH_SOCK` names the agent
@@ -228,7 +238,24 @@ copy of the program somewhere else (in the home directory, for instance) is
 not the managed executable and is not counted. `aliasesPresent` is true when
 `/usr/local/bin/<program>` is a launcher script.
 
-Not there on Linux: a package recipe (the steps above are manual). In
-`mode: native` the daemon searches `~/.local/bin` and PATH; with the launcher
+A package recipe for Claude Code does steps 1 and 2 and turns the
+self-updater off. It runs on your infrastructure; the project distributes
+neither the binary nor a package:
+
+```sh
+scripts/linux-package/build-package.sh --claude-code-version 2.1.260 \
+  --agentdesktop-path /usr/bin/agentdesktop
+```
+
+It fetches the pinned version from Anthropic's release bucket, checks its
+SHA256 against the release manifest (and the manifest's GPG signature with
+`--vendor-public-key`), and builds
+`claude-code-managed_<version>-<revision>_<arch>.deb` with `dpkg-deb`. The
+package holds `/opt/anthropic/claude-code/claude`, the launcher
+`/usr/local/bin/claude` and
+`/etc/claude-code/managed-settings.d/40-agentdesktop-package.json`. There is no
+recipe for OpenCode, Copilot CLI or rpm.
+
+In `mode: native` the daemon searches `~/.local/bin` and PATH; with the launcher
 installed and no copy in the home directory it finds the launcher itself, and
 the launch fails with the launcher's refusal.
