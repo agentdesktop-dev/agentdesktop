@@ -139,6 +139,25 @@ impl MxcEngine {
             command_line.push(' ');
             command_line.push_str(arg);
         }
+        // The backend hands `env` to bwrap as `--setenv` arguments, readable
+        // by every local user in `/proc/<pid>/cmdline`. The environment
+        // carries the session pairing, so the box's shell reads it from the
+        // plan's file instead; a missing file ends the shell before the
+        // program starts.
+        let env = match &plan.env_file {
+            Some(file) => {
+                command_line = format!(
+                    ". {} && {command_line}",
+                    crate::launch::sh_quote(&render(file))
+                );
+                Vec::new()
+            }
+            None => plan
+                .env
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect(),
+        };
         Ok(BubblewrapRequest {
             version: "1.0.0".into(),
             containment: "bubblewrap".into(),
@@ -147,11 +166,7 @@ impl MxcEngine {
                 command_line,
                 cwd: render(&plan.cwd),
                 inherit_default_env: false,
-                env: plan
-                    .env
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect(),
+                env,
             },
             filesystem: MxcFilesystem {
                 readwrite_paths: plan.readwrite.iter().map(render).collect(),

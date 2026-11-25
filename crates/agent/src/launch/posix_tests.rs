@@ -157,23 +157,39 @@ fn placeholder_directories_of_denied_paths_are_removed_after_the_launch() {
     std::fs::create_dir(path("filled")).unwrap();
     std::fs::write(path("filled").join("x"), b"x").unwrap();
     std::fs::write(path("file"), b"x").unwrap();
-    // The daemon's own placeholder: an empty file for a named JSON entry,
-    // never for another recorded path and never over something that exists.
-    let denied_json = vec![path("opencode.json"), path("stub"), path(".opencode")];
+    // The daemon's own placeholder: an empty file for a JSON entry whose
+    // directory exists, never for another recorded path and never over
+    // something that exists.
+    std::fs::create_dir(path(".claude")).unwrap();
+    let denied_json = vec![
+        path("opencode.json"),
+        path("stub"),
+        path(".opencode"),
+        path(".claude/settings.json"),
+        path("absent/settings.json"),
+    ];
     let second = tempfile::tempdir().unwrap();
     record_denied_stubs(second.path(), &denied_json, &|path| path.exists()).unwrap();
-    create_file_placeholders(
-        second.path(),
-        workspace.path(),
-        &["opencode.json", "opencode.jsonc", ".opencode"],
-    )
-    .unwrap();
+    let created = create_file_placeholders(second.path()).unwrap();
+    assert_eq!(
+        created,
+        vec![path("opencode.json"), path(".claude/settings.json")]
+    );
+    assert_eq!(
+        std::fs::metadata(path(".claude/settings.json"))
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(!path("absent").exists());
     assert_eq!(std::fs::metadata(path("opencode.json")).unwrap().len(), 0);
     assert!(!path("opencode.jsonc").exists());
     assert!(path("stub").is_dir());
     assert!(!path(".opencode").exists());
     remove_denied_stubs(second.path());
     assert!(!path("opencode.json").exists());
+    assert!(!path(".claude/settings.json").exists());
+    assert!(path(".claude").is_dir());
     remove_denied_stubs(launch.path());
     assert!(!path("stub").exists());
     assert!(path("filled").join("x").exists());
@@ -196,7 +212,20 @@ fn the_bubblewrap_request_names_the_relay_as_the_only_way_out() {
     assert_eq!(request["containerId"], "agentdesktop-0123456789abcdef");
     assert_eq!(
         request["process"]["commandLine"],
-        r"exec '/home/dev/.local/share/claude/versions/2.1.0' '-p' 'it'\''s a test'"
+        format!(
+            r". '{LAUNCH_DIR}/box_env' && exec '/home/dev/.local/share/claude/versions/2.1.0' '-p' 'it'\''s a test'"
+        )
+    );
+    // The backend passes `env` as process arguments, so the request has
+    // none; the pairing is nowhere in it.
+    assert_eq!(request["process"]["env"], serde_json::json!([]));
+    assert!(!String::from_utf8_lossy(&bytes).contains("test-pairing"));
+    assert!(
+        request["filesystem"]["readonlyPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == format!("{LAUNCH_DIR}/box_env").as_str())
     );
     assert_eq!(request["process"]["cwd"], "/ws");
     assert_eq!(request["process"]["inheritDefaultEnv"], false);
@@ -484,4 +513,41 @@ fn a_commondir_the_box_creates_is_removed_after_the_launch() {
     assert!(!second.path().join(FORBIDDEN_NEW_FILE).exists());
     remove_denied_stubs(second.path());
     assert!(git.join("commondir").exists());
+}
+
+#[test]
+fn the_box_environment_file_exports_the_plan_environment() {
+    let env = BTreeMap::from([
+        ("PLAIN".to_owned(), "value".to_owned()),
+        ("QUOTED".to_owned(), "it's $HOME `x`\nline".to_owned()),
+        ("_OK9".to_owned(), String::new()),
+        ("bad-name".to_owned(), "dropped".to_owned()),
+        ("9BAD".to_owned(), "dropped".to_owned()),
+        (String::new(), "dropped".to_owned()),
+    ]);
+    assert_eq!(
+        crate::launch::box_env_contents(&env),
+        "export PLAIN='value'\nexport QUOTED='it'\\''s $HOME `x`\nline'\nexport _OK9=''\n"
+    );
+    // The plan of a POSIX launch names the file and its environment still
+    // carries the pairing for it; the file is written private.
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = posix_plan(&[], deny(), &[]);
+    assert_eq!(
+        plan.env_file.as_deref(),
+        Some(Path::new(LAUNCH_DIR).join("box_env").as_path())
+    );
+    plan.env_file = Some(dir.path().join("box_env"));
+    crate::launch::write_box_env(&plan).unwrap();
+    let written = std::fs::read_to_string(dir.path().join("box_env")).unwrap();
+    assert!(written.contains("test-pairing"), "{written}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("box_env"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }

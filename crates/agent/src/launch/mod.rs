@@ -939,7 +939,17 @@ pub(crate) fn plan_program(
         readwrite.push(PathBuf::from(join(&launch_dir, KNOWN_HOSTS_FILE)));
     }
 
+    // A POSIX box reads its environment from a file in the launch
+    // directory: the bubblewrap backend passes the request's environment as
+    // process arguments, which every local user can read, and the
+    // environment carries the session pairing.
+    let env_file = posix.then(|| PathBuf::from(join(&launch_dir, BOX_ENV_FILE)));
+    if env_file.is_some() {
+        readonly.push(join(&launch_dir, BOX_ENV_FILE));
+    }
+
     plan::LaunchPlan {
+        env_file,
         program: input.executable.clone(),
         args: input.args.clone(),
         window_title: profile.window_title,
@@ -953,6 +963,34 @@ pub(crate) fn plan_program(
         style,
         host_proxy: input.host_proxy,
     }
+}
+
+/// The file in the launch directory a POSIX box reads its environment from.
+pub(crate) const BOX_ENV_FILE: &str = "box_env";
+
+/// The plan's environment as shell `export` lines. A name the shell cannot
+/// export is left out.
+pub(crate) fn box_env_contents(env: &BTreeMap<String, String>) -> String {
+    let exportable = |name: &str| {
+        let mut bytes = name.bytes();
+        bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    env.iter()
+        .filter(|(name, _)| exportable(name))
+        .map(|(name, value)| format!("export {name}={}\n", sh_quote(value)))
+        .collect()
+}
+
+/// Writes the environment file of a plan that has one (mode 0600).
+pub(crate) fn write_box_env(plan: &plan::LaunchPlan) -> anyhow::Result<()> {
+    let Some(path) = &plan.env_file else {
+        return Ok(());
+    };
+    secure_fs::atomic_write(path, box_env_contents(&plan.env).as_bytes(), 0o600)
+        .with_context(|| format!("write {}", path.display()))
 }
 
 /// Creates `launch_dir` (private) and writes `request.json` (UTF-8, no BOM,
@@ -1905,7 +1943,7 @@ async fn start_launch(
     warn_on_open_egress(state.egress);
     let exists = |path: &Path| host.exists(path);
     let is_dir = |path: &Path| host.is_dir(path);
-    let launch_plan = plan_program(
+    let mut launch_plan = plan_program(
         &LaunchInput {
             style,
             host_proxy,
@@ -1931,18 +1969,10 @@ async fn start_launch(
         profile,
         input.model.as_deref(),
     );
-    let request_bytes = match state.engine.request(&launch_plan, &launch_id) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail(&launch_dir, format!("encode launch request: {error:#}")),
-    };
-    let request_path = match write_request(&launch_dir, &request_bytes) {
-        Ok(path) => path,
-        Err(error) => return fail(&launch_dir, format!("prepare launch: {error:#}")),
-    };
+    // Before the request is written: a file placeholder turns a denied path
+    // into a read-only one.
     if style == plan::PathStyle::Posix {
-        let mut file_names = profile::SHARED.workspace_union_entries.to_vec();
-        file_names.push(profile::SHARED.mcp_json);
-        if let Err(error) =
+        let prepared =
             record_denied_stubs(&launch_dir, &launch_plan.denied, &|path| host.exists(path))
                 .and_then(|()| {
                     record_forbidden_new(
@@ -1952,12 +1982,26 @@ async fn start_launch(
                         &|path| host.is_dir(path),
                     )
                 })
-                .and_then(|()| create_file_placeholders(&launch_dir, &input.cwd, &file_names))
-        {
-            return fail(&launch_dir, format!("prepare launch: {error}"));
+                .and_then(|()| create_file_placeholders(&launch_dir));
+        match prepared {
+            Ok(files) => {
+                launch_plan.denied.retain(|path| !files.contains(path));
+                launch_plan.readonly.extend(files);
+            }
+            Err(error) => return fail(&launch_dir, format!("prepare launch: {error}")),
         }
     }
-
+    let request_bytes = match state.engine.request(&launch_plan, &launch_id) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail(&launch_dir, format!("encode launch request: {error:#}")),
+    };
+    let request_path = match write_request(&launch_dir, &request_bytes) {
+        Ok(path) => path,
+        Err(error) => return fail(&launch_dir, format!("prepare launch: {error:#}")),
+    };
+    if let Err(error) = write_box_env(&launch_plan) {
+        return fail(&launch_dir, format!("prepare launch: {error:#}"));
+    }
     // Take the integrity snapshot before spawn
     let integrity_roots = integrity::integrity_paths_for(profile, &host.home(), &input.cwd);
     let integrity_fs = host.integrity_fs();
@@ -2500,12 +2544,14 @@ pub fn sweep(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> anyhow::Resu
             .and_then(|text| parse_pid_file(&text))
             .is_some_and(|(pid, start_time)| alive(pid, start_time));
         // Secrets go first either way, so a directory that cannot be removed
-        // as a whole never keeps a token behind. The generated gitconfig is
-        // one of them: it carries the launch's session pairing.
+        // as a whole never keeps a token behind. The generated gitconfig and
+        // the box's environment file are among them: they carry the launch's
+        // session pairing.
         for secret in [
             dir.join("credential"),
             dir.join("request.json"),
             dir.join(GIT_CONFIG_FILE),
+            dir.join(BOX_ENV_FILE),
         ] {
             let removed = if secret.is_dir() {
                 std::fs::remove_dir_all(&secret)
@@ -2558,21 +2604,25 @@ fn record_denied_stubs(
     std::fs::write(launch_dir.join(DENIED_STUBS_FILE), missing.join("\n"))
 }
 
-/// Creates an empty file at each recorded path directly under `cwd` whose
-/// name is one of `file_names` and ends in `.json` or `.jsonc`. The backend
-/// masks a denied file with `/dev/null` but a missing path with a directory,
-/// and a harness that reads such a configuration file whatever its settings
-/// (OpenCode reads `opencode.json`) fails on a directory. With the
-/// placeholder it reads an empty file. Never over an existing path.
-fn create_file_placeholders(launch_dir: &Path, cwd: &Path, file_names: &[&str]) -> io::Result<()> {
+/// Creates an empty file at each recorded path that ends in `.json` or
+/// `.jsonc` and whose directory exists, and returns those paths; the launch
+/// grants them read-only instead of denying them. The backend masks a
+/// missing denied path with a directory and an existing denied file with
+/// `/dev/null`, and a harness that reads such a configuration file fails on
+/// both: OpenCode on `opencode.json` as a directory, Claude Code on
+/// `.claude/settings.json` as a directory or a device, in a workspace that
+/// has a `.claude` directory without one. With the placeholder it reads an
+/// empty regular file it cannot write. Never over an existing path.
+fn create_file_placeholders(launch_dir: &Path) -> io::Result<Vec<PathBuf>> {
     let Ok(list) = std::fs::read_to_string(launch_dir.join(DENIED_STUBS_FILE)) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let mut created = Vec::new();
     for path in list.lines().map(Path::new) {
-        let named = file_names.iter().any(|name| {
-            (name.ends_with(".json") || name.ends_with(".jsonc")) && path == cwd.join(name)
-        });
-        if !named {
+        let json = path
+            .extension()
+            .is_some_and(|extension| extension == "json" || extension == "jsonc");
+        if !json {
             continue;
         }
         match std::fs::OpenOptions::new()
@@ -2580,12 +2630,18 @@ fn create_file_placeholders(launch_dir: &Path, cwd: &Path, file_names: &[&str]) 
             .create_new(true)
             .open(path)
         {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Ok(_) => created.push(path.to_path_buf()),
+            // Something is there already, or the directory is missing and
+            // the backend's placeholder for it hides this path as well.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                ) => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(created)
 }
 
 /// The file in a launch directory that names paths which did not exist when

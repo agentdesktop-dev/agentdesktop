@@ -35,6 +35,10 @@ pub(crate) struct LaunchPlan {
     /// The relay on the host, when the engine must name it as the box's only
     /// way out (a box that does not share host loopback).
     pub host_proxy: Option<SocketAddr>,
+    /// The file the box reads `env` from before the program starts, for an
+    /// engine that would otherwise expose the environment (POSIX plans).
+    /// The launch writes it; the engine's request then carries no `env`.
+    pub env_file: Option<PathBuf>,
 }
 
 /// How a launch writes paths, search paths and its command line. Profiles
