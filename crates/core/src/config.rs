@@ -183,6 +183,10 @@ pub struct ContainmentStartupConfig {
     /// without it. Read at startup only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_upstream: Option<EgressUpstreamConfig>,
+    /// The agentgateway egress listener used with `egress: gateway`. Read at
+    /// startup only; ignored with `--once` and `--dry-run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<EgressProxyConfig>,
     /// Git over the relay: the remotes the box may fetch from and push to, and
     /// the static credentials the relay attaches host-side. Absent = no git
     /// egress. Read at startup only.
@@ -204,6 +208,17 @@ pub struct EgressUpstreamConfig {
     /// credential in `Authorization`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<LlmGatewayAuthentication>,
+}
+
+/// The egress listener a launch's outbound requests are chained to.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressProxyConfig {
+    /// HTTPS URL of the egress listener. Read at startup only; ignored with
+    /// `--once` and `--dry-run`.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub url: Url,
 }
 
 /// Git repository access configuration.
@@ -650,6 +665,8 @@ pub enum ContainmentEgress {
     /// Loopback only.
     #[default]
     Deny,
+    /// Outbound requests go through the configured egress gateway.
+    Gateway,
 }
 
 impl ContainmentEgress {
@@ -3977,6 +3994,7 @@ programs:
             executor: executor.into(),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: None,
         }
@@ -4381,6 +4399,7 @@ programs:
             executor: std::path::PathBuf::from("/x/wxc-exec"),
             egress: super::ContainmentEgress::Deny,
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: None,
         };
@@ -4394,6 +4413,7 @@ programs:
             executor: std::path::PathBuf::from("/x/wxc-exec"),
             egress: super::ContainmentEgress::Allow,
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: None,
         };
@@ -4402,6 +4422,181 @@ programs:
             json_allow.get("egress").and_then(|v| v.as_str()),
             Some("allow"),
             "deny egress is serialized"
+        );
+    }
+
+    // PR 8 (AC 1, AC 20): `egress: gateway` and `egressProxy`.
+    fn gateway_cfg(
+        url: Option<&str>,
+        egress: super::ContainmentEgress,
+    ) -> super::ContainmentStartupConfig {
+        super::ContainmentStartupConfig {
+            executor: std::path::PathBuf::from("/x/wxc-exec"),
+            egress,
+            engine: super::ContainmentEngine::default(),
+            egress_proxy: url.map(|u| super::EgressProxyConfig {
+                url: url::Url::parse(u).unwrap(),
+            }),
+            egress_upstream: None,
+            git: None,
+        }
+    }
+
+    fn gateway_error(url: Option<&str>, egress: super::ContainmentEgress) -> String {
+        super::validate_containment_startup(&gateway_cfg(url, egress), false)
+            .expect_err("config is rejected")
+    }
+
+    #[test]
+    fn egress_gateway_valid_config_passes_and_parses() {
+        let cfg = gateway_cfg(
+            Some("https://egress.example.com"),
+            super::ContainmentEgress::Gateway,
+        );
+        assert_eq!(super::validate_containment_startup(&cfg, false), Ok(()));
+        let cfg = gateway_cfg(
+            Some("https://egress.example.com:8443/"),
+            super::ContainmentEgress::Gateway,
+        );
+        assert_eq!(super::validate_containment_startup(&cfg, false), Ok(()));
+
+        let config = super::parse_local_daemon(
+            "daemon:\n  containment:\n    executor: /x/wxc-exec\n    egress: gateway\n    egressProxy:\n      url: https://egress.example.com\n",
+        )
+        .expect("gateway config parses");
+        let containment = config.daemon.unwrap().containment.unwrap();
+        assert_eq!(containment.egress, super::ContainmentEgress::Gateway);
+        assert_eq!(
+            containment.egress_proxy.unwrap().url.as_str(),
+            "https://egress.example.com/"
+        );
+    }
+
+    #[test]
+    fn egress_proxy_unknown_field_rejected() {
+        assert!(
+            super::parse_local_daemon(
+                "daemon:\n  containment:\n    executor: /x/wxc-exec\n    egress: gateway\n    egressProxy:\n      urls: https://egress.example.com\n"
+            )
+            .is_err(),
+            "egressProxy.urls is an unknown field"
+        );
+    }
+
+    #[test]
+    fn egress_gateway_serializes_as_gateway() {
+        let cfg = gateway_cfg(
+            Some("https://egress.example.com"),
+            super::ContainmentEgress::Gateway,
+        );
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["egress"], "gateway");
+        assert!(json["egressProxy"]["url"].is_string());
+    }
+
+    #[test]
+    fn egress_gateway_without_proxy_url_rejected() {
+        assert_eq!(
+            gateway_error(None, super::ContainmentEgress::Gateway),
+            "daemon.containment.egress: gateway needs daemon.containment.egressProxy.url"
+        );
+    }
+
+    #[test]
+    fn egress_proxy_without_gateway_rejected() {
+        let msg = "daemon.containment.egressProxy is only used with daemon.containment.egress: gateway; remove it or set egress: gateway";
+        assert_eq!(
+            gateway_error(
+                Some("https://egress.example.com"),
+                super::ContainmentEgress::Deny
+            ),
+            msg
+        );
+        assert_eq!(
+            gateway_error(
+                Some("https://egress.example.com"),
+                super::ContainmentEgress::Allow
+            ),
+            msg
+        );
+    }
+
+    #[test]
+    fn egress_proxy_url_rules() {
+        let cases = [
+            (
+                "http://egress.example.com",
+                "daemon.containment.egressProxy.url must be an https:// URL",
+            ),
+            (
+                "https://user:pw@egress.example.com",
+                "daemon.containment.egressProxy.url cannot include credentials",
+            ),
+            (
+                "https://user@egress.example.com",
+                "daemon.containment.egressProxy.url cannot include credentials",
+            ),
+            (
+                "https://egress.example.com/some/path",
+                "daemon.containment.egressProxy.url cannot include a path",
+            ),
+            (
+                "https://egress.example.com?x=1",
+                "daemon.containment.egressProxy.url cannot include a query",
+            ),
+            (
+                "https://egress.example.com/#frag",
+                "daemon.containment.egressProxy.url cannot include a fragment",
+            ),
+        ];
+        for (url, message) in cases {
+            assert_eq!(
+                gateway_error(Some(url), super::ContainmentEgress::Gateway),
+                message,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn egress_gateway_rejected_at_parse_time_for_bad_config() {
+        let err = super::parse_local_daemon(
+            "daemon:\n  containment:\n    executor: /x/wxc-exec\n    egress: gateway\n",
+        )
+        .expect_err("gateway without a url is rejected when parsing");
+        assert!(
+            err.to_string()
+                .contains("egress: gateway needs daemon.containment.egressProxy.url"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn egress_gateway_rejected_on_windows() {
+        let mut cfg = gateway_cfg(
+            Some("https://egress.example.com"),
+            super::ContainmentEgress::Gateway,
+        );
+        cfg.executor = std::path::PathBuf::from(r"C:\mxc\wxc-exec.exe");
+        assert_eq!(
+            super::validate_containment_startup(&cfg, true),
+            Err("daemon.containment.egress: gateway is not available on Windows yet".to_owned())
+        );
+    }
+
+    #[test]
+    fn egress_gateway_keeps_egress_upstream_rules() {
+        let mut cfg = gateway_cfg(
+            Some("https://egress.example.com"),
+            super::ContainmentEgress::Gateway,
+        );
+        cfg.egress_upstream = Some(super::EgressUpstreamConfig {
+            url: url::Url::parse("http://git-egress.example.com").unwrap(),
+            authentication: None,
+        });
+        assert_eq!(
+            super::validate_containment_startup(&cfg, false),
+            Err("daemon.containment.egressUpstream.url must be an https:// URL".to_owned())
         );
     }
 
@@ -4432,6 +4627,7 @@ programs:
             executor: std::path::PathBuf::from("/x/wxc-exec"),
             egress: super::ContainmentEgress::Allow,
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: None,
         };
@@ -4669,6 +4865,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: upstream,
             git: Some(super::GitConfig {
                 allow: allow.iter().map(|s| (*s).to_owned()).collect(),
@@ -4762,6 +4959,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec!["https://github.com/org/".to_owned()],
@@ -4854,6 +5052,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec![],
@@ -4883,6 +5082,7 @@ programs:
                 executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
                 egress: super::ContainmentEgress::default(),
                 engine: super::ContainmentEngine::default(),
+                egress_proxy: None,
                 egress_upstream: None,
                 git: Some(super::GitConfig {
                     allow: vec![],
@@ -4937,6 +5137,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec![],
@@ -4965,6 +5166,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec![],
@@ -4993,6 +5195,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec![],
@@ -5017,6 +5220,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec![],
@@ -5046,6 +5250,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec![],
@@ -5066,6 +5271,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: None,
             git: Some(super::GitConfig {
                 allow: vec![],
@@ -5086,6 +5292,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: Some(super::EgressUpstreamConfig {
                 url: url::Url::parse("https://gateway.example.com/forward").unwrap(),
                 authentication: None,
@@ -5119,6 +5326,7 @@ programs:
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
+            egress_proxy: None,
             egress_upstream: Some(super::EgressUpstreamConfig {
                 url: url::Url::parse("https://gateway.example.com/forward").unwrap(),
                 authentication: None,

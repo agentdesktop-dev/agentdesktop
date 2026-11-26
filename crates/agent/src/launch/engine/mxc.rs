@@ -100,7 +100,8 @@ impl MxcEngine {
                 egress: MxcEgress {
                     default: match plan.egress {
                         agentdesktop_core::config::ContainmentEgress::Allow => "allow".into(),
-                        agentdesktop_core::config::ContainmentEgress::Deny => "deny".into(),
+                        agentdesktop_core::config::ContainmentEgress::Deny
+                        | agentdesktop_core::config::ContainmentEgress::Gateway => "deny".into(),
                     },
                 },
                 ingress: MxcIngress {

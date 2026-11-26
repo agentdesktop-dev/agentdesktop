@@ -107,6 +107,7 @@ fn executor_cfg(path: &str) -> ContainmentStartupConfig {
         executor: PathBuf::from(path),
         egress: agentdesktop_core::config::ContainmentEgress::default(),
         engine: agentdesktop_core::config::ContainmentEngine::default(),
+        egress_proxy: None,
         egress_upstream: None,
         git: None,
     }
@@ -4369,6 +4370,7 @@ fn posture_carries_engine_name() {
             executor: p("path/to/wxc-exec.exe"),
             egress: agentdesktop_core::config::ContainmentEgress::Allow,
             engine: agentdesktop_core::config::ContainmentEngine::Mxc,
+            egress_proxy: None,
             egress_upstream: None,
             git: None,
         }),
@@ -4391,6 +4393,7 @@ fn posture_carries_engine_when_containment_unavailable() {
             executor: p("path/to/missing.exe"),
             egress: agentdesktop_core::config::ContainmentEgress::Allow,
             engine: agentdesktop_core::config::ContainmentEngine::Mxc,
+            egress_proxy: None,
             egress_upstream: None,
             git: None,
         }),
@@ -5844,6 +5847,44 @@ fn claude_code_is_the_only_program_allowed_under_egress_allow() {
             program_preconditions(&config, program, ALLOW),
             Err(EGRESS_ALLOW_REFUSAL.to_owned()),
             "{program} (D1b)"
+        );
+    }
+}
+
+// PR 8 (AC 27): `egress: gateway` and the programs that need egress deny.
+
+#[test]
+fn require_egress_deny_accepts_gateway_and_refuses_allow() {
+    use agentdesktop_core::config::ContainmentEgress;
+    assert_eq!(require_egress_deny(ContainmentEgress::Gateway), Ok(()));
+    assert_eq!(require_egress_deny(ContainmentEgress::Deny), Ok(()));
+    assert!(require_egress_deny(ContainmentEgress::Allow).is_err());
+}
+
+#[test]
+fn all_three_programs_pass_their_preconditions_under_egress_gateway() {
+    let config = with_gateway(&format!("{VALID_6A_PROGRAMS}  claudeCode: {{}}\n"));
+    for program in ["claude-code", "opencode", "copilot"] {
+        assert_eq!(
+            program_preconditions(
+                &config,
+                program,
+                agentdesktop_core::config::ContainmentEgress::Gateway
+            ),
+            Ok(()),
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn opencode_and_copilot_still_fail_their_preconditions_under_egress_allow() {
+    let config = with_gateway(&format!("{VALID_6A_PROGRAMS}  claudeCode: {{}}\n"));
+    for program in ["opencode", "copilot"] {
+        assert_eq!(
+            program_preconditions(&config, program, ALLOW),
+            Err(EGRESS_ALLOW_REFUSAL.to_owned()),
+            "{program}"
         );
     }
 }

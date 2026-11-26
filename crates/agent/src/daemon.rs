@@ -976,6 +976,8 @@ where
                     git: containment_git,
                     egress_upstream: containment_egress_upstream,
                     box_aliases: box_aliases.into(),
+                    bound: None,
+                    egress: None,
                 },
             )
             .await
@@ -2770,6 +2772,7 @@ programs:
                 executor: PathBuf::from(r"C:\mxc\x64\wxc-exec.exe"),
                 egress: config::ContainmentEgress::default(),
                 engine: config::ContainmentEngine::default(),
+                egress_proxy: None,
                 egress_upstream: None,
                 git: None,
             }),

@@ -150,6 +150,51 @@ pub(crate) struct ProxyConfig {
     /// name, is served on the session-paired routes only. Empty on engines
     /// whose box shares host loopback.
     pub box_aliases: Arc<[String]>,
+    /// Set on a launch listener: the one session it serves, and the peer
+    /// check. `None` on the daemon listener.
+    pub bound: Option<LaunchBinding>,
+    /// Set only when the policy is `egress: gateway`.
+    pub egress: Option<EgressGateway>,
+}
+
+/// The session a launch listener is bound to.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct LaunchBinding {
+    pub session: Arc<str>,
+    /// `None` = no peer check.
+    pub peer_uid: Option<u32>,
+}
+
+/// The egress listener a launch's outbound requests are chained to.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct EgressGateway {
+    /// Scheme `http` or `https`.
+    pub proxy: url::Url,
+}
+
+/// Open tunnels per launch listener.
+pub(crate) const MAX_EGRESS_TUNNELS: usize = if cfg!(test) { 4 } else { 128 };
+/// Open tunnels in the daemon.
+#[allow(dead_code)]
+pub(crate) const MAX_EGRESS_TUNNELS_DAEMON: usize = 512;
+/// Wait for the gateway's response head.
+pub(crate) const EGRESS_HEAD_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(30)
+};
+
+/// The uid owning the TCP socket whose local address is `peer`, from the text
+/// of `/proc/net/tcp` and `/proc/net/tcp6`.
+#[allow(dead_code)]
+pub(crate) fn tcp_peer_uid(
+    _proc_net_tcp: &str,
+    _proc_net_tcp6: &str,
+    _peer: SocketAddr,
+) -> Option<u32> {
+    todo!("PR 8: tcp_peer_uid")
 }
 
 /// The address of the host, as a box on the MXC bubblewrap backend sees it:
@@ -181,6 +226,8 @@ impl std::fmt::Debug for ProxyConfig {
             )
             .field("egress_upstream", &self.egress_upstream)
             .field("box_aliases", &self.box_aliases)
+            .field("bound", &self.bound)
+            .field("egress", &self.egress)
             .finish()
     }
 }

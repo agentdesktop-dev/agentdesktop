@@ -243,6 +243,48 @@ fn the_bubblewrap_request_names_the_relay_as_the_only_way_out() {
     assert!(request.get("ui").is_none());
 }
 
+// PR 8 (AC 20): `gateway` gives the bubblewrap request `deny` gives; the
+// difference is in the relay.
+#[test]
+fn a_bubblewrap_request_under_gateway_equals_the_one_under_deny() {
+    let gateway = agentdesktop_core::config::ContainmentEgress::Gateway;
+    let args = ["-p", "hi"];
+    let under_deny = MxcEngine
+        .request(
+            &posix_plan(&["/ws/.git"], deny(), &args),
+            "0123456789abcdef",
+        )
+        .unwrap();
+    let under_gateway = MxcEngine
+        .request(
+            &posix_plan(&["/ws/.git"], gateway, &args),
+            "0123456789abcdef",
+        )
+        .unwrap();
+    let deny_json: serde_json::Value = serde_json::from_slice(&under_deny).unwrap();
+    let gateway_json: serde_json::Value = serde_json::from_slice(&under_gateway).unwrap();
+    assert_eq!(gateway_json["network"], deny_json["network"]);
+    assert_eq!(gateway_json["runtimeConfig"], deny_json["runtimeConfig"]);
+    assert_eq!(
+        gateway_json["network"]["egress"],
+        serde_json::json!({ "default": "deny" })
+    );
+}
+
+#[test]
+fn the_windows_request_under_gateway_emits_egress_deny() {
+    let plan = posix_plan(
+        &[],
+        agentdesktop_core::config::ContainmentEgress::Gateway,
+        &[],
+    );
+    let request = serde_json::to_value(MxcEngine.to_request(&plan, "0123456789abcdef")).unwrap();
+    assert_eq!(
+        request["network"]["egress"],
+        serde_json::json!({ "default": "deny" })
+    );
+}
+
 #[test]
 fn a_bubblewrap_request_refuses_open_egress_and_a_missing_relay() {
     let open = posix_plan(

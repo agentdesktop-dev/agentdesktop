@@ -213,6 +213,14 @@ impl SessionRegistry {
         })
     }
 
+    /// The session with this id, with its idle timeout restarted like
+    /// `authorize`. `None` for an unknown or expired id (an expired entry is
+    /// removed).
+    #[allow(dead_code)]
+    pub(crate) fn touch(&self, _id: &str, _now: u64) -> Option<SessionRef> {
+        todo!("PR 8: SessionRegistry::touch")
+    }
+
     /// Removes the session; `false` when no session has that id.
     pub(crate) fn revoke(&self, id: &str) -> bool {
         let mut entries = self.lock();
@@ -517,6 +525,54 @@ mod tests {
         let other = register_ok(&registry, "claude-code", "lab", TTL, 1_000);
         assert_ne!(session.id, other.id);
         assert_ne!(session.pairing, other.pairing);
+    }
+
+    // --- PR 8 AC 2: touch.
+
+    #[test]
+    fn touch_returns_the_session_and_extends_its_expiry() {
+        let registry = SessionRegistry::default();
+        let session = register_ok(&registry, "claude-code", "lab", TTL, 1_000);
+        assert_eq!(expires_of(&registry, &session.id, 1_000), 1_600);
+
+        let found = registry.touch(&session.id, 1_100).unwrap();
+        assert_eq!(found.id, session.id);
+        assert_eq!(found.client_id, "claude-code");
+        assert_eq!(expires_of(&registry, &session.id, 1_100), 1_700);
+    }
+
+    #[test]
+    fn touch_never_pulls_the_expiry_back() {
+        let registry = SessionRegistry::default();
+        let session = register_ok(&registry, "claude-code", "lab", TTL, 1_000);
+        assert!(registry.touch(&session.id, 1_100).is_some());
+        assert!(registry.touch(&session.id, 900).is_some());
+        assert_eq!(expires_of(&registry, &session.id, 1_100), 1_700);
+    }
+
+    #[test]
+    fn touch_of_an_unknown_id_is_none() {
+        let registry = SessionRegistry::default();
+        register_ok(&registry, "claude-code", "lab", TTL, 1_000);
+        assert!(registry.touch("0000000000000000", 1_001).is_none());
+    }
+
+    #[test]
+    fn touch_of_an_expired_id_is_none_and_removes_the_entry() {
+        let registry = SessionRegistry::default();
+        let session = register_ok(&registry, "claude-code", "lab", TTL, 1_000);
+        assert!(registry.touch(&session.id, 1_600).is_none());
+        // Removed: a backward clock step does not revive it.
+        assert!(registry.touch(&session.id, 1_001).is_none());
+        assert_eq!(registry.len(1_001), 0);
+    }
+
+    #[test]
+    fn touch_of_a_revoked_id_is_none() {
+        let registry = SessionRegistry::default();
+        let session = register_ok(&registry, "claude-code", "lab", TTL, 1_000);
+        assert!(registry.revoke(&session.id));
+        assert!(registry.touch(&session.id, 1_001).is_none());
     }
 
     #[test]

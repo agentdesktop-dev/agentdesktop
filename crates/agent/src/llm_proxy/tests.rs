@@ -332,6 +332,8 @@ fn default_config() -> ProxyConfig {
         git: None,
         egress_upstream: None,
         box_aliases: Arc::from(Vec::new()),
+        bound: None,
+        egress: None,
     }
 }
 
@@ -4012,6 +4014,7 @@ fn validate_containment_egress_upstream_url() {
         executor: PathBuf::from("C:\\wxc\\wxc-exec.exe"),
         egress: Default::default(),
         engine: Default::default(),
+        egress_proxy: None,
         egress_upstream: Some(EgressUpstreamConfig {
             url: Url::from_str("https://gateway.example.com/forward").unwrap(),
             authentication: None,
@@ -4055,6 +4058,7 @@ fn validate_containment_git_urls_must_be_https() {
         executor: PathBuf::from("C:\\wxc\\wxc-exec.exe"),
         egress: Default::default(),
         engine: Default::default(),
+        egress_proxy: None,
         egress_upstream: None,
         git: Some(GitConfig {
             allow: vec!["https://github.com/org/".to_string()],
@@ -5742,6 +5746,1201 @@ async fn revocation_during_body_upload_sends_nothing_upstream() {
         proxy.abort();
         upstream_task.abort();
         drop(dir);
+    })
+    .await
+    .unwrap();
+}
+
+// ===========================================================================
+// PR 8: outbound traffic through the egress gateway (`egress: gateway`).
+//
+// The gateway is a plain-HTTP stand-in on loopback (`GatewayStub`); TLS to
+// the gateway is a lab item. Credentials: the OIDC state answers "identity"
+// as a freshly fetched credential; the controller-JWT state takes a seeded
+// cache entry, which stands in for a cached credential.
+// ===========================================================================
+
+#[derive(Clone)]
+enum StubReply {
+    /// `HTTP/1.1 <status>` with an empty body; the connection stays open.
+    Status(u16),
+    /// `HTTP/1.1 <status>` with a body.
+    Body(u16, &'static str),
+    /// `200`, then echo every byte until either side closes.
+    Tunnel,
+    /// Accept, read the head, never answer.
+    Silent,
+}
+
+struct GatewayStub {
+    address: SocketAddr,
+    /// Every request head received (request line and headers, CRLF-joined).
+    heads: Arc<std::sync::Mutex<Vec<String>>>,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+    /// Tunnels that ended on the stub's side.
+    tunnels_closed: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for GatewayStub {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl GatewayStub {
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
+    }
+
+    fn requests(&self) -> usize {
+        self.heads.lock().unwrap().len()
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn tunnels_closed(&self) -> usize {
+        self.tunnels_closed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The values of the header `name` (any case) in request `index`.
+    fn header_values(&self, index: usize, name: &str) -> Vec<String> {
+        header_values(&self.heads()[index], name)
+    }
+}
+
+fn header_values(head: &str, name: &str) -> Vec<String> {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+        .collect()
+}
+
+fn header_names(head: &str) -> Vec<String> {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, _)| key.trim().to_ascii_lowercase())
+        .collect()
+}
+
+async fn read_head_bytes(stream: &mut TcpStream) -> Option<String> {
+    let mut buffer = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buffer.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte).await {
+            Ok(1) => buffer.push(byte[0]),
+            _ => return None,
+        }
+    }
+    String::from_utf8(buffer).ok()
+}
+
+/// Replies come from `script` in order; the last one repeats.
+async fn gateway_stub(script: Vec<StubReply>) -> GatewayStub {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let heads: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let tunnels_closed = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let task = {
+        let heads = heads.clone();
+        let connections = connections.clone();
+        let tunnels_closed = tunnels_closed.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                connections.fetch_add(1, Ordering::SeqCst);
+                let heads = heads.clone();
+                let tunnels_closed = tunnels_closed.clone();
+                let counter = counter.clone();
+                let script = script.clone();
+                tokio::spawn(async move {
+                    while let Some(head) = read_head_bytes(&mut stream).await {
+                        let length = header_values(&head, "content-length")
+                            .first()
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let mut body = vec![0u8; length];
+                        if stream.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        heads.lock().unwrap().push(head);
+                        let index = counter.fetch_add(1, Ordering::SeqCst);
+                        let reply = script
+                            .get(index)
+                            .or_else(|| script.last())
+                            .cloned()
+                            .unwrap_or(StubReply::Status(200));
+                        match reply {
+                            StubReply::Silent => {
+                                std::future::pending::<()>().await;
+                            }
+                            StubReply::Status(status) => {
+                                let text =
+                                    format!("HTTP/1.1 {status} Stub\r\ncontent-length: 0\r\n\r\n");
+                                if stream.write_all(text.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            StubReply::Body(status, body) => {
+                                let text = format!(
+                                    "HTTP/1.1 {status} Stub\r\ncontent-length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                if stream.write_all(text.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            StubReply::Tunnel => {
+                                if stream
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                let (mut reader, mut writer) = stream.split();
+                                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                                tunnels_closed.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        })
+    };
+    GatewayStub {
+        address,
+        heads,
+        connections,
+        tunnels_closed,
+        task,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RelayState {
+    /// OIDC identity: the credential is "identity", fetched on every request.
+    Oidc,
+    /// Controller JWT: the credential is whatever the test seeds in the cache.
+    ControllerJwt,
+    /// `llmGateway` without `authentication`.
+    NoAuthentication,
+}
+
+/// The model-gateway address the states below name; nothing listens there.
+const MODEL_GATEWAY: &str = "127.0.0.1:9";
+
+struct Relay {
+    proxy: SocketAddr,
+    alias: String,
+    session: sessions::Session,
+    sessions: SessionRegistry,
+    cache: Arc<CredentialCache>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Relay {
+    fn cache_key() -> String {
+        format!("claude-code\u{0}http://{MODEL_GATEWAY}/\u{0}agentgateway")
+    }
+
+    fn seed(&self, credential: &str) {
+        self.cache.insert(
+            &Self::cache_key(),
+            "device-test",
+            &agentdesktop_core::model::LlmGatewayCredential {
+                credential: credential.to_owned(),
+                expires_at_unix_seconds: now_unix() + 600,
+            },
+        );
+    }
+
+    fn cached(&self) -> Option<String> {
+        self.cache.get(&Self::cache_key(), "device-test")
+    }
+}
+
+async fn relay_state(kind: RelayState, model: SocketAddr) -> (tempfile::TempDir, AppState) {
+    match kind {
+        RelayState::Oidc => request_source_state(model).await,
+        RelayState::ControllerJwt => controller_jwt_state(model, false).await,
+        RelayState::NoAuthentication => {
+            let (dir, mut state) = request_source_state(model).await;
+            state.config.llm_gateway.as_mut().unwrap().authentication = None;
+            (dir, state)
+        }
+    }
+}
+
+/// A launch listener bound to one new `claude-code` session. `gateway` is
+/// the stand-in for `egress: gateway`; `None` is a policy other than
+/// `gateway`.
+async fn bound_relay(
+    kind: RelayState,
+    gateway: Option<SocketAddr>,
+    peer_uid: Option<u32>,
+) -> Relay {
+    bound_relay_with_model(kind, gateway, peer_uid, MODEL_GATEWAY.parse().unwrap()).await
+}
+
+async fn bound_relay_with_model(
+    kind: RelayState,
+    gateway: Option<SocketAddr>,
+    peer_uid: Option<u32>,
+    model: SocketAddr,
+) -> Relay {
+    let (dir, state) = relay_state(kind, model).await;
+    let mut config = default_config();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let alias = format!("10.0.2.2:{}", proxy.port());
+    let session = new_session(&config.sessions, "claude-code");
+    config.box_aliases = Arc::from(vec![alias.clone()]);
+    config.bound = Some(LaunchBinding {
+        session: Arc::from(session.id.as_str()),
+        peer_uid,
+    });
+    config.egress = gateway.map(|address| EgressGateway {
+        proxy: url::Url::parse(&format!("http://{address}/")).unwrap(),
+    });
+    let sessions = config.sessions.clone();
+    let cache = Arc::new(CredentialCache::default());
+    let task = tokio::spawn(serve_with_cache(listener, state, config, cache.clone()));
+    Relay {
+        proxy,
+        alias,
+        session,
+        sessions,
+        cache,
+        task,
+        _dir: dir,
+    }
+}
+
+/// A CONNECT (or any request) sent on a fresh connection; the response head
+/// is read, the stream is kept for the tunnel or the error body.
+struct Exchange {
+    status: u16,
+    head: String,
+    stream: TcpStream,
+}
+
+async fn exchange(proxy: SocketAddr, request: &str) -> Exchange {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let head = tokio::time::timeout(Duration::from_secs(8), read_head_bytes(&mut stream))
+        .await
+        .expect("no response head in time")
+        .expect("the connection closed before a response head");
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {head:?}"));
+    Exchange {
+        status,
+        head,
+        stream,
+    }
+}
+
+impl Exchange {
+    /// Status, `error.code` and `error.message` of a JSON refusal.
+    async fn error(mut self) -> (u16, String, String) {
+        let length = header_values(&self.head, "content-length")
+            .first()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("a refusal has a Content-Length: {:?}", self.head));
+        let mut body = vec![0u8; length];
+        self.stream.read_exact(&mut body).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| panic!("no JSON body: {:?}", String::from_utf8_lossy(&body)));
+        (
+            self.status,
+            json["error"]["code"].as_str().unwrap_or("").to_owned(),
+            json["error"]["message"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+}
+
+fn connect_request(target: &str, extra: &str) -> String {
+    format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{extra}\r\n")
+}
+
+/// Writes `bytes` and expects them back, through a tunnel.
+async fn echo_through(stream: &mut TcpStream, bytes: &[u8]) {
+    stream.write_all(bytes).await.unwrap();
+    let mut back = vec![0u8; bytes.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut back))
+        .await
+        .expect("no echo in time")
+        .unwrap();
+    assert_eq!(back, bytes);
+}
+
+/// Whether the stream ends (EOF or reset) within `within`.
+async fn closes_within(stream: &mut TcpStream, within: Duration) -> bool {
+    let mut buffer = [0u8; 64];
+    match tokio::time::timeout(within, stream.read(&mut buffer)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => true,
+        Ok(Ok(_)) => false,
+        Err(_) => false,
+    }
+}
+
+async fn eventually(within: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    condition()
+}
+
+fn own_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").unwrap().uid()
+}
+
+// --- AC 2 lives in sessions.rs; AC 25: tcp_peer_uid.
+
+const PROC_TCP_HEAD: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+
+#[test]
+fn tcp_peer_uid_finds_the_row_of_an_ipv4_peer() {
+    let tcp = format!(
+        "{PROC_TCP_HEAD}   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1234        0 23456 1 0000000000000000 20 4 30 10 -1\n"
+    );
+    let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    assert_eq!(tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer), Some(1234));
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    assert_eq!(tcp_peer_uid(&tcp, PROC_TCP_HEAD, listener), Some(1000));
+}
+
+#[test]
+fn tcp_peer_uid_finds_the_row_of_an_ipv6_peer() {
+    let tcp6 = format!(
+        "{PROC_TCP_HEAD}   0: 00000000000000000000000001000000:2382 00000000000000000000000001000000:D2F2 01 00000000:00000000 00:00000000 00000000  1001        0 34567 1 0000000000000000 20 4 30 10 -1\n"
+    );
+    let peer: SocketAddr = "[::1]:9090".parse().unwrap();
+    assert_eq!(tcp_peer_uid(PROC_TCP_HEAD, &tcp6, peer), Some(1001));
+}
+
+#[test]
+fn tcp_peer_uid_is_none_without_a_matching_row() {
+    let tcp = format!(
+        "{PROC_TCP_HEAD}   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0\n"
+    );
+    // Another port, another address, the other family.
+    for peer in ["127.0.0.1:8081", "127.0.0.2:8080", "[::1]:8080"] {
+        assert_eq!(
+            tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer.parse().unwrap()),
+            None,
+            "{peer}"
+        );
+    }
+    // The remote column is not the peer.
+    let remote = format!(
+        "{PROC_TCP_HEAD}   0: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1234        0 23456 1 0000000000000000 20 4 30 10 -1\n"
+    );
+    assert_eq!(
+        tcp_peer_uid(&remote, PROC_TCP_HEAD, "127.0.0.1:8080".parse().unwrap()),
+        None
+    );
+}
+
+#[test]
+fn tcp_peer_uid_is_none_for_malformed_text() {
+    let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    for text in [
+        "",
+        "garbage\nmore garbage\n",
+        "   0: nothex:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000\n",
+        "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  notauid 0 1\n",
+        "   0: 0100007F:1F90\n",
+    ] {
+        assert_eq!(tcp_peer_uid(text, text, peer), None, "{text:?}");
+    }
+}
+
+// --- AC 3, AC 4, AC 5, AC 6, AC 17: what a listener serves and refuses.
+
+#[tokio::test]
+async fn bound_listener_serves_its_session_and_refuses_another_sessions_pairing() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        let relay = bound_relay_with_model(RelayState::Oidc, None, None, upstream).await;
+        let other = new_session(&relay.sessions, "claude-code");
+
+        let request = |pairing: &str| {
+            format!(
+                "POST /sandbox/v1/messages HTTP/1.1\r\nHost: {}\r\n{PAIRING_HEADER}: {pairing}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                relay.alias
+            )
+        };
+        let (status, text) = raw_http(relay.proxy, request(&relay.session.pairing)).await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let (status, text) = raw_http(relay.proxy, request(&other.pairing)).await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "pairing_invalid");
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing was forwarded");
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn bound_listener_refuses_a_loopback_host() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        let relay = bound_relay_with_model(RelayState::Oidc, None, None, upstream).await;
+        for host in [
+            format!("127.0.0.1:{}", relay.proxy.port()),
+            format!("localhost:{}", relay.proxy.port()),
+        ] {
+            let (status, text) = raw_http(
+                relay.proxy,
+                format!(
+                    "POST /sandbox/v1/messages HTTP/1.1\r\nHost: {host}\r\n{PAIRING_HEADER}: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                    relay.session.pairing
+                ),
+            )
+            .await;
+            assert_eq!(status, 403, "{host}: {text}");
+            assert_eq!(raw_error_code(&text), "host_not_allowed", "{host}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing was forwarded");
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// A listener without `bound` refuses `CONNECT` as before this PR, whether
+/// or not `egress` is set; the gateway is never contacted.
+#[tokio::test]
+async fn an_unbound_listener_refuses_connect_with_and_without_egress() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        for egress in [None, Some(stub.address)] {
+            let (dir, state) = request_source_state(MODEL_GATEWAY.parse().unwrap()).await;
+            let mut config = default_config();
+            config.egress = egress.map(|address| EgressGateway {
+                proxy: url::Url::parse(&format!("http://{address}/")).unwrap(),
+            });
+            let session = new_session(&config.sessions, "claude-code");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = listener.local_addr().unwrap();
+            let task = tokio::spawn(serve(listener, state, config));
+            let auth =
+                base64::engine::general_purpose::STANDARD.encode(format!("{}:", session.pairing));
+
+            let reply = exchange(proxy, &connect_request("example.com:443", "")).await;
+            let (status, code, _) = reply.error().await;
+            assert_eq!(
+                (status, code.as_str()),
+                (403, "pairing_invalid"),
+                "{egress:?}"
+            );
+            let reply = exchange(
+                proxy,
+                &connect_request(
+                    "example.com:443",
+                    &format!("Proxy-Authorization: Basic {auth}\r\n"),
+                ),
+            )
+            .await;
+            let (status, code, _) = reply.error().await;
+            assert_eq!(
+                (status, code.as_str()),
+                (403, "egress_not_supported"),
+                "{egress:?}"
+            );
+            task.abort();
+            drop(dir);
+        }
+        assert_eq!(stub.connections(), 0, "nothing reached the gateway");
+    })
+    .await
+    .unwrap();
+}
+
+/// Under a policy other than `gateway` a bound listener refuses `CONNECT`
+/// and proxy-form requests for other hosts, without a pairing.
+#[tokio::test]
+async fn bound_listener_without_egress_refuses_connect_and_proxy_form_unpaired() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let relay = bound_relay(RelayState::Oidc, None, None).await;
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, _) = reply.error().await;
+        assert_eq!((status, code.as_str()), (403, "egress_not_supported"));
+
+        let reply = exchange(
+            relay.proxy,
+            "GET http://example.com/file HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (status, code, _) = reply.error().await;
+        assert_eq!((status, code.as_str()), (403, "egress_not_supported"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_form_request_for_the_listeners_own_alias_is_still_served_as_origin_form() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        let stub = gateway_stub(vec![StubReply::Status(200)]).await;
+        let relay =
+            bound_relay_with_model(RelayState::Oidc, Some(stub.address), None, upstream).await;
+        let (status, text) = raw_http(
+            relay.proxy,
+            format!(
+                "POST http://{alias}/sandbox/v1/messages HTTP/1.1\r\nHost: {alias}\r\n{PAIRING_HEADER}: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                relay.session.pairing,
+                alias = relay.alias
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(stub.connections(), 0, "the gateway saw nothing");
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 7, AC 8: a CONNECT through the gateway.
+
+#[tokio::test]
+async fn connect_is_chained_to_the_gateway_with_the_relays_identity_headers() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        // A listener standing in for the target: the relay must not dial it.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_name = format!("127.0.0.1:{}", target.local_addr().unwrap().port());
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+
+        let mut reply = exchange(
+            relay.proxy,
+            &connect_request(
+                &target_name,
+                "Proxy-Authorization: Basic Ym94OnNlY3JldA==\r\nProxy-Connection: keep-alive\r\nUser-Agent: boxed-curl/1\r\nX-Box-Marker: leak\r\nx-agentdesktop-pairing: box-pairing\r\nx-agentdesktop-session: forged\r\n",
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        echo_through(&mut reply.stream, b"ping").await;
+        echo_through(&mut reply.stream, b"pong").await;
+
+        assert_eq!(stub.requests(), 1);
+        let head = &stub.heads()[0];
+        assert_eq!(
+            head.split("\r\n").next().unwrap(),
+            format!("CONNECT {target_name} HTTP/1.1"),
+            "the target reaches the gateway unchanged"
+        );
+        assert_eq!(
+            stub.header_values(0, "proxy-authorization"),
+            vec!["Bearer identity".to_owned()]
+        );
+        assert_eq!(
+            stub.header_values(0, "x-agentdesktop-session"),
+            vec![relay.session.id.clone()]
+        );
+        assert_eq!(
+            stub.header_values(0, "x-agentdesktop-program"),
+            vec!["claude-code".to_owned()]
+        );
+        for leaked in [
+            "x-box-marker",
+            "user-agent",
+            "proxy-connection",
+            "x-agentdesktop-pairing",
+        ] {
+            assert!(
+                stub.header_values(0, leaked).is_empty(),
+                "{leaked} was forwarded: {head}"
+            );
+        }
+        assert!(!head.contains("Ym94OnNlY3JldA=="), "{head}");
+        assert!(!head.contains("box-pairing"), "{head}");
+        assert!(!head.contains(&*relay.session.pairing), "{head}");
+
+        // AC 8: the relay never dialled the target itself.
+        assert!(no_connection_arrives(&target).await);
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 9, AC 10: what the gateway answers, and the credential cache.
+
+#[tokio::test]
+async fn gateway_404_and_403_are_a_refusal_without_retry_and_keep_the_cached_credential() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for status in [404u16, 403] {
+            let stub = gateway_stub(vec![StubReply::Status(status)]).await;
+            let relay = bound_relay(RelayState::ControllerJwt, Some(stub.address), None).await;
+            relay.seed("good");
+            let reply = exchange(relay.proxy, &connect_request("example.org:443", "")).await;
+            let (code_status, code, message) = reply.error().await;
+            assert_eq!(
+                (code_status, code.as_str()),
+                (403, "egress_refused"),
+                "{status}"
+            );
+            assert_eq!(
+                message, "agentdesktop proxy: the egress gateway refused example.org",
+                "{status}"
+            );
+            assert_eq!(stub.requests(), 1, "{status}: no retry");
+            assert_eq!(
+                stub.header_values(0, "proxy-authorization"),
+                vec!["Bearer good".to_owned()]
+            );
+            assert_eq!(relay.cached().as_deref(), Some("good"), "{status}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A cached credential the gateway rejects is dropped and the request is
+/// retried once with a fresh one; here a fresh one needs a controller that
+/// does not exist, so the client gets the `/sandbox` route's credential
+/// error and the gateway saw the rejected credential exactly once.
+#[tokio::test]
+async fn gateway_401_on_a_cached_credential_drops_it_and_retries_with_a_fresh_one() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for proxy_form in [false, true] {
+            let stub = gateway_stub(vec![StubReply::Status(401)]).await;
+            let relay = bound_relay(RelayState::ControllerJwt, Some(stub.address), None).await;
+            relay.seed("stale");
+            let (status, code) = if proxy_form {
+                let (status, text) = raw_http(
+                    relay.proxy,
+                    "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                        .to_owned(),
+                )
+                .await;
+                (status, raw_error_code(&text))
+            } else {
+                let (status, code, _) =
+                    exchange(relay.proxy, &connect_request("example.com:443", ""))
+                        .await
+                        .error()
+                        .await;
+                (status, code)
+            };
+            assert_eq!(code, "agentdesktop_credential", "proxy_form={proxy_form} {status}");
+            assert_eq!(stub.requests(), 1, "the rejected credential was sent once");
+            assert_eq!(
+                stub.header_values(0, "proxy-authorization"),
+                vec!["Bearer stale".to_owned()]
+            );
+            assert_eq!(relay.cached(), None, "the rejected entry is dropped");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn gateway_401_and_407_on_a_fresh_credential_are_denied_without_retry() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for status in [401u16, 407] {
+            let stub = gateway_stub(vec![StubReply::Status(status)]).await;
+            let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+            let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+            let (code_status, code, _) = reply.error().await;
+            assert_eq!(
+                (code_status, code.as_str()),
+                (502, "egress_gateway_denied"),
+                "CONNECT {status}"
+            );
+            let (code_status, text) = raw_http(
+                relay.proxy,
+                "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+            )
+            .await;
+            assert_eq!(code_status, 502, "proxy-form {status}: {text}");
+            assert_eq!(raw_error_code(&text), "egress_gateway_denied");
+            assert_eq!(stub.requests(), 2, "{status}: one attempt per request");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 11: the gateway cannot be reached.
+
+#[tokio::test]
+async fn an_unreachable_gateway_is_502_egress_gateway_unreachable() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let relay = bound_relay(RelayState::Oidc, Some(closed), None).await;
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, _) = reply.error().await;
+        assert_eq!((status, code.as_str()), (502, "egress_gateway_unreachable"));
+        let (status, text) = raw_http(
+            relay.proxy,
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, 502, "{text}");
+        assert_eq!(raw_error_code(&text), "egress_gateway_unreachable");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_gateway_that_never_answers_is_unreachable_after_the_head_timeout() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stub = gateway_stub(vec![StubReply::Silent]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let started = std::time::Instant::now();
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, _) = reply.error().await;
+        let waited = started.elapsed();
+        assert_eq!((status, code.as_str()), (502, "egress_gateway_unreachable"));
+        assert!(
+            waited >= EGRESS_HEAD_TIMEOUT - Duration::from_millis(500),
+            "answered after {waited:?}, before the head timeout"
+        );
+        assert!(
+            waited < EGRESS_HEAD_TIMEOUT + Duration::from_secs(4),
+            "answered after {waited:?}"
+        );
+        assert_eq!(stub.requests(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 12: bad targets.
+
+#[tokio::test]
+async fn connect_targets_without_a_port_or_host_or_for_the_alias_are_bad_targets() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        for target in [
+            "example.com".to_owned(),
+            ":443".to_owned(),
+            relay.alias.clone(),
+        ] {
+            let reply = exchange(
+                relay.proxy,
+                &format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+            )
+            .await;
+            let (status, code, _) = reply.error().await;
+            assert_eq!(
+                (status, code.as_str()),
+                (400, "egress_bad_target"),
+                "{target}"
+            );
+        }
+        assert_eq!(stub.connections(), 0, "nothing was sent to the gateway");
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 13, AC 14: the session ends the tunnel.
+
+#[tokio::test]
+async fn revoking_the_session_closes_an_open_tunnel_on_both_ends() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let mut reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        echo_through(&mut reply.stream, b"before").await;
+
+        assert!(relay.sessions.revoke(&relay.session.id));
+        assert!(
+            closes_within(&mut reply.stream, Duration::from_secs(1)).await,
+            "the client end stays open after revocation"
+        );
+        assert!(
+            eventually(Duration::from_secs(1), || stub.tunnels_closed() == 1).await,
+            "the gateway end stays open after revocation"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn connect_for_a_session_that_is_not_live_is_refused_and_sends_nothing() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        assert!(relay.sessions.revoke(&relay.session.id));
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, _) = reply.error().await;
+        assert_eq!((status, code.as_str()), (403, "pairing_invalid"));
+        let (status, text) = raw_http(
+            relay.proxy,
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "pairing_invalid");
+        assert_eq!(stub.connections(), 0, "nothing reached the gateway");
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 15, AC 16, AC 24: proxy-form requests.
+
+#[tokio::test]
+async fn proxy_form_get_reaches_the_gateway_in_proxy_form_and_the_response_comes_back() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Body(200, "from the origin")]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let (status, text) = raw_http(
+            relay.proxy,
+            "GET http://example.com/some/path?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept: text/plain\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        assert!(text.ends_with("from the origin"), "{text}");
+        assert_eq!(stub.requests(), 1);
+        assert_eq!(
+            stub.heads()[0].split("\r\n").next().unwrap(),
+            "GET http://example.com/some/path?x=1 HTTP/1.1"
+        );
+        assert_eq!(
+            stub.header_values(0, "proxy-authorization"),
+            vec!["Bearer identity".to_owned()]
+        );
+        assert_eq!(stub.header_values(0, "accept"), vec!["text/plain".to_owned()]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn proxy_form_request_loses_the_boxs_credentials_and_identity_headers() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Status(204)]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let (status, text) = raw_http(
+            relay.proxy,
+            format!(
+                "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic Ym94OnNlY3JldA==\r\nProxy-Connection: keep-alive\r\nx-agentdesktop-pairing: {}\r\nx-agentdesktop-session: forged\r\nx-agentdesktop-program: forged\r\nX-Keep: yes\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                relay.session.pairing
+            ),
+        )
+        .await;
+        assert_eq!(status, 204, "{text}");
+        assert_eq!(stub.requests(), 1);
+        let head = &stub.heads()[0];
+        assert_eq!(
+            stub.header_values(0, "proxy-authorization"),
+            vec!["Bearer identity".to_owned()],
+            "{head}"
+        );
+        assert!(stub.header_values(0, "proxy-connection").is_empty(), "{head}");
+        let identity: Vec<String> = header_names(head)
+            .into_iter()
+            .filter(|name| name.starts_with("x-agentdesktop-"))
+            .collect();
+        assert!(identity.is_empty(), "{identity:?} in {head}");
+        assert!(!head.contains("forged"), "{head}");
+        assert!(!head.contains("Ym94OnNlY3JldA=="), "{head}");
+        assert!(!head.contains(&*relay.session.pairing), "{head}");
+        assert_eq!(stub.header_values(0, "x-keep"), vec!["yes".to_owned()]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_proxy_form_body_over_the_cap_is_413() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Status(200)]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_REQUEST_BODY + 1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(&vec![b'x'; MAX_REQUEST_BODY + 1]).await.unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(8), read_head_bytes(&mut stream))
+            .await
+            .unwrap()
+            .expect("a response");
+        let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+        let reply = Exchange {
+            status,
+            head,
+            stream,
+        };
+        let (status, code, _) = reply.error().await;
+        assert_eq!((status, code.as_str()), (413, "body_too_large"));
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 18: the tunnel bound.
+
+#[tokio::test]
+async fn the_tunnel_bound_answers_429_and_frees_a_slot_when_one_closes() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let mut open = Vec::new();
+        for n in 0..MAX_EGRESS_TUNNELS {
+            let mut reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+            assert_eq!(reply.status, 200, "tunnel {n}: {}", reply.head);
+            echo_through(&mut reply.stream, b"x").await;
+            open.push(reply);
+        }
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, _) = reply.error().await;
+        assert_eq!((status, code.as_str()), (429, "egress_tunnels_exhausted"));
+        assert_eq!(
+            stub.requests(),
+            MAX_EGRESS_TUNNELS,
+            "the refused CONNECT sent nothing"
+        );
+
+        drop(open.pop());
+        let mut again = None;
+        for _ in 0..50 {
+            let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+            if reply.status == 200 {
+                again = Some(reply);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut again = again.expect("a slot frees when a tunnel closes");
+        echo_through(&mut again.stream, b"y").await;
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 19: the request log.
+
+#[tokio::test]
+async fn request_log_of_a_chained_connect_says_gateway_and_of_a_refused_one_says_refuse() {
+    let (logs, _guard) = capture_logs();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let mut chained = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        assert_eq!(chained.status, 200);
+        echo_through(&mut chained.stream, b"x").await;
+
+        let refused = exchange(relay.proxy, &connect_request("example.com", "")).await;
+        assert_eq!(refused.status, 400);
+
+        let lines: Vec<String> = logs
+            .wait_for_lines(2)
+            .await
+            .into_iter()
+            .filter(|line| log_field(line, "method") == "CONNECT")
+            .collect();
+        let by_host = |host: &str| {
+            lines
+                .iter()
+                .find(|line| log_field(line, "host") == host)
+                .unwrap_or_else(|| panic!("no CONNECT line for {host} in {lines:?}"))
+                .clone()
+        };
+        let line = by_host("example.com:443");
+        assert_eq!(log_field(&line, "decision"), "gateway", "{line}");
+        assert_eq!(log_field(&line, "session"), relay.session.id, "{line}");
+        assert_eq!(log_field(&line, "client_id"), "claude-code", "{line}");
+        let line = by_host("example.com");
+        assert_eq!(log_field(&line, "decision"), "refuse", "{line}");
+        assert_eq!(log_field(&line, "session"), relay.session.id, "{line}");
+        assert!(!logs.text().contains("Bearer"), "no credential in the log");
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 21, AC 22, AC 23.
+
+#[tokio::test]
+async fn without_llm_gateway_authentication_connect_is_denied_and_sends_nothing() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::NoAuthentication, Some(stub.address), None).await;
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, message) = reply.error().await;
+        assert_eq!((status, code.as_str()), (403, "egress_gateway_denied"));
+        assert_eq!(
+            message,
+            "agentdesktop proxy: egress: gateway needs llmGateway.authentication"
+        );
+        assert_eq!(stub.connections(), 0, "nothing reached the gateway");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_gateway_500_on_connect_is_502_egress_gateway_error() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Status(500)]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, message) = reply.error().await;
+        assert_eq!((status, code.as_str()), (502, "egress_gateway_error"));
+        assert!(message.contains("500"), "{message}");
+        assert_eq!(stub.requests(), 1, "no retry");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_connect_restarts_the_bound_sessions_idle_timeout() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        // A session registered 300 s ago with a 3600 s timeout expires in 3300 s.
+        let (dir, state) = request_source_state(MODEL_GATEWAY.parse().unwrap()).await;
+        let mut config = default_config();
+        let aged = config
+            .sessions
+            .register(
+                "claude-code",
+                "aged",
+                SESSION_TTL,
+                now_unix().saturating_sub(300),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        config.box_aliases = Arc::from(vec![format!("10.0.2.2:{}", proxy.port())]);
+        config.bound = Some(LaunchBinding {
+            session: Arc::from(aged.id.as_str()),
+            peer_uid: None,
+        });
+        config.egress = Some(EgressGateway {
+            proxy: url::Url::parse(&format!("http://{}/", stub.address)).unwrap(),
+        });
+        let sessions = config.sessions.clone();
+        let task = tokio::spawn(serve(listener, state, config));
+        let expiry = |id: &str| {
+            sessions
+                .list(now_unix())
+                .into_iter()
+                .find(|info| info.id == id)
+                .unwrap()
+                .expires_at_unix_seconds
+        };
+        let before = expiry(&aged.id);
+        let mut reply = exchange(proxy, &connect_request("example.com:443", "")).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        echo_through(&mut reply.stream, b"x").await;
+        assert!(
+            expiry(&aged.id) > before,
+            "the CONNECT did not restart the idle timeout"
+        );
+        task.abort();
+        drop(dir);
+    })
+    .await
+    .unwrap();
+}
+
+// --- AC 26: the peer check (Linux).
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_peer_check_serves_the_daemons_user_and_closes_any_other() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        for (peer_uid, served) in [
+            (Some(own_uid()), true),
+            (Some(own_uid().wrapping_add(1)), false),
+        ] {
+            let relay =
+                bound_relay_with_model(RelayState::Oidc, None, peer_uid, upstream).await;
+            let before = seen.lock().unwrap().len();
+            let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+            let _ = stream
+                .write_all(
+                    format!(
+                        "POST /sandbox/v1/messages HTTP/1.1\r\nHost: {}\r\n{PAIRING_HEADER}: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                        relay.alias, relay.session.pairing
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let mut response = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+                .await
+                .expect("the connection stays open");
+            if served {
+                assert!(
+                    String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
+                    "{:?}",
+                    String::from_utf8_lossy(&response)
+                );
+                assert_eq!(seen.lock().unwrap().len(), before + 1);
+            } else {
+                assert!(
+                    response.is_empty(),
+                    "a foreign uid got a response: {:?}",
+                    String::from_utf8_lossy(&response)
+                );
+                assert_eq!(seen.lock().unwrap().len(), before, "nothing was forwarded");
+            }
+        }
+        upstream_task.abort();
     })
     .await
     .unwrap();
