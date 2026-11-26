@@ -2518,12 +2518,14 @@ async fn poll_task(
         // Stop the background tasks, then verify once against the launch
         // snapshot before the launch is recorded as exited.
         periodic.abort();
-        // The box is gone, and with it the mounts over the stubs.
-        remove_denied_stubs(&launch_dir);
-
+        // Verify before the placeholders go: they were in the snapshot, so
+        // removing them first reports every one of them as a file that
+        // disappeared during the launch.
         if integrity_check.verify_and_log(&launch_id).await {
             registry.set_integrity_drift(&launch_id);
         }
+        // The box is gone, and with it the mounts over the stubs.
+        remove_denied_stubs(&launch_dir);
         sessions.revoke(&session_id);
 
         registry.mark_exited(&launch_id, exit, host.now());
