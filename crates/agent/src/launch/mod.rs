@@ -1170,6 +1170,27 @@ struct IntegrityCheck {
     roots: Vec<integrity::IntegrityRoot>,
     baseline: BTreeMap<PathBuf, integrity::FileSnapshot>,
     fs: Arc<dyn integrity::IntegrityFs>,
+    /// The denied paths that did not exist at launch. The sandbox backend
+    /// puts an empty directory at each of them while the box runs; that is
+    /// not a change the box made.
+    placeholders: Arc<[PathBuf]>,
+}
+
+/// Whether a reported change is a placeholder of this launch and nothing
+/// more: something appeared at a denied path that did not exist at launch,
+/// and it is an empty directory or an empty file. Anything with content at
+/// such a path is a change.
+fn is_placeholder(placeholders: &[PathBuf], path: &Path, change: &integrity::Change) -> bool {
+    if change.kind != integrity::ChangeKind::Appeared || !placeholders.iter().any(|p| p == path) {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false),
+        Ok(metadata) if metadata.is_file() => metadata.len() == 0,
+        _ => false,
+    }
 }
 
 impl IntegrityCheck {
@@ -1192,6 +1213,9 @@ impl IntegrityCheck {
         };
         let mut any = false;
         for (path, change) in result.changed {
+            if is_placeholder(&self.placeholders, &path, &change) {
+                continue;
+            }
             any = true;
             let before_sha256 = format_sha256(&change.before);
             let after_sha256 = format_sha256(&change.after);
@@ -2082,6 +2106,7 @@ async fn start_launch(
         roots: integrity_roots,
         baseline,
         fs: integrity_fs,
+        placeholders: recorded_denied_stubs(&launch_dir).into(),
     };
 
     // Snapshot the managed-settings posture before spawning the executor.
@@ -2245,7 +2270,11 @@ async fn start_launch(
     let periodic = {
         let registry = state.registry.clone();
         let launch_id_clone = launch_id.clone();
+        let placeholders = integrity_check.placeholders.clone();
         let on_drift = Arc::new(move |path: PathBuf, change: integrity::Change| {
+            if is_placeholder(&placeholders, &path, &change) {
+                return;
+            }
             let before_sha256 = format_sha256(&change.before);
             let after_sha256 = format_sha256(&change.after);
             tracing::warn!(
@@ -2633,6 +2662,19 @@ pub fn sweep(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> anyhow::Resu
 /// The file in a launch directory that lists the denied paths which did not
 /// exist when the launch started, one per line.
 const DENIED_STUBS_FILE: &str = "denied-stubs";
+
+/// The paths `record_denied_stubs` wrote for this launch; none when it wrote
+/// nothing (a Windows launch).
+fn recorded_denied_stubs(launch_dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(launch_dir.join(DENIED_STUBS_FILE))
+        .map(|list| {
+            list.lines()
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Records the denied paths of a POSIX launch that do not exist yet. The
 /// bubblewrap backend masks a denied path by mounting over it; a missing one

@@ -657,3 +657,71 @@ fn a_posix_launch_without_a_launch_relay_is_an_error() {
     let error = relay_addresses(&MxcEngine, PathStyle::Posix, relay(), None, "sess-1").unwrap_err();
     assert_eq!(error.to_string(), "no launch relay is available");
 }
+
+// --- Placeholders are not integrity changes.
+
+#[test]
+fn an_empty_placeholder_at_a_recorded_path_is_not_a_change() {
+    use super::integrity::{Change, ChangeKind, FileSnapshot};
+    let dir = tempfile::tempdir().unwrap();
+    let appeared = |kind| Change {
+        kind,
+        before: FileSnapshot::Absent,
+        after: FileSnapshot::Absent,
+    };
+    let empty_dir = dir.path().join("hooks");
+    std::fs::create_dir(&empty_dir).unwrap();
+    let empty_file = dir.path().join("mcp.json");
+    std::fs::write(&empty_file, b"").unwrap();
+    let full_dir = dir.path().join("agents");
+    std::fs::create_dir(&full_dir).unwrap();
+    std::fs::write(full_dir.join("x.md"), b"x").unwrap();
+    let written = dir.path().join("settings.json");
+    std::fs::write(&written, b"{}").unwrap();
+    let unrecorded = dir.path().join("other");
+    std::fs::create_dir(&unrecorded).unwrap();
+    let recorded = vec![
+        empty_dir.clone(),
+        empty_file.clone(),
+        full_dir.clone(),
+        written.clone(),
+    ];
+
+    assert!(is_placeholder(
+        &recorded,
+        &empty_dir,
+        &appeared(ChangeKind::Appeared)
+    ));
+    assert!(is_placeholder(
+        &recorded,
+        &empty_file,
+        &appeared(ChangeKind::Appeared)
+    ));
+    // Content at a recorded path, a path that was not recorded, and any
+    // other kind of change are changes.
+    assert!(!is_placeholder(
+        &recorded,
+        &full_dir,
+        &appeared(ChangeKind::Appeared)
+    ));
+    assert!(!is_placeholder(
+        &recorded,
+        &written,
+        &appeared(ChangeKind::Appeared)
+    ));
+    assert!(!is_placeholder(
+        &recorded,
+        &unrecorded,
+        &appeared(ChangeKind::Appeared)
+    ));
+    assert!(!is_placeholder(
+        &recorded,
+        &empty_dir,
+        &appeared(ChangeKind::Modified)
+    ));
+    assert!(!is_placeholder(
+        &[],
+        &empty_dir,
+        &appeared(ChangeKind::Appeared)
+    ));
+}
