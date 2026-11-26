@@ -357,6 +357,17 @@
               "type": "null"
             }
           ]
+        },
+        "wsl": {
+          "description": "Contained launches in WSL distros from this Windows daemon. Absent:\nWSL launches are refused. Windows daemon only. Read at startup only\n(restart the daemon after changing it); ignored with `--once` and\n`--dry-run`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WslContainmentConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -1427,6 +1438,20 @@
         }
       },
       "additionalProperties": false
+    },
+    "WslContainmentConfig": {
+      "description": "Settings for contained launches in WSL distros.",
+      "type": "object",
+      "properties": {
+        "executor": {
+          "description": "Absolute path of `lxc-exec` inside the distros; one path for every\ndistro on the machine. A WSL launch still needs the Windows executor\nconfigured, because `daemon.containment` needs it.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "executor"
+      ]
     }
   }
 }

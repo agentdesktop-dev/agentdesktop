@@ -59,6 +59,8 @@
 |`daemon.containment.git.ssh`|object|Git over ssh: the box's ssh signs through a filtered agent proxy (the<br>key never enters the box) and reaches each host through a loopback<br>leg the daemon originates.|
 |`daemon.containment.git.ssh.hosts`|[]string|Bare hostnames (port fixed at 22) the box may fetch from and push to<br>over ssh; host-granular. Empty or absent: no ssh at all.|
 |`daemon.containment.git.ssh.keys`|[]string|SHA256 fingerprints (`SHA256:...`, as `ssh-add -l` prints them) of the<br>agent keys offered to the box. Empty or absent: no key is offered.<br>The literal `"*"` offers every key in the agent.|
+|`daemon.containment.wsl`|object|Contained launches in WSL distros from this Windows daemon. Absent:<br>WSL launches are refused. Windows daemon only. Read at startup only<br>(restart the daemon after changing it); ignored with `--once` and<br>`--dry-run`.|
+|`daemon.containment.wsl.executor`|string|Absolute path of `lxc-exec` inside the distros; one path for every<br>distro on the machine. A WSL launch still needs the Windows executor<br>configured, because `daemon.containment` needs it.|
 |`daemon.copilot`|object|GitHub Copilot CLI paths (`config` = the `providers.json` to manage;<br>defaults to `COPILOT_PROVIDERS_CONFIG`, `$COPILOT_HOME/providers.json`,<br>then `~/.copilot/providers.json`).|
 |`daemon.copilot.config`|string|Configuration file.|
 |`daemon.grok`|object|Grok Build paths.|

@@ -811,6 +811,12 @@ built from the recipe in `scripts/windows-package/`; the deployment guide is
 written without the key means `deny` to this daemon and `allow` to an older
 one; set the key explicitly if a rollback is possible.
 
+**Launches in WSL.** With `daemon.containment.wsl.executor` set on the
+Windows daemon, a harness started in a WSL2 distro runs in the Linux box
+there, with this daemon holding the session, the relay and the credential.
+See [docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md) for what the
+distro needs and what is not provided yet.
+
 **Egress through a gateway (Linux).** With `daemon.containment.egress: gateway`
 and `egressProxy.url` the box still has no direct outbound network. A boxed
 program's `CONNECT` and plain-HTTP proxy requests go to the relay, and the

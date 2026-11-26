@@ -36,6 +36,13 @@
 #   --agentdesktop-path P     absolute path of the agentdesktop binary on your
 #                             devices (default /usr/bin/agentdesktop); fixed
 #                             into the launcher, which never searches PATH
+#   --windows-client-path P   build the launcher for a WSL distro: the launch
+#                             is asked from the Windows agentdesktop daemon
+#                             through the Windows client at this path as the
+#                             distro sees it (for example
+#                             /mnt/c/Program Files/agentdesktop/agentdesktop.exe).
+#                             --agentdesktop-path then names the Linux
+#                             agentdesktop binary in the distro
 #   --claude-path F           an already obtained claude binary to package
 #                             instead of downloading one; verified the same way
 #   --vendor-public-key F     Anthropic's release-signing GPG public key
@@ -49,6 +56,7 @@ version=
 revision=0
 architecture=
 agentdesktop_path=/usr/bin/agentdesktop
+windows_client_path=
 claude_path=
 vendor_key=
 maintainer='Your organization <root@localhost>'
@@ -66,6 +74,7 @@ while [ $# -gt 0 ]; do
     --package-revision) revision=$2 ;;
     --architecture) architecture=$2 ;;
     --agentdesktop-path) agentdesktop_path=$2 ;;
+    --windows-client-path) windows_client_path=$2 ;;
     --claude-path) claude_path=$2 ;;
     --vendor-public-key) vendor_key=$2 ;;
     --maintainer) maintainer=$2 ;;
@@ -88,6 +97,21 @@ esac
 if printf '%s' "$agentdesktop_path" | grep -q '["$`\\|&]' ||
   [ "$(printf '%s' "$agentdesktop_path" | wc -l)" -ne 0 ]; then
   fail "--agentdesktop-path must not contain \" \$ \` \\ | & or a newline: '$agentdesktop_path'"
+fi
+# The same rules for the Windows client path, which must name an .exe.
+if [ -n "$windows_client_path" ]; then
+  case $windows_client_path in
+    /*) ;;
+    *) fail "--windows-client-path must be an absolute path: '$windows_client_path'" ;;
+  esac
+  if printf '%s' "$windows_client_path" | grep -q '["$`\\|&]' ||
+    [ "$(printf '%s' "$windows_client_path" | wc -l)" -ne 0 ]; then
+    fail "--windows-client-path must not contain \" \$ \` \\ | & or a newline: '$windows_client_path'"
+  fi
+  case $windows_client_path in
+    *.exe | *.EXE) ;;
+    *) fail "--windows-client-path must end in .exe: '$windows_client_path'" ;;
+  esac
 fi
 if printf '%s' "$maintainer" | grep -q . && [ "$(printf '%s' "$maintainer" | wc -l)" -ne 0 ]; then
   fail "--maintainer must be one line"
@@ -151,7 +175,13 @@ actual=$(sha256sum "$claude" | cut -d' ' -f1)
   fail "claude SHA256 '$actual' does not match the release manifest's '$expected'"
 chmod 755 "$claude"
 
-sed "s|{{agentdesktopPath}}|$agentdesktop_path|g" "$templates/claude.tmpl" >"$root/usr/local/bin/claude"
+if [ -n "$windows_client_path" ]; then
+  sed -e "s|{{agentdesktopPath}}|$agentdesktop_path|g" \
+    -e "s|{{windowsClientPath}}|$windows_client_path|g" \
+    "$templates/claude-wsl.tmpl" >"$root/usr/local/bin/claude"
+else
+  sed "s|{{agentdesktopPath}}|$agentdesktop_path|g" "$templates/claude.tmpl" >"$root/usr/local/bin/claude"
+fi
 chmod 755 "$root/usr/local/bin/claude"
 cp "$templates/managed-settings-dropin.json.tmpl" \
   "$root/etc/claude-code/managed-settings.d/40-agentdesktop-package.json"
