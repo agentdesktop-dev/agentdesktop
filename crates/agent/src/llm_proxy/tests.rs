@@ -7168,6 +7168,7 @@ async fn a_proxy_form_request_carries_the_targets_host_not_the_boxs() {
 /// A request that is refused for the policy does not keep its session alive.
 #[tokio::test]
 async fn a_connect_refused_without_a_gateway_does_not_restart_the_idle_timeout() {
+    let (logs, _guard) = capture_logs();
     tokio::time::timeout(Duration::from_secs(15), async {
         let relay = bound_relay(RelayState::Oidc, None, None).await;
         let expiry = || {
@@ -7187,6 +7188,11 @@ async fn a_connect_refused_without_a_gateway_does_not_restart_the_idle_timeout()
             .await;
         assert_eq!((status, code.as_str()), (403, "egress_not_supported"));
         assert_eq!(expiry(), before);
+        // The refusal is still logged as this session's.
+        let line = logs.wait_for_lines(1).await.remove(0);
+        assert_eq!(log_field(&line, "session"), relay.session.id, "{line}");
+        assert_eq!(log_field(&line, "client_id"), "claude-code", "{line}");
+        assert_eq!(log_field(&line, "decision"), "refuse", "{line}");
     })
     .await
     .unwrap();

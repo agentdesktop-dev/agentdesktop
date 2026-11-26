@@ -248,11 +248,20 @@ pub(super) async fn handle(
     // request that can go out keeps the session alive; one that is refused
     // for the policy must not, or a box could hold its session open forever.
     let Some(gateway) = &config.egress else {
-        return Err(if config.sessions.live(&binding.session, now_unix()) {
-            not_supported()
-        } else {
-            ProxyError::session_invalid()
-        });
+        // Read-only lookup: the line still says whose request it was.
+        let Some(session) = config
+            .sessions
+            .list(now_unix())
+            .into_iter()
+            .find(|session| *session.id == *binding.session)
+        else {
+            return Err(ProxyError::session_invalid());
+        };
+        if let Some(sandbox) = log.sandbox.as_mut() {
+            sandbox.session = Some(session.id);
+            sandbox.client_id = Some(session.client_id);
+        }
+        return Err(not_supported());
     };
     let session = config
         .sessions
