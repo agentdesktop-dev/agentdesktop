@@ -120,7 +120,11 @@ box -> relay (one listener per launch) -> agentgateway egress listener -> destin
 - A `401` or `407` from the gateway on a `CONNECT`, or a `407` on a
   plain-HTTP request, means it rejected the credential: the relay fetches a
   fresh one and tries once more, then answers `502 egress_gateway_denied`. A
-  `401` on a plain-HTTP request is the destination's and is passed through.
+  `401` on a plain-HTTP request is passed through, because it can be the
+  destination's. agentgateway answers `401`, not `407`, when it rejects the
+  credential, so a plain-HTTP request sent with an expired cached credential
+  gets that `401` too; the next `CONNECT` or model request renews the
+  credential.
 - A target with credentials in it (`http://user:password@host/`) is refused
   (`400 egress_bad_target`).
 - The relay authenticates with the device's LLM gateway credential
@@ -192,8 +196,13 @@ Limits to know:
   program can send workspace content to any host; the log shows where to.
 - `hostnames` do not restrict ports: a listed host is reachable on every
   port.
-- The gateway refuses loopback and link-local destinations by default.
-  Private networks it can reach are reachable from the box through it.
+- With an open route, whatever the gateway host can reach is reachable from
+  the box through it: private networks, and on agentgateway v1.7.0 also the
+  gateway host's own loopback addresses when the request is a `CONNECT`
+  (`CONNECT localhost:<port>` is tunnelled; only plain-HTTP requests to
+  loopback are refused). Do not use an open route on a gateway whose host has
+  services on loopback or a metadata endpoint that must stay private; an
+  allowlist does not have this problem, a name that is not listed is refused.
 - With an open route, OpenCode and Copilot CLI can reach other model
   providers and sign-in pages. List hosts if that matters.
 - Programs that ignore the proxy variables cannot reach anything. Node.js

@@ -837,8 +837,9 @@ for the listener configuration and the limits. Notes:
   agentgateway as `llmGateway.url`: any other host receives a token it could
   replay against the model gateway until it expires.
 - The gateway holds the allowlist. A route without `hostnames` lets every
-  destination through (open outbound, still authenticated and logged), and a
-  listed host is reachable on every port.
+  destination through (open outbound, still authenticated and logged),
+  including what only the gateway host can reach; a listed host is reachable
+  on every port.
 - The daemon log has one `LLM proxy sandbox request` line per outbound request
   (`decision="gateway"` or `"refuse"`) and one `egress tunnel closed` line per
   tunnel, with the byte counts and `reason` (`closed` or `revoked`).
