@@ -213,6 +213,29 @@ fn credential_rejected(
     }
 }
 
+/// Whether `host` (as written in a request target) is `localhost` or an IP
+/// literal for a loopback, link-local or unspecified address, in IPv4, IPv6
+/// or IPv4-mapped form.
+pub(super) fn names_local_address(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+    let local_v4 =
+        |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_link_local() || ip.is_unspecified();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => local_v4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some_and(local_v4)
+        }
+        Err(_) => false,
+    }
+}
+
 /// A `CONNECT`, or a proxy-form request for a host other than the listener,
 /// on a launch listener.
 pub(super) async fn handle(
@@ -284,6 +307,17 @@ pub(super) async fn handle(
     };
     if !well_formed {
         return Err(bad_target());
+    }
+    // A second line behind the gateway: with a route that lists no hosts the
+    // gateway would hand these to services on its own host. The relay does
+    // not resolve names, so a name that resolves there is the gateway's to
+    // refuse.
+    if names_local_address(request.uri().host().unwrap_or_default()) {
+        return Err(ProxyError::new(
+            StatusCode::FORBIDDEN,
+            "egress_refused",
+            "agentdesktop proxy: loopback, link-local and unspecified addresses are not reachable through the egress gateway",
+        ));
     }
 
     if connect {

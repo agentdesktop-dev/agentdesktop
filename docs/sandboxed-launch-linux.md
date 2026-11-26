@@ -196,13 +196,13 @@ Limits to know:
   program can send workspace content to any host; the log shows where to.
 - `hostnames` do not restrict ports: a listed host is reachable on every
   port.
-- With an open route, whatever the gateway host can reach is reachable from
-  the box through it: private networks, and on agentgateway v1.7.0 also the
-  gateway host's own loopback addresses when the request is a `CONNECT`
-  (`CONNECT localhost:<port>` is tunnelled; only plain-HTTP requests to
-  loopback are refused). Do not use an open route on a gateway whose host has
-  services on loopback or a metadata endpoint that must stay private; an
-  allowlist does not have this problem, a name that is not listed is refused.
+- The relay refuses targets written as `localhost` or as a loopback,
+  link-local or unspecified IP address (`403 egress_refused`) before the
+  gateway sees them. It does not resolve names: a name that resolves to such
+  an address is the gateway's to refuse, and agentgateway v1.7.0 does so for
+  plain-HTTP requests but tunnels a `CONNECT`. With an open route, private
+  networks the gateway host can reach are reachable from the box through it.
+  An allowlist has neither problem: a name that is not listed is refused.
 - With an open route, OpenCode and Copilot CLI can reach other model
   providers and sign-in pages. List hosts if that matters.
 - Programs that ignore the proxy variables cannot reach anything. Node.js

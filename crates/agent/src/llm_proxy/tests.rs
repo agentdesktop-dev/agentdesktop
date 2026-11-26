@@ -6345,7 +6345,9 @@ async fn connect_is_chained_to_the_gateway_with_the_relays_identity_headers() {
         let stub = gateway_stub(vec![StubReply::Tunnel]).await;
         // A listener standing in for the target: the relay must not dial it.
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_name = format!("127.0.0.1:{}", target.local_addr().unwrap().port());
+        // Named, not addressed: a loopback literal as the target is refused
+        // by the relay itself.
+        let target_name = format!("target.test:{}", target.local_addr().unwrap().port());
         let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
 
         let mut reply = exchange(
@@ -7244,6 +7246,57 @@ async fn a_tunnel_cut_with_its_launch_listener_is_still_logged_as_revoked() {
         assert_eq!(log_field(&line, "reason"), "revoked", "{line}");
         assert_eq!(log_field(&line, "session"), session.id, "{line}");
         assert_eq!(log_field(&line, "bytes_from_box"), "3", "{line}");
+    })
+    .await
+    .unwrap();
+}
+
+/// Loopback, link-local and unspecified targets are refused by the relay
+/// before anything is sent to the gateway; a private address is the
+/// gateway's to decide.
+#[tokio::test]
+async fn local_address_targets_are_refused_before_the_gateway() {
+    for (host, local) in [
+        ("localhost", true),
+        ("LOCALHOST.", true),
+        ("api.localhost", true),
+        ("127.0.0.1", true),
+        ("127.8.9.1", true),
+        ("0.0.0.0", true),
+        ("169.254.169.254", true),
+        ("[::1]", true),
+        ("[::]", true),
+        ("[fe80::1]", true),
+        ("[::ffff:127.0.0.1]", true),
+        ("10.0.0.1", false),
+        ("192.168.1.1", false),
+        ("localhost.example.com", false),
+        ("example.com", false),
+    ] {
+        assert_eq!(egress::names_local_address(host), local, "{host}");
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        for target in ["localhost:8443", "127.0.0.1:15000", "[::1]:443", "169.254.169.254:80"] {
+            let (status, code, _) = exchange(relay.proxy, &connect_request(target, ""))
+                .await
+                .error()
+                .await;
+            assert_eq!((status, code.as_str()), (403, "egress_refused"), "{target}");
+        }
+        let (status, text) = raw_http(
+            relay.proxy,
+            "GET http://localhost:15021/healthz/ready HTTP/1.1\r\nHost: localhost:15021\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "egress_refused");
+        assert_eq!(stub.connections(), 0, "nothing was sent to the gateway");
+        // A private address is not the relay's to refuse.
+        let reply = exchange(relay.proxy, &connect_request("10.0.0.1:443", "")).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
     })
     .await
     .unwrap();

@@ -151,6 +151,13 @@ impl LaunchHost for HostEnvironment {
     /// The Git root above the first `git.exe` on the daemon's PATH, when that
     /// directory is one of Git for Windows' launcher directories.
     fn git_dir(&self) -> Option<PathBuf> {
+        // Git for Windows is a Windows install. A Linux daemon in a WSL
+        // distro has the Windows PATH appended to its own and would find
+        // `git.exe` under `/mnt/c`, and the launch would grant that Windows
+        // directory to the box.
+        if !cfg!(windows) {
+            return None;
+        }
         self.path_dirs().into_iter().find_map(|dir| {
             if !dir.join("git.exe").is_file() {
                 return None;
