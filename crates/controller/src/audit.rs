@@ -1,8 +1,11 @@
 //! Controller audit log, shared by the management API and the fleet API.
 //!
-//! Each event is appended to the append-only `admin_audit_events` table and then
-//! written as one JSON line to stdout, where the deployment's log shipper forwards
-//! it to a SIEM. Lines are recognised by `"schema": "agentdesktop.audit.v1"`.
+//! Each event is written as one JSON line to stdout, where the deployment's log
+//! shipper forwards it to a SIEM, and every event but `action.attempted` is also
+//! appended to the append-only `admin_audit_events` table. Lines are recognised by
+//! `"schema": "agentdesktop.audit.v1"`. One writer thread writes the lines from a
+//! bounded queue; a write that is not acknowledged in time fails, so a stalled
+//! stdout refuses audited work instead of piling it up.
 //!
 //! Each line also carries `stream: { id, seq }`. Every controller process picks a
 //! random stream `id` at startup and numbers its lines 1, 2, 3, ... with `seq`, in
@@ -20,6 +23,8 @@
 use std::{
     io::{self, Write},
     net::SocketAddr,
+    sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -374,36 +379,40 @@ struct StoredEvent<'a> {
     request: Option<&'a RequestInfo>,
 }
 
-/// Numbers the lines of one stream. The counter is held while the line is
-/// written, so line order always matches number order.
+/// Lines waiting for the stream writer beyond this many are refused.
+const STREAM_QUEUE: usize = 1024;
+/// How long a caller waits for its line to be written before giving up.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Audit operations (`record`, `mutate`) running at once, across every
+/// `AuditLog` of a stream. More are refused rather than queued.
+const IN_FLIGHT: usize = 256;
+
+/// Numbers the lines of one stream. Only the stream's writer thread uses it, so
+/// line order always matches number order.
 struct Numbering {
     id: String,
-    last: std::sync::Mutex<u64>,
+    last: u64,
 }
 
 impl Numbering {
     fn new() -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
-            last: std::sync::Mutex::new(0),
+            last: 0,
         }
     }
 
     /// Takes the next number, adds `stream` to `event` and writes it as one line.
     /// The number is used up even if `write` fails, which leaves a visible gap.
     fn write(
-        &self,
+        &mut self,
         mut event: Map<String, Value>,
         write: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> anyhow::Result<()> {
-        let mut last = self
-            .last
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        *last += 1;
+        self.last += 1;
         event.insert(
             "stream".into(),
-            serde_json::json!({ "id": self.id, "seq": *last }),
+            serde_json::json!({ "id": self.id, "seq": self.last }),
         );
         let mut line = serde_json::to_vec(&event).context("serialize admin audit stream line")?;
         line.push(b'\n');
@@ -411,60 +420,98 @@ impl Numbering {
     }
 }
 
-/// Every process writes one stdout stream, shared by all `AuditLog`s.
-static STDOUT: std::sync::LazyLock<Numbering> = std::sync::LazyLock::new(Numbering::new);
+type Line = (
+    Map<String, Value>,
+    tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+);
 
-#[derive(Clone)]
-enum Stream {
-    Stdout,
-    #[cfg(test)]
-    Memory(
-        std::sync::Arc<Numbering>,
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    ),
-    #[cfg(test)]
-    Broken(std::sync::Arc<Numbering>),
+/// One output stream, shared by every `AuditLog` that writes to it. A dedicated
+/// thread numbers and writes the lines, fed by a bounded queue, so a stalled
+/// output (for example a stdout nobody drains) fails audit writes after
+/// `timeout` instead of piling up blocked tasks. The stream also bounds the
+/// audit work in flight.
+struct Stream {
+    queue: std::sync::mpsc::SyncSender<Line>,
+    timeout: Duration,
+    admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl Stream {
-    async fn write(&self, event: Map<String, Value>) -> anyhow::Result<()> {
-        match self {
-            // Written synchronously rather than through the lossy non-blocking
-            // tracing writer; one locked write keeps the line whole.
-            Self::Stdout => tokio::task::spawn_blocking(move || {
-                STDOUT.write(event, |line| {
-                    let mut stdout = io::stdout().lock();
-                    stdout.write_all(line)?;
-                    stdout.flush()
-                })
+    fn spawn(
+        mut output: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static,
+        capacity: usize,
+        timeout: Duration,
+    ) -> Arc<Self> {
+        let (queue, lines) = std::sync::mpsc::sync_channel::<Line>(capacity);
+        let mut numbering = Numbering::new();
+        // If the thread cannot start, `lines` is dropped and every write fails.
+        if let Err(error) = std::thread::Builder::new()
+            .name("admin-audit-stream".into())
+            .spawn(move || {
+                for (event, ack) in lines {
+                    // The caller may have stopped waiting.
+                    let _ = ack.send(numbering.write(event, &mut output));
+                }
             })
-            .await
-            .context("join admin audit stream writer")?,
-            #[cfg(test)]
-            Self::Memory(numbering, lines) => numbering.write(event, |line| {
-                lines
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8(line.to_vec()).unwrap());
-                Ok(())
-            }),
-            #[cfg(test)]
-            Self::Broken(numbering) => numbering.write(event, |_| {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "admin audit stream is closed",
-                ))
-            }),
+        {
+            tracing::error!(%error, "failed to start the admin audit stream writer");
         }
+        Arc::new(Self {
+            queue,
+            timeout,
+            admission: Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT)),
+        })
+    }
+
+    /// Queues the line and waits for it to be written. An error means it may
+    /// not have been written; after a timeout it may still be written later.
+    async fn write(&self, event: Map<String, Value>) -> anyhow::Result<()> {
+        let (ack, written) = tokio::sync::oneshot::channel();
+        self.queue
+            .try_send((event, ack))
+            .map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    anyhow::anyhow!("admin audit stream is backed up")
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    anyhow::anyhow!("admin audit stream writer is not running")
+                }
+            })?;
+        tokio::time::timeout(self.timeout, written)
+            .await
+            .context("admin audit stream did not write the line in time")?
+            .context("admin audit stream writer is not running")?
+    }
+
+    /// A slot for one audit operation, held until it finishes.
+    fn admit(&self) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.admission)
+            .try_acquire_owned()
+            .context("too many admin audit writes in flight")
     }
 }
+
+/// Every process writes one stdout stream, shared by all `AuditLog`s.
+static STDOUT: std::sync::LazyLock<Arc<Stream>> = std::sync::LazyLock::new(|| {
+    // Written synchronously rather than through the lossy non-blocking tracing
+    // writer; one locked write keeps the line whole.
+    Stream::spawn(
+        |line| {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(line)?;
+            stdout.flush()
+        },
+        STREAM_QUEUE,
+        STREAM_TIMEOUT,
+    )
+});
 
 /// Durable audit sink shared by the router and compiled-in providers. Instances
 /// built from the same database share one `seq` numbering.
 #[derive(Clone)]
 pub struct AuditLog {
     database: Database,
-    stream: Stream,
+    stream: Arc<Stream>,
 }
 
 /// Why [`AuditLog::mutate`] made no change.
@@ -480,33 +527,39 @@ impl AuditLog {
     pub fn new(database: Database) -> Self {
         Self {
             database,
-            stream: Stream::Stdout,
+            stream: Arc::clone(&STDOUT),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn in_memory(
-        database: Database,
-    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let lines = std::sync::Arc::default();
-        (
-            Self {
-                database,
-                stream: Stream::Memory(
-                    std::sync::Arc::new(Numbering::new()),
-                    std::sync::Arc::clone(&lines),
-                ),
+    pub(crate) fn in_memory(database: Database) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::<std::sync::Mutex<Vec<String>>>::default();
+        let captured = Arc::clone(&lines);
+        let stream = Stream::spawn(
+            move |line| {
+                let line = String::from_utf8(line.to_vec()).map_err(io::Error::other)?;
+                captured.lock().unwrap().push(line);
+                Ok(())
             },
-            lines,
-        )
+            STREAM_QUEUE,
+            STREAM_TIMEOUT,
+        );
+        (Self { database, stream }, lines)
     }
 
     #[cfg(test)]
     pub(crate) fn broken_stream(database: Database) -> Self {
-        Self {
-            database,
-            stream: Stream::Broken(std::sync::Arc::new(Numbering::new())),
-        }
+        let stream = Stream::spawn(
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "admin audit stream is closed",
+                ))
+            },
+            STREAM_QUEUE,
+            STREAM_TIMEOUT,
+        );
+        Self { database, stream }
     }
 
     pub fn database(&self) -> &Database {
@@ -516,13 +569,18 @@ impl AuditLog {
     /// Persists the event, then streams it. If it cannot be stored, it is still
     /// streamed, without a `seq`. An error means the event may not have reached
     /// both sinks; callers about to act must not proceed. The work runs in its own
-    /// task, so a cancelled caller cannot leave a stored event unstreamed.
+    /// task, so a cancelled caller cannot leave a stored event unstreamed. It is
+    /// refused when too much audit work is already in flight.
     pub async fn record(&self, event: AuditEvent) -> anyhow::Result<i64> {
+        let admitted = self.stream.admit()?;
         let log = self.clone();
         // Spawned so a cancelled caller cannot stop it between the insert and the stream.
-        tokio::spawn(async move { log.write(event).await })
-            .await
-            .context("join admin audit writer")?
+        tokio::spawn(async move {
+            let _admitted = admitted;
+            log.write(event).await
+        })
+        .await
+        .context("join admin audit writer")?
     }
 
     async fn write(&self, event: AuditEvent) -> anyhow::Result<i64> {
@@ -563,7 +621,8 @@ impl AuditLog {
     ///
     /// Everything runs in its own task, so once called it finishes even if the
     /// caller is cancelled (for example by a request timeout); an attempt is
-    /// never left without its completion. `change` receives the open transaction
+    /// never left without its completion. It is refused, before anything is
+    /// written, when too much audit work is already in flight. `change` receives the open transaction
     /// and hands it back with its result and the outcome to record. If it fails
     /// or the transaction cannot commit, nothing it did is kept, and the
     /// completion is recorded as `failed` on its own (best effort).
@@ -574,9 +633,11 @@ impl AuditLog {
             + Send,
         T: Send + 'static,
     {
+        let admitted = self.stream.admit().map_err(ChangeError::AuditUnavailable)?;
         let log = self.clone();
         // Spawned so a cancelled caller cannot stop it between the attempt, change, commit and stream.
         tokio::spawn(async move {
+            let _admitted = admitted;
             let streamed = match Prepared::new(&attempt) {
                 Ok(prepared) => log.stream.write(prepared.line(None)).await,
                 Err(error) => Err(error),
@@ -718,15 +779,25 @@ impl Prepared {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{
+        io,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use serde_json::{Map, Value, json};
 
-    use super::Numbering;
+    use super::{
+        Actor, AuditEvent, AuditLog, ChangeError, EventKind, IN_FLIGHT, Numbering, Outcome, Stream,
+    };
+    use crate::database::Database;
 
     #[test]
     fn a_line_that_fails_to_write_leaves_a_gap_in_its_stream() {
-        let numbering = Numbering::new();
+        let mut numbering = Numbering::new();
         let mut lines = Vec::new();
         let mut capture = |line: &[u8]| {
             lines.push(serde_json::from_slice::<Value>(line).unwrap());
@@ -741,5 +812,90 @@ mod tests {
         assert_eq!(lines[1]["stream"], json!({ "id": numbering.id, "seq": 3 }));
         // Each process has its own stream.
         assert_ne!(Numbering::new().id, numbering.id);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_stream_times_out_then_refuses_lines_once_its_queue_is_full() {
+        let (drain, drained) = std::sync::mpsc::channel::<()>();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&written);
+        let stream = Stream::spawn(
+            move |line| {
+                drained.recv().ok();
+                output
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice::<Value>(line).unwrap());
+                Ok(())
+            },
+            1,
+            Duration::from_millis(50),
+        );
+        // The writer takes the first line and stalls on it; the second waits in
+        // the queue. Neither is acknowledged in time.
+        for _ in 0..2 {
+            let error = stream.write(Map::new()).await.unwrap_err();
+            assert!(format!("{error:#}").contains("in time"), "{error:#}");
+        }
+        // The queue is full, so the third is refused at once.
+        let error = stream.write(Map::new()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("backed up"), "{error:#}");
+        // Once the output drains, the queued lines are written in order.
+        drain.send(()).unwrap();
+        drain.send(()).unwrap();
+        for _ in 0..100 {
+            if written.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let written = written.lock().unwrap();
+        let numbers: Vec<_> = written.iter().map(|line| &line["stream"]["seq"]).collect();
+        assert_eq!(numbers, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn audit_work_beyond_the_in_flight_limit_is_refused_before_it_starts() {
+        let path = std::env::temp_dir().join(format!(
+            "agentdesktop-audit-admission-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let database = Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        let (audit, lines) = AuditLog::in_memory(database);
+        let busy: Vec<_> = (0..IN_FLIGHT)
+            .map(|_| audit.stream.admit().unwrap())
+            .collect();
+        let attempt = AuditEvent::new(
+            EventKind::ActionAttempted,
+            Actor::device("device-1"),
+            Outcome::Authorized,
+        );
+        let ran = Arc::new(AtomicBool::new(false));
+        let change = Arc::clone(&ran);
+        let refused = audit
+            .mutate(attempt.clone(), move |transaction| async move {
+                change.store(true, Ordering::Relaxed);
+                Ok((transaction, (), Outcome::Succeeded))
+            })
+            .await;
+        assert!(matches!(refused, Err(ChangeError::AuditUnavailable(_))));
+        assert!(!ran.load(Ordering::Relaxed));
+        assert!(
+            audit
+                .record(attempt.completed(Outcome::Failed))
+                .await
+                .is_err()
+        );
+        assert!(lines.lock().unwrap().is_empty());
+        drop(busy);
+        audit
+            .record(attempt.completed(Outcome::Failed))
+            .await
+            .unwrap();
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 }

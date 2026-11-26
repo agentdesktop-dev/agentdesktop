@@ -897,7 +897,10 @@ Records are written to two places:
 - **Stdout**, one JSON object per line, synchronously and separately from
   operational logs (`LOG_FORMAT` does not affect them). Route lines whose
   `schema` is `agentdesktop.audit.v1` to your SIEM with the cluster's log
-  shipper.
+  shipper. A write that is not done within 5 seconds fails, so if stdout
+  stalls (nothing reads it), mutations are refused with `audit_unavailable`.
+  Once 1024 lines are waiting, or 256 audit writes are in progress, further
+  ones are refused at once.
 - **The `admin_audit_events` table**, shown on the controller's Audit page
   (`GET /api/v1/audit?before=<seq>&limit=<n>`, permission `audit.read`). The
   table is append-only: triggers reject `UPDATE` and `DELETE` (and `TRUNCATE` on
