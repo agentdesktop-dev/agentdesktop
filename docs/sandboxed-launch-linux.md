@@ -83,18 +83,112 @@ address of the box's network (`10.0.2.2`). Everything else is dropped:
 - every other port on host loopback,
 - inbound connections.
 
-The relay answers under that gateway address for sandbox sessions only. MXC
-also points the box's `HTTP_PROXY` and `HTTPS_PROXY` at the relay; the relay
-serves requests addressed to itself and refuses to forward anything else
-(`CONNECT` and requests for other hosts get `403 egress_not_supported`), so a
-tool in the box that tries to reach another site through the proxy fails.
+Each launch gets a relay listener of its own on a host loopback port, bound to
+that launch's session and closed when the session ends. It answers under the
+gateway address for its session only, and it accepts connections only from
+sockets owned by the daemon's user (the box's traffic arrives through that
+user's `slirp4netns` process), so another local user cannot use it. A process
+of the same user outside the box can connect to it while the launch runs.
+
+MXC also points the box's `HTTP_PROXY` and `HTTPS_PROXY` at the relay. With
+the default `egress: deny` the relay serves requests addressed to itself and
+refuses to forward anything else (`CONNECT` and requests for other hosts get
+`403 egress_not_supported`), so a tool in the box that tries to reach another
+site through the proxy fails.
+
+## Outbound requests through a gateway
+
+With `daemon.containment.egress: gateway` the relay hands a boxed program's
+`CONNECT` and plain-HTTP proxy requests to an agentgateway egress listener:
+
+```yaml
+daemon:
+  containment:
+    egress: gateway
+    egressProxy:
+      url: https://egress.example.com:8443
+```
+
+```
+box -> relay (one listener per launch) -> agentgateway egress listener -> destination
+```
+
+- The relay never connects to a destination. Without a matching route on the
+  gateway the request fails with `403 egress_refused`.
+- The relay authenticates with the device's LLM gateway credential
+  (`Proxy-Authorization: Bearer ...`) and, on `CONNECT`, adds
+  `x-agentdesktop-session` and `x-agentdesktop-program`. Plain-HTTP requests
+  carry the credential only: the gateway forwards their headers to the
+  destination.
+- A tunnel ends when the launch or its session ends. It is not cut when the
+  credential expires.
+- The relay log has one line per request (`decision="gateway"` or `"refuse"`)
+  and one `egress tunnel closed` line per tunnel with the byte counts.
+- At most 128 tunnels are open per launch (`429 egress_tunnels_exhausted`).
+
+A listener for it (agentgateway standalone, v1.7.0 or newer), with an
+allowlist:
+
+```yaml
+frontendPolicies:
+  connect:
+    mode: route
+  accessLog:
+    add:
+      agentdesktop.session: 'request.headers["x-agentdesktop-session"]'
+      agentdesktop.program: 'request.headers["x-agentdesktop-program"]'
+binds:
+- port: 8443
+  listeners:
+  - name: egress
+    protocol: HTTPS
+    tls:
+      cert: cert.pem
+      key: key.pem
+    policies:
+      jwtAuth:
+        mode: strict
+        location:
+          header:
+            name: proxy-authorization
+            prefix: "Bearer "
+        issuer: https://issuer.example.com
+        audiences: [agentgateway]
+        jwks:
+          url: https://issuer.example.com/jwks
+    routes:
+    - name: allowlist
+      hostnames:
+      - registry.npmjs.org
+      - pypi.org
+      - files.pythonhosted.org
+      backends:
+      - dynamic: {}
+```
+
+For open outbound through the proxy, leave `hostnames` out of the route: every
+destination is allowed, and every request is still authenticated and logged.
+
+Limits to know:
+
+- The gateway sees destinations, not content. With an open route a boxed
+  program can send workspace content to any host; the log shows where to.
+- `hostnames` do not restrict ports: a listed host is reachable on every
+  port.
+- The gateway refuses loopback and link-local destinations by default.
+  Private networks it can reach are reachable from the box through it.
+- With an open route, OpenCode and Copilot CLI can reach other model
+  providers and sign-in pages. List hosts if that matters.
+- Programs that ignore the proxy variables cannot reach anything. Node.js
+  `fetch` and `https` (22.11) are among them; curl, git, npm, Python
+  `urllib` and Chromium honour the variables.
 
 ## Differences from the Windows box
 
 | Topic | Windows | Linux |
 |---|---|---|
 | Programs | Claude Code, OpenCode, Copilot CLI | Claude Code, OpenCode, Copilot CLI |
-| Network | egress denied by default, host loopback shared; `egress: allow` available | the relay is the only destination; `daemon.containment.egress: allow` is refused |
+| Network | egress denied by default, host loopback shared; `egress: allow` available, `egress: gateway` refused | the relay is the only destination, one relay listener per launch; `egress: gateway` sends outbound requests through an agentgateway egress listener; `egress: allow` is refused |
 | Git over HTTPS through the relay | yes | yes |
 | Git over ssh (`daemon.containment.git.ssh`) | agent broker on a named pipe, one host-loopback port per host | agent broker and one leg per host on Unix sockets in the launch directory; the same `hosts` and `keys` settings |
 | Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is denied; an empty directory stands at each such path while the launch runs |

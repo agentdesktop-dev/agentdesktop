@@ -410,6 +410,7 @@ mod handler {
             daemon_sid: None,
             sessions: crate::llm_proxy::sessions::SessionRegistry::default(),
             proxy_address: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 4000))),
+            launch_relay: None,
             session_policy: Arc::new(crate::llm_proxy::sessions::ConfigPolicy {
                 config: agentdesktop_core::serdes::yamlviajson::from_str(
                     "llmGateway: {url: 'https://gw', authentication: {type: oidc, issuer: 'https://kc', clientId: 'agentdesktop'}}",

@@ -243,7 +243,7 @@ fn the_bubblewrap_request_names_the_relay_as_the_only_way_out() {
     assert!(request.get("ui").is_none());
 }
 
-// PR 8 (AC 20): `gateway` gives the bubblewrap request `deny` gives; the
+// `gateway` gives the bubblewrap request `deny` gives; the
 // difference is in the relay.
 #[test]
 fn a_bubblewrap_request_under_gateway_equals_the_one_under_deny() {
@@ -592,4 +592,62 @@ fn the_box_environment_file_exports_the_plan_environment() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+// --- Which relay address a launch gets.
+
+struct FakeRelay {
+    answer: Result<SocketAddr, &'static str>,
+    opened: std::sync::Mutex<Vec<String>>,
+}
+
+impl FakeRelay {
+    fn new(answer: Result<SocketAddr, &'static str>) -> Self {
+        Self {
+            answer,
+            opened: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::llm_proxy::LaunchRelay for FakeRelay {
+    fn open(&self, session_id: &str) -> std::io::Result<SocketAddr> {
+        self.opened.lock().unwrap().push(session_id.to_owned());
+        self.answer.map_err(std::io::Error::other)
+    }
+}
+
+#[test]
+fn a_posix_launch_gets_its_own_relay_listener() {
+    let own: SocketAddr = "127.0.0.1:45123".parse().unwrap();
+    let fake = FakeRelay::new(Ok(own));
+    let (box_relay, host_proxy) =
+        relay_addresses(&MxcEngine, PathStyle::Posix, relay(), Some(&fake), "sess-1").unwrap();
+    assert_eq!(box_relay.to_string(), "10.0.2.2:45123");
+    assert_eq!(host_proxy, Some(own));
+    assert_eq!(*fake.opened.lock().unwrap(), vec!["sess-1".to_owned()]);
+}
+
+#[test]
+fn a_windows_launch_uses_the_daemon_listener_and_opens_none() {
+    let fake = FakeRelay::new(Ok("127.0.0.1:45123".parse().unwrap()));
+    let (box_relay, host_proxy) = relay_addresses(
+        &MxcEngine,
+        PathStyle::Windows,
+        relay(),
+        Some(&fake),
+        "sess-1",
+    )
+    .unwrap();
+    assert_eq!(box_relay, relay());
+    assert_eq!(host_proxy, None);
+    assert!(fake.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_launch_listener_that_cannot_be_bound_is_an_error() {
+    let fake = FakeRelay::new(Err("address in use"));
+    let error =
+        relay_addresses(&MxcEngine, PathStyle::Posix, relay(), Some(&fake), "sess-1").unwrap_err();
+    assert_eq!(error.to_string(), "address in use");
 }

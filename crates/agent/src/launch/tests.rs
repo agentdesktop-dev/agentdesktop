@@ -2460,6 +2460,7 @@ impl Harness {
             daemon_sid: setup.daemon_sid.map(str::to_owned),
             sessions: setup.sessions.clone(),
             proxy_address: setup.proxy_address,
+            launch_relay: None,
             session_policy: setup.session_policy.clone(),
             egress: setup.egress,
             git: setup.git,
@@ -5851,7 +5852,7 @@ fn claude_code_is_the_only_program_allowed_under_egress_allow() {
     }
 }
 
-// PR 8 (AC 27): `egress: gateway` and the programs that need egress deny.
+// `egress: gateway` and the programs that need egress deny.
 
 #[test]
 fn require_egress_deny_accepts_gateway_and_refuses_allow() {

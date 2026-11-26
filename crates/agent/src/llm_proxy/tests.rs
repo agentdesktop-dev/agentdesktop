@@ -5752,7 +5752,7 @@ async fn revocation_during_body_upload_sends_nothing_upstream() {
 }
 
 // ===========================================================================
-// PR 8: outbound traffic through the egress gateway (`egress: gateway`).
+// Outbound traffic through the egress gateway (`egress: gateway`).
 //
 // The gateway is a plain-HTTP stand-in on loopback (`GatewayStub`); TLS to
 // the gateway is a lab item. Credentials: the OIDC state answers "identity"
@@ -6124,7 +6124,7 @@ fn own_uid() -> u32 {
     std::fs::metadata("/proc/self").unwrap().uid()
 }
 
-// --- AC 2 lives in sessions.rs; AC 25: tcp_peer_uid.
+// --- tcp_peer_uid.
 
 const PROC_TCP_HEAD: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
@@ -6185,7 +6185,7 @@ fn tcp_peer_uid_is_none_for_malformed_text() {
     }
 }
 
-// --- AC 3, AC 4, AC 5, AC 6, AC 17: what a listener serves and refuses.
+// --- What a listener serves and refuses.
 
 #[tokio::test]
 async fn bound_listener_serves_its_session_and_refuses_another_sessions_pairing() {
@@ -6337,7 +6337,7 @@ async fn proxy_form_request_for_the_listeners_own_alias_is_still_served_as_origi
     .unwrap();
 }
 
-// --- AC 7, AC 8: a CONNECT through the gateway.
+// --- A CONNECT through the gateway.
 
 #[tokio::test]
 async fn connect_is_chained_to_the_gateway_with_the_relays_identity_headers() {
@@ -6394,14 +6394,14 @@ async fn connect_is_chained_to_the_gateway_with_the_relays_identity_headers() {
         assert!(!head.contains("box-pairing"), "{head}");
         assert!(!head.contains(&*relay.session.pairing), "{head}");
 
-        // AC 8: the relay never dialled the target itself.
+        // The relay never dialled the target itself.
         assert!(no_connection_arrives(&target).await);
     })
     .await
     .unwrap();
 }
 
-// --- AC 9, AC 10: what the gateway answers, and the credential cache.
+// --- What the gateway answers, and the credential cache.
 
 #[tokio::test]
 async fn gateway_404_and_403_are_a_refusal_without_retry_and_keep_the_cached_credential() {
@@ -6501,7 +6501,7 @@ async fn gateway_401_and_407_on_a_fresh_credential_are_denied_without_retry() {
     .unwrap();
 }
 
-// --- AC 11: the gateway cannot be reached.
+// --- The gateway cannot be reached.
 
 #[tokio::test]
 async fn an_unreachable_gateway_is_502_egress_gateway_unreachable() {
@@ -6551,7 +6551,7 @@ async fn a_gateway_that_never_answers_is_unreachable_after_the_head_timeout() {
     .unwrap();
 }
 
-// --- AC 12: bad targets.
+// --- Bad targets.
 
 #[tokio::test]
 async fn connect_targets_without_a_port_or_host_or_for_the_alias_are_bad_targets() {
@@ -6581,7 +6581,7 @@ async fn connect_targets_without_a_port_or_host_or_for_the_alias_are_bad_targets
     .unwrap();
 }
 
-// --- AC 13, AC 14: the session ends the tunnel.
+// --- The session ends the tunnel.
 
 #[tokio::test]
 async fn revoking_the_session_closes_an_open_tunnel_on_both_ends() {
@@ -6629,7 +6629,7 @@ async fn connect_for_a_session_that_is_not_live_is_refused_and_sends_nothing() {
     .unwrap();
 }
 
-// --- AC 15, AC 16, AC 24: proxy-form requests.
+// --- Proxy-form requests.
 
 #[tokio::test]
 async fn proxy_form_get_reaches_the_gateway_in_proxy_form_and_the_response_comes_back() {
@@ -6729,7 +6729,7 @@ async fn a_proxy_form_body_over_the_cap_is_413() {
     .unwrap();
 }
 
-// --- AC 18: the tunnel bound.
+// --- The tunnel bound.
 
 #[tokio::test]
 async fn the_tunnel_bound_answers_429_and_frees_a_slot_when_one_closes() {
@@ -6769,7 +6769,7 @@ async fn the_tunnel_bound_answers_429_and_frees_a_slot_when_one_closes() {
     .unwrap();
 }
 
-// --- AC 19: the request log.
+// --- The request log.
 
 #[tokio::test]
 async fn request_log_of_a_chained_connect_says_gateway_and_of_a_refused_one_says_refuse() {
@@ -6810,7 +6810,7 @@ async fn request_log_of_a_chained_connect_says_gateway_and_of_a_refused_one_says
     .unwrap();
 }
 
-// --- AC 21, AC 22, AC 23.
+// --- Remaining refusals, and the idle timeout.
 
 #[tokio::test]
 async fn without_llm_gateway_authentication_connect_is_denied_and_sends_nothing() {
@@ -6896,7 +6896,7 @@ async fn a_connect_restarts_the_bound_sessions_idle_timeout() {
     .unwrap();
 }
 
-// --- AC 26: the peer check (Linux).
+// --- The peer check (Linux).
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -6941,6 +6941,135 @@ async fn the_peer_check_serves_the_daemons_user_and_closes_any_other() {
             }
         }
         upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+// --- Launch listeners, the daemon listener, the tunnel log line.
+
+/// A listener opened for a launch serves its session's outbound
+/// requests, passes the real peer check for this user, and is gone once the
+/// session is revoked.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_launch_listener_serves_its_session_and_closes_when_the_session_is_revoked() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_dir, state) = relay_state(RelayState::Oidc, MODEL_GATEWAY.parse().unwrap()).await;
+        let config = default_config();
+        let sessions = config.sessions.clone();
+        let session = new_session(&sessions, "claude-code");
+        let listeners = LaunchListeners {
+            state,
+            config,
+            cache: Arc::new(CredentialCache::default()),
+        };
+        let address = listeners.open(&session.id).unwrap();
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+
+        // Bound to the session, no gateway configured: the refusal names the
+        // policy, and needed no pairing.
+        let (status, code, _) = exchange(address, &connect_request("example.com:443", ""))
+            .await
+            .error()
+            .await;
+        assert_eq!((status, code.as_str()), (403, "egress_not_supported"));
+        // Its alias is its own port under the box's gateway address.
+        let (status, text) = raw_http(
+            address,
+            format!(
+                "POST /sandbox/v1/messages HTTP/1.1\r\nHost: 10.0.2.2:{}\r\n{PAIRING_HEADER}: wrong\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                address.port()
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "pairing_invalid");
+
+        assert!(sessions.revoke(&session.id));
+        let mut closed = false;
+        for _ in 0..50 {
+            if TcpStream::connect(address).await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "the listener is still accepting after the revocation");
+    })
+    .await
+    .unwrap();
+}
+
+/// The daemon listener (no binding, no alias) does not answer under a
+/// box's name for it.
+#[tokio::test]
+async fn the_daemon_listener_refuses_the_box_gateway_host() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_dir, state) = relay_state(RelayState::Oidc, MODEL_GATEWAY.parse().unwrap()).await;
+        let config = default_config();
+        assert!(config.box_aliases.is_empty() && config.bound.is_none());
+        let session = new_session(&config.sessions, "claude-code");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve(listener, state, config));
+        let (status, text) = raw_http(
+            proxy,
+            format!(
+                "POST /sandbox/v1/messages HTTP/1.1\r\nHost: 10.0.2.2:{}\r\n{PAIRING_HEADER}: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                proxy.port(),
+                session.pairing
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "host_not_allowed");
+        task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// One line when a tunnel ends, with why it ended and what it carried.
+#[tokio::test]
+async fn a_tunnel_that_ends_is_logged_with_its_reason() {
+    let (logs, _guard) = capture_logs();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let closed_line = |reason: &'static str| {
+            let logs = logs.clone();
+            async move {
+                for _ in 0..100 {
+                    if let Some(line) = logs.text().lines().map(str::to_owned).find(|line| {
+                        line.contains("egress tunnel closed") && log_field(line, "reason") == reason
+                    }) {
+                        return line;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("no `egress tunnel closed` line with reason {reason}");
+            }
+        };
+
+        let mut first = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        assert_eq!(first.status, 200);
+        echo_through(&mut first.stream, b"12345").await;
+        drop(first);
+        let line = closed_line("closed").await;
+        assert_eq!(log_field(&line, "session"), relay.session.id, "{line}");
+        assert_eq!(log_field(&line, "client_id"), "claude-code", "{line}");
+        assert_eq!(log_field(&line, "host"), "example.com:443", "{line}");
+        assert_eq!(log_field(&line, "bytes_from_box"), "5", "{line}");
+        assert_eq!(log_field(&line, "bytes_to_box"), "5", "{line}");
+
+        let mut second = exchange(relay.proxy, &connect_request("example.org:443", "")).await;
+        assert_eq!(second.status, 200);
+        echo_through(&mut second.stream, b"x").await;
+        assert!(relay.sessions.revoke(&relay.session.id));
+        let line = closed_line("revoked").await;
+        assert_eq!(log_field(&line, "host"), "example.org:443", "{line}");
     })
     .await
     .unwrap();

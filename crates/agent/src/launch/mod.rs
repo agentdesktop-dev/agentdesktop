@@ -1048,9 +1048,11 @@ pub(crate) fn preconditions(effective: &DaemonConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// OpenCode and Copilot CLI need egress deny. Under `allow` they could
-/// reach other providers, remote config, plugin installs or a GitHub
-/// sign-in, past the relay.
+/// OpenCode and Copilot CLI are refused under egress `allow`: with direct
+/// outbound access they could reach other providers, remote config, plugin
+/// installs or a GitHub sign-in, past the relay. Under `gateway` the box has
+/// no direct outbound access and the egress gateway's route decides what
+/// they reach, so they launch.
 fn require_egress_deny(egress: ContainmentEgress) -> Result<(), String> {
     if egress == ContainmentEgress::Allow {
         return Err("egress allow is supported for claude-code only".to_owned());
@@ -1413,6 +1415,10 @@ pub struct LaunchState {
     pub daemon_sid: Option<String>,
     pub(crate) sessions: crate::llm_proxy::sessions::SessionRegistry,
     pub(crate) proxy_address: Option<std::net::SocketAddr>,
+    /// Opens a launch's own relay listener when the engine's box does not
+    /// share host loopback. `None` when no relay runs (and in tests that do
+    /// not serve one): the launch then names the daemon listener.
+    pub(crate) launch_relay: Option<Arc<dyn crate::llm_proxy::LaunchRelay>>,
     pub(crate) session_policy: Arc<dyn crate::llm_proxy::sessions::SessionPolicy>,
     pub(crate) egress: agentdesktop_core::config::ContainmentEgress,
     /// `daemon.containment.git`: the generated gitconfig's insteadOf rewrites
@@ -1740,6 +1746,28 @@ struct StartInput {
     console: plan::ConsolePlan,
 }
 
+/// The relay as the box of this launch reaches it, and the host-side address
+/// the engine names as the box's proxy (`None` for a box that shares host
+/// loopback and uses the daemon listener). A box that does not share host
+/// loopback gets a listener of its own from `launch_relay`, bound to
+/// `session_id`.
+fn relay_addresses(
+    engine: &dyn engine::Engine,
+    style: plan::PathStyle,
+    daemon_relay: std::net::SocketAddr,
+    launch_relay: Option<&dyn crate::llm_proxy::LaunchRelay>,
+    session_id: &str,
+) -> std::io::Result<(std::net::SocketAddr, Option<std::net::SocketAddr>)> {
+    if engine.box_relay(style, daemon_relay) == daemon_relay {
+        return Ok((daemon_relay, None));
+    }
+    let host_relay = match launch_relay {
+        Some(relay) => relay.open(session_id)?,
+        None => daemon_relay,
+    };
+    Ok((engine.box_relay(style, host_relay), Some(host_relay)))
+}
+
 /// Creates the launch directory, starts the executor, watches it for an early
 /// exit and registers the launch with its poller.
 async fn start_launch(
@@ -1757,10 +1785,6 @@ async fn start_launch(
 
     let profile = input.profile;
     let style = host.path_style();
-    // The relay as the box reaches it, and, when that is not host loopback,
-    // the host-side address the engine names as the box's proxy.
-    let box_relay = state.engine.box_relay(style, input.proxy_address);
-    let host_proxy = (box_relay != input.proxy_address).then_some(input.proxy_address);
     let session = match state.sessions.register(
         profile.program,
         &format!("run {}", launch_id),
@@ -1785,6 +1809,32 @@ async fn start_launch(
         }
     };
     let session_id = session.id.clone();
+
+    // The relay as the box reaches it, and, when that is not host loopback,
+    // the host-side address the engine names as the box's proxy. Such a box
+    // gets a relay listener of its own, bound to this launch's session: its
+    // programs' outbound requests carry no credential, so the port is what
+    // tells the relay whose they are.
+    let (box_relay, host_proxy) = match relay_addresses(
+        state.engine.as_ref(),
+        style,
+        input.proxy_address,
+        state.launch_relay.as_deref(),
+        &session_id,
+    ) {
+        Ok(addresses) => addresses,
+        Err(error) => {
+            state.sessions.revoke(&session_id);
+            let message = format!("bind the launch relay listener: {error}");
+            tracing::warn!(
+                launch_id = %launch_id,
+                session_id = %session_id,
+                %message,
+                "sandboxed launch failed; its session is revoked"
+            );
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, message));
+        }
+    };
 
     let launch_dir = state_dir.join("launches").join(&launch_id);
     let log_path = launch_dir.join("wxc-exec.log");

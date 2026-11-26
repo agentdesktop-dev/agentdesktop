@@ -1,4 +1,5 @@
 mod cache;
+mod egress;
 mod routes;
 
 pub(crate) use routes::{CAPI_ROUTE, CODEX_ROUTE, PAIRING_HEADER};
@@ -143,12 +144,12 @@ pub(crate) struct ProxyConfig {
     /// `daemon.containment.egressUpstream.url`: when set, the git leg is sent
     /// to this central L7 egress endpoint instead of directly to the remote.
     pub egress_upstream: Option<url::Url>,
-    /// `host:port` names under which a boxed program reaches this listener
-    /// when its engine routes the box through a proxy gateway instead of host
-    /// loopback (MXC bubblewrap: `10.0.2.2:<port>`). A request addressed to
+    /// `host:port` names under which a boxed program reaches a launch
+    /// listener (MXC bubblewrap: `10.0.2.2:<port>`). A request addressed to
     /// such a name, in origin form or as a proxy-form request for that same
-    /// name, is served on the session-paired routes only. Empty on engines
-    /// whose box shares host loopback.
+    /// name, is served on the session-paired routes only. Empty on the daemon
+    /// listener: a box that does not share host loopback gets a listener of
+    /// its own.
     pub box_aliases: Arc<[String]>,
     /// Set on a launch listener: the one session it serves, and the peer
     /// check. `None` on the daemon listener.
@@ -158,7 +159,6 @@ pub(crate) struct ProxyConfig {
 }
 
 /// The session a launch listener is bound to.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchBinding {
     pub session: Arc<str>,
@@ -167,7 +167,6 @@ pub(crate) struct LaunchBinding {
 }
 
 /// The egress listener a launch's outbound requests are chained to.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct EgressGateway {
     /// Scheme `http` or `https`.
@@ -177,7 +176,6 @@ pub(crate) struct EgressGateway {
 /// Open tunnels per launch listener.
 pub(crate) const MAX_EGRESS_TUNNELS: usize = if cfg!(test) { 4 } else { 128 };
 /// Open tunnels in the daemon.
-#[allow(dead_code)]
 pub(crate) const MAX_EGRESS_TUNNELS_DAEMON: usize = 512;
 /// Wait for the gateway's response head.
 pub(crate) const EGRESS_HEAD_TIMEOUT: Duration = if cfg!(test) {
@@ -187,14 +185,43 @@ pub(crate) const EGRESS_HEAD_TIMEOUT: Duration = if cfg!(test) {
 };
 
 /// The uid owning the TCP socket whose local address is `peer`, from the text
-/// of `/proc/net/tcp` and `/proc/net/tcp6`.
-#[allow(dead_code)]
+/// of `/proc/net/tcp` and `/proc/net/tcp6`. The kernel prints each 32-bit
+/// word of an address as the native integer of its network bytes.
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn tcp_peer_uid(
-    _proc_net_tcp: &str,
-    _proc_net_tcp6: &str,
-    _peer: SocketAddr,
+    proc_net_tcp: &str,
+    proc_net_tcp6: &str,
+    peer: SocketAddr,
 ) -> Option<u32> {
-    todo!("PR 8: tcp_peer_uid")
+    fn address(text: &str) -> Option<SocketAddr> {
+        let (ip, port) = text.split_once(':')?;
+        let port = u16::from_str_radix(port, 16).ok()?;
+        let mut bytes = Vec::with_capacity(16);
+        if !ip.is_ascii() || !matches!(ip.len(), 8 | 32) {
+            return None;
+        }
+        for word in ip.as_bytes().chunks(8) {
+            let word = u32::from_str_radix(std::str::from_utf8(word).ok()?, 16).ok()?;
+            bytes.extend_from_slice(&word.to_ne_bytes());
+        }
+        let ip: std::net::IpAddr = match bytes.len() {
+            4 => <[u8; 4]>::try_from(bytes).ok()?.into(),
+            _ => <[u8; 16]>::try_from(bytes).ok()?.into(),
+        };
+        Some(SocketAddr::new(ip, port))
+    }
+    let table = if peer.is_ipv4() {
+        proc_net_tcp
+    } else {
+        proc_net_tcp6
+    };
+    table.lines().find_map(|line| {
+        // sl, local, remote, state, queues, timer, retransmits, uid.
+        let mut fields = line.split_whitespace();
+        (address(fields.nth(1)?)? == peer)
+            .then(|| fields.nth(5)?.parse().ok())
+            .flatten()
+    })
 }
 
 /// The address of the host, as a box on the MXC bubblewrap backend sees it:
@@ -202,15 +229,77 @@ pub(crate) fn tcp_peer_uid(
 /// port on it, the one named as the box's proxy.
 pub(crate) const BUBBLEWRAP_HOST_GATEWAY: &str = "10.0.2.2";
 
-/// The box aliases of a listener bound to `listener`: on Linux with
-/// containment configured, the bubblewrap gateway at the listener's port;
-/// none elsewhere (a Windows box shares host loopback).
-pub(crate) fn box_aliases(containment: bool, listener: Option<SocketAddr>) -> Vec<String> {
-    match listener {
-        Some(address) if containment && cfg!(target_os = "linux") => {
-            vec![format!("{BUBBLEWRAP_HOST_GATEWAY}:{}", address.port())]
-        }
-        _ => Vec::new(),
+/// Opens the relay listener of one launch, for an engine whose box does not
+/// share host loopback.
+pub(crate) trait LaunchRelay: Send + Sync {
+    /// Binds a loopback listener that serves `session_id` only and returns
+    /// its address. It closes when the session is no longer live.
+    fn open(&self, session_id: &str) -> std::io::Result<SocketAddr>;
+}
+
+/// The daemon's launch listeners: the daemon listener's settings and
+/// credential cache, one loopback port per launch.
+pub(crate) struct LaunchListeners {
+    pub state: AppState,
+    /// The daemon listener's configuration; each launch listener gets its own
+    /// alias and binding.
+    pub config: ProxyConfig,
+    pub cache: Arc<CredentialCache>,
+}
+
+impl LaunchRelay for LaunchListeners {
+    fn open(&self, session_id: &str) -> std::io::Result<SocketAddr> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let listener = TcpListener::from_std(listener)?;
+        let mut config = self.config.clone();
+        config.box_aliases = Arc::from(vec![format!(
+            "{BUBBLEWRAP_HOST_GATEWAY}:{}",
+            address.port()
+        )]);
+        config.bound = Some(LaunchBinding {
+            session: Arc::from(session_id),
+            peer_uid: own_uid(),
+        });
+        let sessions = config.sessions.clone();
+        let session_id = session_id.to_owned();
+        let serve = serve_with_cache(listener, self.state.clone(), config, self.cache.clone());
+        tokio::spawn(async move {
+            // Every way a launch ends revokes its session; the listener, its
+            // connections and its tunnels go with it when `serve` is dropped.
+            let ended = async {
+                while sessions.live(&session_id, now_unix()) {
+                    tokio::time::sleep(REVOCATION_POLL).await;
+                }
+            };
+            tokio::select! {
+                result = serve => {
+                    sessions.revoke(&session_id);
+                    tracing::warn!(
+                        session = %session_id,
+                        error = %result.map_or_else(|error| format!("{error:#}"), |()| "stopped".to_owned()),
+                        "launch relay listener failed; its session is revoked"
+                    );
+                }
+                () = ended => {}
+            }
+        });
+        Ok(address)
+    }
+}
+
+/// The uid launch listeners accept connections from: the daemon's own.
+/// `None` where the peer check does not exist.
+fn own_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: geteuid has no preconditions.
+        Some(unsafe { libc::geteuid() })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -294,6 +383,7 @@ pub(crate) fn load_or_create_pairing(state_dir: &Path) -> anyhow::Result<Arc<str
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn serve(
     listener: TcpListener,
     state: AppState,
@@ -325,7 +415,11 @@ pub(crate) async fn serve_with_cache(
         .https_or_http()
         .enable_http1()
         .wrap_connector(http);
-    let client = Client::builder(TokioExecutor::new()).build(connector);
+    let outbound = egress::Outbound {
+        client: Client::builder(TokioExecutor::new()).build(connector.clone()),
+        connector,
+        tunnels: Arc::default(),
+    };
     let config = Arc::new(config);
     // Dropping the server cancels active connections and their upstream streams.
     let mut connections = JoinSet::new();
@@ -335,7 +429,7 @@ pub(crate) async fn serve_with_cache(
                 // A per-connection accept error (EMFILE, ECONNABORTED, ENOBUFS)
                 // must not end the proxy, let alone the daemon: log, pause briefly
                 // so a persistent condition does not spin, and keep accepting.
-                let (stream, _) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         tracing::warn!(%error, "LLM proxy accept failed; retrying");
@@ -343,7 +437,17 @@ pub(crate) async fn serve_with_cache(
                         continue;
                     }
                 };
-                let client = client.clone();
+                // A launch listener takes its box's connections only: they
+                // come from the daemon user's own network helper. Outbound
+                // requests on it carry no credential, so another local user
+                // must not get as far as sending one.
+                if let Some(uid) = config.bound.as_ref().and_then(|bound| bound.peer_uid)
+                    && !egress::peer_allowed(peer, uid)
+                {
+                    tracing::warn!(%peer, "launch relay listener: connection from another user closed");
+                    continue;
+                }
+                let outbound = outbound.clone();
                 let state = state.clone();
                 let config = config.clone();
                 let cache = cache.clone();
@@ -351,14 +455,14 @@ pub(crate) async fn serve_with_cache(
                     let pending: PendingTunnel = Arc::default();
                     let slot = pending.clone();
                     let service = service_fn(move |request| {
-                        let client = client.clone();
                         let state = state.clone();
                         let config = config.clone();
                         let cache = cache.clone();
                         let slot = slot.clone();
+                        let outbound = outbound.clone();
                         async move {
                             let mut log = RequestLog::default();
-                            let response = match forward(request, &client, &state, &config, &cache, &slot, &mut log).await {
+                            let response = match forward(request, &outbound, &state, &config, &cache, &slot, &mut log).await {
                                 Ok(response) => match log.sandbox.take() {
                                     // A sandbox request: the event is emitted
                                     // when the response body ends, so it can
@@ -443,10 +547,12 @@ pub(crate) struct SandboxRequest {
     pub code: Option<&'static str>,
     /// Buffered request body length; 0 when refused before the body was read.
     pub bytes_in: usize,
-    /// Destination host of a git or CONNECT request; `-` on model lines.
-    pub host: Option<String>,
-    /// `allow` / `refuse` / `upstream` on git and CONNECT lines; `-` on
+    /// Destination host of a git, CONNECT or proxy-form request; `-` on
     /// model lines.
+    pub host: Option<String>,
+    /// `allow` / `refuse` / `upstream` on git lines; `gateway` (sent to the
+    /// egress gateway, whatever it answered) / `refuse` on CONNECT and
+    /// proxy-form lines; `-` on model lines.
     pub decision: Option<&'static str>,
     /// Set when a session revocation cut the response body short: the line
     /// then reports `outcome="canceled"` (git routes only).
@@ -653,15 +759,185 @@ impl ProxyError {
     }
 }
 
+/// Whether this listener serves `session`: a launch listener serves the one
+/// session it is bound to, the daemon listener every session.
+fn serves_session(config: &ProxyConfig, session: &sessions::SessionRef) -> bool {
+    config
+        .bound
+        .as_ref()
+        .is_none_or(|bound| *bound.session == *session.id)
+}
+
+fn effective_config(
+    state: &AppState,
+) -> Result<agentdesktop_core::config::DaemonConfig, ProxyError> {
+    api::load_effective_config(&state.config, &state.state_dir).map_err(|error| {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "LLM proxy could not read the applied configuration"
+        );
+        ProxyError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agentdesktop_unavailable",
+            "agentdesktop: could not read the applied configuration; see the daemon log",
+        )
+    })
+}
+
+fn effective_gateway(
+    effective: &agentdesktop_core::config::DaemonConfig,
+) -> Result<&agentdesktop_core::config::LlmGatewayConfig, ProxyError> {
+    effective.llm_gateway.as_ref().ok_or_else(|| {
+        ProxyError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "agentdesktop_unavailable",
+            "agentdesktop: no LLM gateway configured on this device yet",
+        )
+    })
+}
+
+/// Only controller-issued credentials are cached, keyed by client id, gateway
+/// and audience, and tagged with the enrolled device so a logout or
+/// re-enrollment (a different identity.json) never reuses an old token. The
+/// device id is read from identity.json alone; the secret store is not opened.
+fn credential_cache_key(
+    state: &AppState,
+    gateway: &agentdesktop_core::config::LlmGatewayConfig,
+    client_id: &str,
+    subscription: bool,
+) -> Option<(String, String)> {
+    match &gateway.authentication {
+        Some(agentdesktop_core::config::LlmGatewayAuthentication::ControllerJwt {
+            audience,
+            ..
+        }) => crate::identity::load_device_id(&state.state_dir.join("identity.json"))
+            .ok()
+            .flatten()
+            .map(|device_id| {
+                let mut key = format!("{client_id}\u{0}{}\u{0}{audience}", gateway.url);
+                if subscription {
+                    key.push_str("\0subscription");
+                }
+                (key, device_id)
+            }),
+        _ => None,
+    }
+}
+
+/// A gateway credential and where it came from.
+struct GatewayCredential {
+    credential: String,
+    /// The expiry of this credential, read together with it: a later lookup
+    /// could miss an entry that expired or was invalidated meanwhile.
+    deadline: Deadline,
+    from_cache: bool,
+}
+
+/// The gateway credential for `client_id`: the cached one, or a fetched one.
+/// `sandbox` is a request of a boxed program: the daemon never starts an
+/// interactive sign-in on behalf of a box.
+async fn gateway_credential(
+    state: &AppState,
+    cache: &Arc<CredentialCache>,
+    effective: &agentdesktop_core::config::DaemonConfig,
+    client_id: &str,
+    subscription: bool,
+    sandbox: bool,
+    cache_key: Option<&(String, String)>,
+) -> Result<GatewayCredential, ProxyError> {
+    if let Some((credential, deadline)) =
+        cache_key.and_then(|(key, device_id)| cache.lookup(key, device_id))
+    {
+        return Ok(GatewayCredential {
+            credential,
+            deadline,
+            from_cache: true,
+        });
+    }
+    let controller_issued = matches!(
+        effective
+            .llm_gateway
+            .as_ref()
+            .and_then(|gateway| gateway.authentication.as_ref()),
+        Some(agentdesktop_core::config::LlmGatewayAuthentication::ControllerJwt { .. })
+    );
+    // The fetch runs on its own task so a client disconnect or the wait below
+    // does not cancel it half-way (an OAuth refresh must finish and be
+    // stored). The fetch bounds its own controller call, so a detached fetch
+    // ends by itself; an OIDC acquisition may wait for a browser login and is
+    // not bounded. The task holds the key's flight lock, so of concurrent
+    // misses one fetches and the others find its credential in the cache.
+    let fetch = {
+        let state = state.clone();
+        let effective = if sandbox {
+            api::non_interactive(effective.clone())
+        } else {
+            effective.clone()
+        };
+        let client_id = client_id.to_owned();
+        let cache = cache.clone();
+        let cache_key = cache_key.cloned();
+        tokio::spawn(async move {
+            let fetch =
+                || api::gateway_proxy_credential(&state, &effective, &client_id, subscription);
+            match &cache_key {
+                Some((key, device_id)) => cache.get_or_fetch(key, device_id, fetch).await,
+                None => fetch().await.map(|fetched| {
+                    let deadline = Deadline::from_unix(fetched.expires_at_unix_seconds);
+                    (fetched.credential, deadline, false)
+                }),
+            }
+        })
+    };
+    let outcome = if controller_issued {
+        tokio::time::timeout(CREDENTIAL_FETCH_TIMEOUT, fetch)
+            .await
+            .map_err(|_| {
+                ProxyError::credential((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "the credential fetch (token refresh or controller call) did not finish in time".to_owned(),
+                ))
+            })?
+    } else {
+        fetch.await
+    };
+    let (credential, deadline, from_cache) = outcome
+        .map_err(|error| {
+            ProxyError::credential((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("credential fetch failed: {error}"),
+            ))
+        })?
+        .map_err(|(status, message)| {
+            // For a box, a 401 means deviceAuthorization is false or the
+            // token is missing/expired. The endpoint for device flow
+            // (agentdesktop-headless login) refuses with 424 in that
+            // configuration, so the honest guidance is to sign in on the host
+            // session (the daemon's own environment).
+            let message = if sandbox && status == StatusCode::UNAUTHORIZED {
+                "LLM gateway sign-in required. Sign in on the host (the machine running the daemon), not inside the sandbox.".to_owned()
+            } else {
+                message
+            };
+            ProxyError::credential((status, message))
+        })?;
+    Ok(GatewayCredential {
+        credential,
+        deadline,
+        from_cache,
+    })
+}
+
 async fn forward(
     mut request: Request<Incoming>,
-    client: &ProxyClient,
+    outbound: &egress::Outbound,
     state: &AppState,
     config: &ProxyConfig,
     cache: &Arc<CredentialCache>,
     tunnel_slot: &PendingTunnel,
     log: &mut RequestLog,
 ) -> Result<Response<ProxyBody>, ProxyError> {
+    let client = &outbound.client;
     // Pure string work on the path first; no configuration is read yet. It
     // comes before every check so a refused sandbox request is logged with
     // its route and path.
@@ -696,11 +972,16 @@ async fn forward(
             .is_some_and(|authority| host_is_box_alias(authority.as_str(), &config.box_aliases));
     // CONNECT and every other absolute-form request (the forward-proxy
     // request forms) skip the Host-loopback gate (their target is not this
-    // listener), carry their pairing as Proxy-Authorization credentials, and
-    // are ALWAYS refused after the pairing check: the egress architecture is
-    // L7 git routes on this listener, never tunnels (AC 3).
+    // listener). The relay never connects to their target: on the daemon
+    // listener they carry their pairing as Proxy-Authorization credentials
+    // and are refused after the pairing check.
     if !own_proxy_form && (request.method() == Method::CONNECT || request.uri().scheme().is_some())
     {
+        // On a launch listener these are the box's outbound requests; the
+        // session is the listener's. On the daemon listener they are refused.
+        if config.bound.is_some() {
+            return egress::handle(request, outbound, state, config, cache, tunnel_slot, log).await;
+        }
         return handle_connect_request(&request, config, log);
     }
     let via_box_alias = own_proxy_form
@@ -723,6 +1004,12 @@ async fn forward(
                 "agentdesktop proxy: this address serves sandbox sessions only",
             ));
         }
+    } else if config.bound.is_some() {
+        return Err(ProxyError::new(
+            StatusCode::FORBIDDEN,
+            "host_not_allowed",
+            "agentdesktop proxy: this address serves its sandbox session only",
+        ));
     } else if !host_is_loopback(request.headers()) {
         return Err(ProxyError::new(
             StatusCode::FORBIDDEN,
@@ -762,6 +1049,7 @@ async fn forward(
             .and_then(|value| value.to_str().ok());
         let found = offered
             .and_then(|offered| config.sessions.authorize(offered, now_unix()))
+            .filter(|found| serves_session(config, found))
             .ok_or_else(ProxyError::session_invalid)?;
         if let Some(sandbox) = log.sandbox.as_mut() {
             sandbox.session = Some(found.id.clone());
@@ -814,6 +1102,7 @@ async fn forward(
                 .and_then(|value| value.to_str().ok());
             let found = offered
                 .and_then(|offered| config.sessions.authorize(offered, now_unix()))
+                .filter(|found| serves_session(config, found))
                 .ok_or_else(ProxyError::session_invalid)?;
             if let Some(sandbox) = log.sandbox.as_mut() {
                 sandbox.session = Some(found.id.clone());
@@ -1080,30 +1369,11 @@ async fn forward(
     // id; on a 401 from the gateway the request is sent once more with a fresh
     // credential, which covers a token that expired between fetch and use.
     let authenticated = gateway.authentication.is_some();
-    let controller_issued = matches!(
-        gateway.authentication,
-        Some(agentdesktop_core::config::LlmGatewayAuthentication::ControllerJwt { .. })
-    );
     // Only controller-issued credentials are cached, keyed by client id,
     // gateway and audience, and tagged with the enrolled device so a logout or
     // re-enrollment (a different identity.json) never reuses an old token. The
     // device id is read from identity.json alone; the secret store is not opened.
-    let cache_key = match &gateway.authentication {
-        Some(agentdesktop_core::config::LlmGatewayAuthentication::ControllerJwt {
-            audience,
-            ..
-        }) => crate::identity::load_device_id(&state.state_dir.join("identity.json"))
-            .ok()
-            .flatten()
-            .map(|device_id| {
-                let mut key = format!("{client_id}\u{0}{}\u{0}{audience}", gateway.url);
-                if subscription {
-                    key.push_str("\0subscription");
-                }
-                (key, device_id)
-            }),
-        _ => None,
-    };
+    let cache_key = credential_cache_key(state, gateway, &client_id, subscription);
     let mut retried = false;
     loop {
         let mut attempt =
@@ -1118,97 +1388,20 @@ async fn forward(
         // lookup could miss an entry that expired or was invalidated meanwhile.
         let mut credential_deadline: Option<Deadline> = None;
         if authenticated {
-            let cached = cache_key
-                .as_ref()
-                .and_then(|(key, device_id)| cache.lookup(key, device_id));
-            let credential = match cached {
-                Some((credential, deadline)) => {
-                    from_cache = true;
-                    credential_deadline = Some(deadline);
-                    credential
-                }
-                None => {
-                    // The fetch runs on its own task so a client disconnect or the
-                    // wait below does not cancel it half-way (an OAuth refresh must
-                    // finish and be stored). The fetch bounds its own controller
-                    // call, so a detached fetch ends by itself; an OIDC acquisition
-                    // may wait for a browser login and is not bounded. The task
-                    // holds the key's flight lock, so of concurrent misses one
-                    // fetches and the others find its credential in the cache.
-                    let fetch = {
-                        let state = state.clone();
-                        // On the sandbox route, the daemon never starts an interactive
-                        // sign-in on behalf of a box: if the stored session is
-                        // unusable, the box's request fails and the user signs in on
-                        // the host.
-                        let effective = if session.is_some() {
-                            api::non_interactive(effective.clone())
-                        } else {
-                            effective.clone()
-                        };
-                        let client_id = client_id.clone();
-                        let cache = cache.clone();
-                        let cache_key = cache_key.clone();
-                        tokio::spawn(async move {
-                            let fetch = || {
-                                api::gateway_proxy_credential(
-                                    &state,
-                                    &effective,
-                                    &client_id,
-                                    subscription,
-                                )
-                            };
-                            match &cache_key {
-                                Some((key, device_id)) => {
-                                    cache.get_or_fetch(key, device_id, fetch).await
-                                }
-                                None => fetch().await.map(|fetched| {
-                                    let deadline =
-                                        Deadline::from_unix(fetched.expires_at_unix_seconds);
-                                    (fetched.credential, deadline, false)
-                                }),
-                            }
-                        })
-                    };
-                    let outcome = if controller_issued {
-                        tokio::time::timeout(CREDENTIAL_FETCH_TIMEOUT, fetch)
-                            .await
-                            .map_err(|_| {
-                                ProxyError::credential((
-                                    StatusCode::GATEWAY_TIMEOUT,
-                                    "the credential fetch (token refresh or controller call) did not finish in time".to_owned(),
-                                ))
-                            })?
-                    } else {
-                        fetch.await
-                    };
-                    let fetched = outcome
-                        .map_err(|error| {
-                            ProxyError::credential((
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("credential fetch failed: {error}"),
-                            ))
-                        })?
-                        .map_err(|(status, message)| {
-                            // On the sandbox route, a 401 means deviceAuthorization is
-                            // false or the token is missing/expired. The endpoint for
-                            // device flow (agentdesktop-headless login) refuses with 424
-                            // in that configuration, so the honest guidance is to sign in
-                            // on the host session (the daemon's own environment).
-                            let message = if session.is_some() && status == StatusCode::UNAUTHORIZED {
-                                "LLM gateway sign-in required. Sign in on the host (the machine running the daemon), not inside the sandbox.".to_owned()
-                            } else {
-                                message
-                            };
-                            ProxyError::credential((status, message))
-                        })?;
-                    let (credential, deadline, cached) = fetched;
-                    from_cache = cached;
-                    fetched_now = !cached;
-                    credential_deadline = Some(deadline);
-                    credential
-                }
-            };
+            let found = gateway_credential(
+                state,
+                cache,
+                &effective,
+                &client_id,
+                subscription,
+                session.is_some(),
+                cache_key.as_ref(),
+            )
+            .await?;
+            from_cache = found.from_cache;
+            fetched_now = !found.from_cache;
+            credential_deadline = Some(found.deadline);
+            let credential = found.credential;
             let mut authorization = HeaderValue::from_str(&format!("Bearer {credential}"))
                 .map_err(|_| {
                     ProxyError::new(
@@ -1526,8 +1719,9 @@ fn ssh_refused_response(
 /// CONNECT and absolute-form requests: the pairing check first (the session
 /// pairing travels as `Proxy-Authorization: Basic base64("<pairing>:")`,
 /// compared constant-time through the registry's digest comparison), then an
-/// unconditional refusal — the product egress contract is L7 routes, there
-/// is no tunnel to establish (AC 3). Never forwards, never returns `Ok`.
+/// unconditional refusal: the daemon listener serves L7 routes and opens no
+/// tunnel. (A launch listener hands these requests to the egress gateway,
+/// see `egress`.) Never forwards, never returns `Ok`.
 fn handle_connect_request(
     request: &Request<Incoming>,
     config: &ProxyConfig,

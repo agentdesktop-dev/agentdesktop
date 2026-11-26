@@ -370,7 +370,12 @@ LLM clients display the message. Codes: `host_not_allowed`, `pairing_invalid`,
 `body_invalid`, `agentdesktop_credential` (no gateway credential for this device: not enrolled,
 revoked, controller unreachable or slow), `agentdesktop_unavailable`,
 `gateway_unreachable`, `gateway_timeout`, and on the git/egress routes
-`git_host_not_allowed`, `git_upstream_unreachable`, `egress_not_supported`.
+`git_host_not_allowed`, `git_upstream_unreachable`, `egress_not_supported`,
+and with `egress: gateway`: `egress_refused` (the gateway refused the
+destination), `egress_bad_target`, `egress_tunnels_exhausted`,
+`egress_gateway_denied` (the gateway rejected the credential, or
+`llmGateway.authentication` is missing), `egress_gateway_error`,
+`egress_gateway_unreachable`.
 
 To attach the local user's GitHub App OAuth token as well, add the App's client ID
 to the gateway configuration (keep the existing `authentication` block):
@@ -758,6 +763,9 @@ daemon:
   containment:
     executor: C:\Program Files\mxc\x64\wxc-exec.exe
     # egress: allow  # opt-out of the default `deny`: the box gets open outbound
+    # egress: gateway  # Linux: outbound requests go through an agentgateway egress listener
+    # egressProxy:
+    #   url: https://egress.example.com:8443
     # engine: mxc    # the sandbox engine; `mxc` is the only value
     # git:           # git over the relay (https remotes)
     #   allow: [https://github.com/your-org/]
@@ -806,6 +814,26 @@ built from the recipe in `scripts/windows-package/`; the deployment guide is
 written without the key means `deny` to this daemon and `allow` to an older
 one; set the key explicitly if a rollback is possible.
 
+**Egress through a gateway (Linux).** With `daemon.containment.egress: gateway`
+and `egressProxy.url` the box still has no direct outbound network. A boxed
+program's `CONNECT` and plain-HTTP proxy requests go to the relay, and the
+relay hands each one to the agentgateway egress listener at `egressProxy.url`,
+which allows or refuses the destination and logs it with the user. The relay
+never connects to a destination itself. See
+[docs/sandboxed-launch-linux.md](docs/sandboxed-launch-linux.md#outbound-requests-through-a-gateway)
+for the listener configuration and the limits. Notes:
+
+- The relay presents the device's LLM gateway credential to the egress
+  listener, so `llmGateway.authentication` is required and the listener must
+  accept that issuer and audience. Put the egress listener on the same
+  agentgateway as `llmGateway.url`: any other host receives a token it could
+  replay against the model gateway until it expires.
+- The gateway holds the allowlist. A route without `hostnames` lets every
+  destination through (open outbound, still authenticated and logged), and a
+  listed host is reachable on every port.
+- A daemon older than this one refuses to start with `egress: gateway` or
+  `egressProxy`. The Windows daemon refuses `egress: gateway` at start.
+
 Under `deny` the box reaches the model through the local LLM proxy and git
 remotes through the relay's `/git` route: the daemon writes a per-launch
 gitconfig (`GIT_CONFIG_GLOBAL`) that rewrites every `git.allow` prefix to the
@@ -831,8 +859,9 @@ With `egressUpstream` set, `git.allow` and `git.pushAllow` must name a single
 host: the relay sends only the path to the egress endpoint, so the gateway's
 routes for those paths must lead to that host. The daemon refuses to start
 otherwise.
-CONNECT and proxy-form requests to the listener are always refused
-(`403 egress_not_supported`); there is no generic outbound egress. The
+CONNECT and proxy-form requests are refused (`403 egress_not_supported`)
+unless `egress: gateway` is set; the git routes open no generic outbound
+egress. The
 generated gitconfig carries the launch's session pairing and is removed with
 the launch directory. The generated gitconfig applies under `egress: allow`
 too: credentials kept in `~\.gitconfig` or a credential manager are not used

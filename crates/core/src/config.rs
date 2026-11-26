@@ -169,7 +169,7 @@ pub struct ContainmentStartupConfig {
     /// startup only (restart the daemon after changing it). Requires user
     /// mode; ignored with `--once` and `--dry-run`.
     pub executor: PathBuf,
-    /// Outbound network for the sandboxed program: `deny` (default) or `allow`. With `deny` the box reaches only loopback and configured egress routes. Read at startup only (restart the daemon after changing it); ignored with `--once` and `--dry-run`.
+    /// Outbound network for the sandboxed program: `deny` (default), `gateway` or `allow`. With `deny` the box reaches only loopback and configured egress routes. With `gateway` its outbound requests go through the agentgateway egress listener named in `egressProxy`, which decides and logs them; not available on Windows yet. Read at startup only (restart the daemon after changing it); ignored with `--once` and `--dry-run`.
     #[serde(default, skip_serializing_if = "ContainmentEgress::is_default")]
     pub egress: ContainmentEgress,
     /// Sandbox engine: `mxc` (default, the only engine). Read at startup only
@@ -179,12 +179,15 @@ pub struct ContainmentStartupConfig {
     /// Central L7 egress endpoint (an agentgateway HTTPS listener whose
     /// per-prefix routes are the central allowlist). When set, the relay sends
     /// the box's git smart-HTTP requests to `https://<egress host>/<path>`
-    /// instead of directly to the remote. CONNECT is always refused, with or
-    /// without it. Read at startup only.
+    /// instead of directly to the remote. It does not open general outbound
+    /// access; that is `egress: gateway` with `egressProxy`. Read at startup only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_upstream: Option<EgressUpstreamConfig>,
-    /// The agentgateway egress listener used with `egress: gateway`. Read at
-    /// startup only; ignored with `--once` and `--dry-run`.
+    /// The agentgateway egress listener used with `egress: gateway`: a
+    /// forward-proxy listener that authenticates the daemon's LLM gateway
+    /// credential and holds the allowlist. Required with `egress: gateway`,
+    /// refused without it. Read at startup only (restart the daemon after
+    /// changing it); ignored with `--once` and `--dry-run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<EgressProxyConfig>,
     /// Git over the relay: the remotes the box may fetch from and push to, and
@@ -215,8 +218,8 @@ pub struct EgressUpstreamConfig {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EgressProxyConfig {
-    /// HTTPS URL of the egress listener. Read at startup only; ignored with
-    /// `--once` and `--dry-run`.
+    /// HTTPS URL of the egress listener: host and optional port, no
+    /// credentials, path, query or fragment.
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub url: Url,
 }
@@ -356,6 +359,49 @@ pub fn validate_containment_startup(
             return Err(
                 "daemon.containment.egressUpstream.url cannot include a fragment".to_owned(),
             );
+        }
+    }
+
+    // `egress: gateway` and its listener belong together.
+    match (cfg.egress, &cfg.egress_proxy) {
+        (ContainmentEgress::Gateway, None) => {
+            return Err(
+                "daemon.containment.egress: gateway needs daemon.containment.egressProxy.url"
+                    .to_owned(),
+            );
+        }
+        (ContainmentEgress::Allow | ContainmentEgress::Deny, Some(_)) => {
+            return Err(
+                "daemon.containment.egressProxy is only used with daemon.containment.egress: gateway; remove it or set egress: gateway"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
+    if cfg.egress == ContainmentEgress::Gateway && windows {
+        return Err(
+            "daemon.containment.egress: gateway is not available on Windows yet".to_owned(),
+        );
+    }
+    // HTTPS only: the leg carries the gateway credential.
+    if let Some(proxy) = &cfg.egress_proxy {
+        if proxy.url.scheme() != "https" {
+            return Err("daemon.containment.egressProxy.url must be an https:// URL".to_owned());
+        }
+        if proxy.url.host().is_none() {
+            return Err("daemon.containment.egressProxy.url must include a host".to_owned());
+        }
+        if proxy.url.username() != "" || proxy.url.password().is_some() {
+            return Err("daemon.containment.egressProxy.url cannot include credentials".to_owned());
+        }
+        if !matches!(proxy.url.path(), "" | "/") {
+            return Err("daemon.containment.egressProxy.url cannot include a path".to_owned());
+        }
+        if proxy.url.query().is_some() {
+            return Err("daemon.containment.egressProxy.url cannot include a query".to_owned());
+        }
+        if proxy.url.fragment().is_some() {
+            return Err("daemon.containment.egressProxy.url cannot include a fragment".to_owned());
         }
     }
 
@@ -665,7 +711,9 @@ pub enum ContainmentEgress {
     /// Loopback only.
     #[default]
     Deny,
-    /// Outbound requests go through the configured egress gateway.
+    /// No direct outbound access; outbound requests go through the
+    /// agentgateway egress listener in `egressProxy`, which allows or refuses
+    /// each destination.
     Gateway,
 }
 
@@ -4425,7 +4473,7 @@ programs:
         );
     }
 
-    // PR 8 (AC 1, AC 20): `egress: gateway` and `egressProxy`.
+    // `egress: gateway` and `egressProxy`.
     fn gateway_cfg(
         url: Option<&str>,
         egress: super::ContainmentEgress,

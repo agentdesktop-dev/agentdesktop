@@ -216,9 +216,21 @@ impl SessionRegistry {
     /// The session with this id, with its idle timeout restarted like
     /// `authorize`. `None` for an unknown or expired id (an expired entry is
     /// removed).
-    #[allow(dead_code)]
-    pub(crate) fn touch(&self, _id: &str, _now: u64) -> Option<SessionRef> {
-        todo!("PR 8: SessionRegistry::touch")
+    pub(crate) fn touch(&self, id: &str, now: u64) -> Option<SessionRef> {
+        let mut entries = self.lock();
+        let index = entries.iter().position(|entry| entry.id == id)?;
+        if entries[index].expired(now) {
+            entries.remove(index);
+            return None;
+        }
+        let entry = &mut entries[index];
+        entry.expires_at_unix_seconds = entry
+            .expires_at_unix_seconds
+            .max(expiry(now, entry.idle_ttl));
+        Some(SessionRef {
+            id: entry.id.clone(),
+            client_id: entry.client_id.clone(),
+        })
     }
 
     /// Removes the session; `false` when no session has that id.
@@ -527,7 +539,7 @@ mod tests {
         assert_ne!(session.pairing, other.pairing);
     }
 
-    // --- PR 8 AC 2: touch.
+    // --- Touch.
 
     #[test]
     fn touch_returns_the_session_and_extends_its_expiry() {

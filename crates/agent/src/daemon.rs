@@ -919,6 +919,40 @@ where
             .and_then(|listener| listener.local_addr().ok()),
         policy: session_policy.clone(),
     };
+    // The git allowlists/credentials and the central egress upstream the git
+    // routes serve, read once at startup from daemon.containment (PR 4), and
+    // the egress gateway of `egress: gateway`. The daemon listener and the
+    // launch listeners share these settings and one credential cache.
+    let proxy_config = pairing.map(|pairing| llm_proxy::ProxyConfig {
+        default_client_id: args.llm_proxy_client_id,
+        pairing,
+        sessions: sessions.clone(),
+        git: args.containment.as_ref().and_then(|c| c.git.clone()),
+        egress_upstream: args
+            .containment
+            .as_ref()
+            .and_then(|c| c.egress_upstream.as_ref())
+            .map(|upstream| upstream.url.clone()),
+        // A box that does not share host loopback reaches a launch listener.
+        box_aliases: Arc::from(Vec::new()),
+        bound: None,
+        egress: args
+            .containment
+            .as_ref()
+            .filter(|c| c.egress == config::ContainmentEgress::Gateway)
+            .and_then(|c| c.egress_proxy.as_ref())
+            .map(|proxy| llm_proxy::EgressGateway {
+                proxy: proxy.url.clone(),
+            }),
+    });
+    let credential_cache = Arc::new(llm_proxy::CredentialCache::default());
+    let launch_relay = proxy_config.clone().map(|config| {
+        Arc::new(llm_proxy::LaunchListeners {
+            state: state.clone(),
+            config,
+            cache: credential_cache.clone(),
+        }) as Arc<dyn llm_proxy::LaunchRelay>
+    });
     let launch_state = launch::LaunchState {
         app: state.clone(),
         executor: Arc::new(launch::host::ProcessExecutor),
@@ -935,6 +969,7 @@ where
         proxy_address: proxy_listener
             .as_ref()
             .and_then(|listener| listener.local_addr().ok()),
+        launch_relay,
         session_policy,
         egress: args.containment_egress,
         git: args.containment.as_ref().and_then(|c| c.git.clone()),
@@ -945,42 +980,13 @@ where
         .merge(llm_proxy::sessions::session_router(session_api))
         .merge(launch::router(launch_state));
     let session_sweep = tokio::spawn(llm_proxy::sessions::sweep_forever(sessions.clone()));
-    // The git allowlists/credentials and the central egress upstream the git
-    // routes serve, read once at startup from daemon.containment (PR 4).
-    let containment_git = args.containment.as_ref().and_then(|c| c.git.clone());
-    // Linux boxes reach the listener through the engine's proxy gateway, not
-    // host loopback; the listener answers under that name for sessions only.
-    let box_aliases = llm_proxy::box_aliases(
-        args.containment.is_some(),
-        proxy_listener
-            .as_ref()
-            .and_then(|listener| listener.local_addr().ok()),
-    );
-    let containment_egress_upstream = args
-        .containment
-        .as_ref()
-        .and_then(|c| c.egress_upstream.as_ref())
-        .map(|upstream| upstream.url.clone());
     // The proxy is optional at runtime too: if serving fails (for example the
     // TLS root store cannot be built), log it and keep the daemon running
     // without the proxy rather than dropping the device out of the fleet.
     let proxy = async move {
-        if let Some(listener) = proxy_listener
-            && let Err(error) = llm_proxy::serve(
-                listener,
-                state,
-                llm_proxy::ProxyConfig {
-                    default_client_id: args.llm_proxy_client_id,
-                    pairing: pairing.expect("pairing exists whenever the listener does"),
-                    sessions,
-                    git: containment_git,
-                    egress_upstream: containment_egress_upstream,
-                    box_aliases: box_aliases.into(),
-                    bound: None,
-                    egress: None,
-                },
-            )
-            .await
+        if let (Some(listener), Some(config)) = (proxy_listener, proxy_config)
+            && let Err(error) =
+                llm_proxy::serve_with_cache(listener, state, config, credential_cache).await
         {
             tracing::error!(
                 error = %format!("{error:#}"),
