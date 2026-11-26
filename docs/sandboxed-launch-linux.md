@@ -85,10 +85,11 @@ address of the box's network (`10.0.2.2`). Everything else is dropped:
 
 Each launch gets a relay listener of its own on a host loopback port, bound to
 that launch's session and closed when the session ends. It answers under the
-gateway address for its session only, and it accepts connections only from
-sockets owned by the daemon's user (the box's traffic arrives through that
-user's `slirp4netns` process), so another local user cannot use it. A process
-of the same user outside the box can connect to it while the launch runs.
+gateway address for its session only. With `egress: gateway` it also accepts
+connections only from sockets owned by the daemon's user (the box's traffic
+arrives through that user's `slirp4netns` process), so another local user
+cannot send outbound requests through it. A process of the same user outside
+the box can connect to it while the launch runs.
 
 MXC also points the box's `HTTP_PROXY` and `HTTPS_PROXY` at the relay. With
 the default `egress: deny` the relay serves requests addressed to itself and
@@ -114,7 +115,14 @@ box -> relay (one listener per launch) -> agentgateway egress listener -> destin
 ```
 
 - The relay never connects to a destination. Without a matching route on the
-  gateway the request fails with `403 egress_refused`.
+  gateway a `CONNECT` fails with `403 egress_refused`; a plain-HTTP request
+  gets the gateway's own answer (`404`).
+- A `401` or `407` from the gateway on a `CONNECT`, or a `407` on a
+  plain-HTTP request, means it rejected the credential: the relay fetches a
+  fresh one and tries once more, then answers `502 egress_gateway_denied`. A
+  `401` on a plain-HTTP request is the destination's and is passed through.
+- A target with credentials in it (`http://user:password@host/`) is refused
+  (`400 egress_bad_target`).
 - The relay authenticates with the device's LLM gateway credential
   (`Proxy-Authorization: Bearer ...`) and, on `CONNECT`, adds
   `x-agentdesktop-session` and `x-agentdesktop-program`. Plain-HTTP requests
@@ -123,7 +131,8 @@ box -> relay (one listener per launch) -> agentgateway egress listener -> destin
 - A tunnel ends when the launch or its session ends. It is not cut when the
   credential expires.
 - The relay log has one line per request (`decision="gateway"` or `"refuse"`)
-  and one `egress tunnel closed` line per tunnel with the byte counts.
+  and one `egress tunnel closed` line per tunnel with the byte counts and
+  `reason` (`closed`, or `revoked` when the session ended first).
 - At most 128 tunnels are open per launch (`429 egress_tunnels_exhausted`).
 
 A listener for it (agentgateway standalone, v1.7.0 or newer), with an
@@ -166,8 +175,16 @@ binds:
       - dynamic: {}
 ```
 
-For open outbound through the proxy, leave `hostnames` out of the route: every
+For open outbound through the proxy, the route has no `hostnames`: every
 destination is allowed, and every request is still authenticated and logged.
+The rest of the listener stays the same.
+
+```yaml
+    routes:
+    - name: open
+      backends:
+      - dynamic: {}
+```
 
 Limits to know:
 

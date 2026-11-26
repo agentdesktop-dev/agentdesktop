@@ -651,3 +651,9 @@ fn a_launch_listener_that_cannot_be_bound_is_an_error() {
         relay_addresses(&MxcEngine, PathStyle::Posix, relay(), Some(&fake), "sess-1").unwrap_err();
     assert_eq!(error.to_string(), "address in use");
 }
+
+#[test]
+fn a_posix_launch_without_a_launch_relay_is_an_error() {
+    let error = relay_addresses(&MxcEngine, PathStyle::Posix, relay(), None, "sess-1").unwrap_err();
+    assert_eq!(error.to_string(), "no launch relay is available");
+}

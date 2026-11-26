@@ -6441,7 +6441,10 @@ async fn gateway_404_and_403_are_a_refusal_without_retry_and_keep_the_cached_cre
 async fn gateway_401_on_a_cached_credential_drops_it_and_retries_with_a_fresh_one() {
     tokio::time::timeout(Duration::from_secs(15), async {
         for proxy_form in [false, true] {
-            let stub = gateway_stub(vec![StubReply::Status(401)]).await;
+            // A `401` to a proxy-form request may be the destination's; only
+            // a `407` is the gateway's own there.
+            let stub =
+                gateway_stub(vec![StubReply::Status(if proxy_form { 407 } else { 401 })]).await;
             let relay = bound_relay(RelayState::ControllerJwt, Some(stub.address), None).await;
             relay.seed("stale");
             let (status, code) = if proxy_form {
@@ -6492,8 +6495,14 @@ async fn gateway_401_and_407_on_a_fresh_credential_are_denied_without_retry() {
                     .to_owned(),
             )
             .await;
-            assert_eq!(code_status, 502, "proxy-form {status}: {text}");
-            assert_eq!(raw_error_code(&text), "egress_gateway_denied");
+            if status == 407 {
+                assert_eq!(code_status, 502, "proxy-form {status}: {text}");
+                assert_eq!(raw_error_code(&text), "egress_gateway_denied");
+            } else {
+                // A `401` to a proxy-form request is passed through: it may
+                // be the destination's answer.
+                assert_eq!(code_status, 401, "proxy-form {status}: {text}");
+            }
             assert_eq!(stub.requests(), 2, "{status}: one attempt per request");
         }
     })
@@ -7070,6 +7079,165 @@ async fn a_tunnel_that_ends_is_logged_with_its_reason() {
         assert!(relay.sessions.revoke(&relay.session.id));
         let line = closed_line("revoked").await;
         assert_eq!(log_field(&line, "host"), "example.org:443", "{line}");
+    })
+    .await
+    .unwrap();
+}
+
+/// A destination that answers `401` to a proxy-form request is not the
+/// gateway rejecting the relay's credential: the answer goes back to the box
+/// and the cached credential, which the model route shares, stays.
+#[tokio::test]
+async fn a_destinations_401_on_a_proxy_form_request_is_passed_through_and_keeps_the_credential() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Body(401, "sign in")]).await;
+        let relay = bound_relay(RelayState::ControllerJwt, Some(stub.address), None).await;
+        relay.seed("good");
+        for _ in 0..3 {
+            let (status, text) = raw_http(
+                relay.proxy,
+                "GET http://example.com/private HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+            )
+            .await;
+            assert_eq!(status, 401, "{text}");
+            assert!(text.ends_with("sign in"), "{text}");
+        }
+        assert_eq!(stub.requests(), 3, "one request each, no retry");
+        assert_eq!(relay.cached().as_deref(), Some("good"));
+    })
+    .await
+    .unwrap();
+}
+
+/// Credentials in a target are neither forwarded nor logged.
+#[tokio::test]
+async fn a_target_with_credentials_is_a_bad_target_and_is_not_logged() {
+    let (logs, _guard) = capture_logs();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let (status, code, _) = exchange(
+            relay.proxy,
+            "CONNECT user:hunter2@example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        )
+        .await
+        .error()
+        .await;
+        assert_eq!((status, code.as_str()), (400, "egress_bad_target"));
+        let (status, text) = raw_http(
+            relay.proxy,
+            "GET http://user:hunter2@example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, 400, "{text}");
+        assert_eq!(raw_error_code(&text), "egress_bad_target");
+        assert_eq!(stub.connections(), 0, "nothing was sent to the gateway");
+        let lines = logs.wait_for_lines(2).await;
+        assert!(!logs.text().contains("hunter2"), "{}", logs.text());
+        assert_eq!(log_field(&lines[0], "host"), "example.com:443", "{}", lines[0]);
+    })
+    .await
+    .unwrap();
+}
+
+/// The gateway routes a proxy-form request by its target; `Host` says the
+/// same, whatever the box wrote there.
+#[tokio::test]
+async fn a_proxy_form_request_carries_the_targets_host_not_the_boxs() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Body(200, "ok")]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        let (status, text) = raw_http(
+            relay.proxy,
+            "GET http://example.com:8080/x HTTP/1.1\r\nHost: forbidden.example\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(
+            stub.header_values(0, "host"),
+            vec!["example.com:8080".to_owned()]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// A request that is refused for the policy does not keep its session alive.
+#[tokio::test]
+async fn a_connect_refused_without_a_gateway_does_not_restart_the_idle_timeout() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let relay = bound_relay(RelayState::Oidc, None, None).await;
+        let expiry = || {
+            relay
+                .sessions
+                .list(now_unix())
+                .into_iter()
+                .find(|info| info.id == relay.session.id)
+                .unwrap()
+                .expires_at_unix_seconds
+        };
+        let before = expiry();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (status, code, _) = exchange(relay.proxy, &connect_request("example.com:443", ""))
+            .await
+            .error()
+            .await;
+        assert_eq!((status, code.as_str()), (403, "egress_not_supported"));
+        assert_eq!(expiry(), before);
+    })
+    .await
+    .unwrap();
+}
+
+/// A tunnel on a launch listener is cut when the launch's session ends, and
+/// the line that reports it is still written although the listener goes
+/// first.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_tunnel_cut_with_its_launch_listener_is_still_logged_as_revoked() {
+    let (logs, _guard) = capture_logs();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let (_dir, state) = relay_state(RelayState::Oidc, MODEL_GATEWAY.parse().unwrap()).await;
+        let mut config = default_config();
+        config.egress = Some(EgressGateway {
+            proxy: url::Url::parse(&format!("http://{}/", stub.address)).unwrap(),
+        });
+        let sessions = config.sessions.clone();
+        let session = new_session(&sessions, "claude-code");
+        let listeners = LaunchListeners {
+            state,
+            config,
+            cache: Arc::new(CredentialCache::default()),
+        };
+        // With a gateway the listener checks its peers; this test is one of
+        // the daemon user's own processes.
+        let address = listeners.open(&session.id).unwrap();
+        let mut tunnel = exchange(address, &connect_request("example.com:443", "")).await;
+        assert_eq!(tunnel.status, 200, "{}", tunnel.head);
+        echo_through(&mut tunnel.stream, b"abc").await;
+
+        assert!(sessions.revoke(&session.id));
+        assert!(closes_within(&mut tunnel.stream, Duration::from_secs(1)).await);
+        let mut line = None;
+        for _ in 0..100 {
+            line = logs
+                .text()
+                .lines()
+                .map(str::to_owned)
+                .find(|line| line.contains("egress tunnel closed"));
+            if line.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let line = line.expect("no `egress tunnel closed` line after the revocation");
+        assert_eq!(log_field(&line, "reason"), "revoked", "{line}");
+        assert_eq!(log_field(&line, "session"), session.id, "{line}");
+        assert_eq!(log_field(&line, "bytes_from_box"), "3", "{line}");
     })
     .await
     .unwrap();

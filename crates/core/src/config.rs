@@ -362,6 +362,11 @@ pub fn validate_containment_startup(
         }
     }
 
+    if cfg.egress == ContainmentEgress::Gateway && windows {
+        return Err(
+            "daemon.containment.egress: gateway is not available on Windows yet".to_owned(),
+        );
+    }
     // `egress: gateway` and its listener belong together.
     match (cfg.egress, &cfg.egress_proxy) {
         (ContainmentEgress::Gateway, None) => {
@@ -377,11 +382,6 @@ pub fn validate_containment_startup(
             );
         }
         _ => {}
-    }
-    if cfg.egress == ContainmentEgress::Gateway && windows {
-        return Err(
-            "daemon.containment.egress: gateway is not available on Windows yet".to_owned(),
-        );
     }
     // HTTPS only: the leg carries the gateway credential.
     if let Some(proxy) = &cfg.egress_proxy {

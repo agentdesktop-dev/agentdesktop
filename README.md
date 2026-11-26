@@ -763,9 +763,6 @@ daemon:
   containment:
     executor: C:\Program Files\mxc\x64\wxc-exec.exe
     # egress: allow  # opt-out of the default `deny`: the box gets open outbound
-    # egress: gateway  # Linux: outbound requests go through an agentgateway egress listener
-    # egressProxy:
-    #   url: https://egress.example.com:8443
     # engine: mxc    # the sandbox engine; `mxc` is the only value
     # git:           # git over the relay (https remotes)
     #   allow: [https://github.com/your-org/]
@@ -819,7 +816,18 @@ and `egressProxy.url` the box still has no direct outbound network. A boxed
 program's `CONNECT` and plain-HTTP proxy requests go to the relay, and the
 relay hands each one to the agentgateway egress listener at `egressProxy.url`,
 which allows or refuses the destination and logs it with the user. The relay
-never connects to a destination itself. See
+never connects to a destination itself.
+
+```yaml
+daemon:
+  containment:
+    executor: /opt/mxc/lxc-exec
+    egress: gateway
+    egressProxy:
+      url: https://egress.example.com:8443
+```
+
+See
 [docs/sandboxed-launch-linux.md](docs/sandboxed-launch-linux.md#outbound-requests-through-a-gateway)
 for the listener configuration and the limits. Notes:
 
@@ -831,6 +839,12 @@ for the listener configuration and the limits. Notes:
 - The gateway holds the allowlist. A route without `hostnames` lets every
   destination through (open outbound, still authenticated and logged), and a
   listed host is reachable on every port.
+- The daemon log has one `LLM proxy sandbox request` line per outbound request
+  (`decision="gateway"` or `"refuse"`) and one `egress tunnel closed` line per
+  tunnel, with the byte counts and `reason` (`closed` or `revoked`).
+- Each launch has a relay port of its own on host loopback. Other local users
+  cannot use it; a process of the same user outside the box can, while the
+  launch runs, and its requests are logged as the launch's.
 - A daemon older than this one refuses to start with `egress: gateway` or
   `egressProxy`. The Windows daemon refuses `egress: gateway` at start.
 

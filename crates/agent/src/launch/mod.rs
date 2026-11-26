@@ -1416,8 +1416,7 @@ pub struct LaunchState {
     pub(crate) sessions: crate::llm_proxy::sessions::SessionRegistry,
     pub(crate) proxy_address: Option<std::net::SocketAddr>,
     /// Opens a launch's own relay listener when the engine's box does not
-    /// share host loopback. `None` when no relay runs (and in tests that do
-    /// not serve one): the launch then names the daemon listener.
+    /// share host loopback. `None` when no relay runs; such a launch fails.
     pub(crate) launch_relay: Option<Arc<dyn crate::llm_proxy::LaunchRelay>>,
     pub(crate) session_policy: Arc<dyn crate::llm_proxy::sessions::SessionPolicy>,
     pub(crate) egress: agentdesktop_core::config::ContainmentEgress,
@@ -1761,10 +1760,10 @@ fn relay_addresses(
     if engine.box_relay(style, daemon_relay) == daemon_relay {
         return Ok((daemon_relay, None));
     }
-    let host_relay = match launch_relay {
-        Some(relay) => relay.open(session_id)?,
-        None => daemon_relay,
+    let Some(relay) = launch_relay else {
+        return Err(std::io::Error::other("no launch relay is available"));
     };
+    let host_relay = relay.open(session_id)?;
     Ok((engine.box_relay(style, host_relay), Some(host_relay)))
 }
 

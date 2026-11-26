@@ -186,16 +186,22 @@ async fn send(
 
 /// Whether the gateway rejected the credential, and what to do about it:
 /// `Ok(true)` = the cached credential was dropped, try once more.
+///
+/// The answer to a `CONNECT` is always the gateway's own, so a `401` there
+/// is a rejection like a `407`. The answer to a proxy-form request may be the
+/// destination's: only a `407` is the gateway's then, and a `401` goes back
+/// to the box untouched (a destination must not be able to make the relay
+/// drop the credential the model route shares).
 fn credential_rejected(
     status: StatusCode,
+    connect: bool,
     used: &Credential,
     cache: &CredentialCache,
     retried: bool,
 ) -> Result<bool, ProxyError> {
-    if !matches!(
-        status,
-        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED
-    ) {
+    let rejected = status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        || (connect && status == StatusCode::UNAUTHORIZED);
+    if !rejected {
         return Ok(false);
     }
     match &used.cache_key {
@@ -219,10 +225,17 @@ pub(super) async fn handle(
     log: &mut RequestLog,
 ) -> Result<Response<ProxyBody>, ProxyError> {
     let connect = request.method() == Method::CONNECT;
-    let host = request
-        .uri()
-        .authority()
-        .map_or_else(|| "-".to_owned(), |authority| authority.to_string());
+    // Without credentials a client may have put in the target: they are not
+    // logged and such a target is not forwarded (below).
+    let host = request.uri().authority().map_or_else(
+        || "-".to_owned(),
+        |authority| {
+            let text = authority.as_str();
+            text.rsplit_once('@')
+                .map_or(text, |(_, host)| host)
+                .to_owned()
+        },
+    );
     let mut entry = SandboxRequest::new(request.method(), "/");
     entry.host = Some(host.clone());
     entry.decision = Some("refuse");
@@ -231,7 +244,16 @@ pub(super) async fn handle(
     let Some(binding) = &config.bound else {
         return Err(not_supported());
     };
-    // No credential on the request: the listener is the session's.
+    // No credential on the request: the listener is the session's. Only a
+    // request that can go out keeps the session alive; one that is refused
+    // for the policy must not, or a box could hold its session open forever.
+    let Some(gateway) = &config.egress else {
+        return Err(if config.sessions.live(&binding.session, now_unix()) {
+            not_supported()
+        } else {
+            ProxyError::session_invalid()
+        });
+    };
     let session = config
         .sessions
         .touch(&binding.session, now_unix())
@@ -240,13 +262,11 @@ pub(super) async fn handle(
         sandbox.session = Some(session.id.clone());
         sandbox.client_id = Some(session.client_id.clone());
     }
-    let Some(gateway) = &config.egress else {
-        return Err(not_supported());
-    };
     let named = request
         .uri()
         .authority()
         .filter(|authority| !authority.host().is_empty())
+        .filter(|authority| !authority.as_str().contains('@'))
         .filter(|authority| !host_is_box_alias(authority.as_str(), &config.box_aliases));
     let well_formed = match named {
         Some(authority) if connect => authority.port_u16().is_some(),
@@ -281,7 +301,7 @@ pub(super) async fn handle(
                 sandbox.decision = Some("gateway");
             }
             let response = send(&outbound.connector, gateway, chained).await?;
-            if credential_rejected(response.status(), &used, cache, retried)? {
+            if credential_rejected(response.status(), true, &used, cache, retried)? {
                 retried = true;
                 continue;
             }
@@ -305,12 +325,18 @@ pub(super) async fn handle(
                 format!("agentdesktop proxy: the egress gateway answered {status}"),
             ));
         }
-        let tunnel = run_tunnel(
+        let tunnel = run_egress_tunnel(
             hyper::upgrade::on(&mut request),
             hyper::upgrade::on(response),
-            config.sessions.clone(),
-            session,
-            host,
+            TunnelRecord {
+                sessions: config.sessions.clone(),
+                session,
+                host,
+                started: std::time::Instant::now(),
+                from_box: AtomicU64::new(0),
+                to_box: AtomicU64::new(0),
+                opened: false,
+            },
             slot,
         );
         *tunnel_slot
@@ -363,12 +389,12 @@ pub(super) async fn handle(
     for name in internal {
         headers.remove(name);
     }
-    if !headers.contains_key(HOST) {
-        headers.insert(
-            HOST,
-            HeaderValue::from_str(&host).map_err(|_| bad_target())?,
-        );
-    }
+    // The target decides where the request goes; the gateway must not see
+    // another name in `Host` than the one it routes by.
+    headers.insert(
+        HOST,
+        HeaderValue::from_str(&host).map_err(|_| bad_target())?,
+    );
     let mut retried = false;
     let response = loop {
         let used = credential(state, cache, &session.client_id).await?;
@@ -383,7 +409,7 @@ pub(super) async fn handle(
             sandbox.decision = Some("gateway");
         }
         let response = send(&outbound.connector, gateway, chained).await?;
-        if credential_rejected(response.status(), &used, cache, retried)? {
+        if credential_rejected(response.status(), false, &used, cache, retried)? {
             retried = true;
             continue;
         }
@@ -425,18 +451,54 @@ async fn pump(
     }
 }
 
-/// Passes bytes between the box and the gateway until one side closes or the
-/// session ends. The gateway credential's expiry does not end it: the
-/// credential authenticated the opening, the session is what closes it.
-async fn run_tunnel(
-    inbound: hyper::upgrade::OnUpgrade,
-    outbound: hyper::upgrade::OnUpgrade,
+/// What the `egress tunnel closed` line reports. The line is written when
+/// this is dropped, so a tunnel that is cancelled (its listener closes with
+/// the launch) is logged like one that ends by itself.
+struct TunnelRecord {
     sessions: SessionRegistry,
     session: sessions::SessionRef,
     host: String,
+    started: std::time::Instant,
+    from_box: AtomicU64,
+    to_box: AtomicU64,
+    /// Both upgrades completed: there was a tunnel to close.
+    opened: bool,
+}
+
+impl Drop for TunnelRecord {
+    fn drop(&mut self) {
+        if !self.opened {
+            return;
+        }
+        // A tunnel that ends because its session ended is `revoked`, whether
+        // the tunnel noticed first or its listener did.
+        let reason = if self.sessions.live(&self.session.id, now_unix()) {
+            "closed"
+        } else {
+            "revoked"
+        };
+        tracing::info!(
+            session = %self.session.id,
+            client_id = %self.session.client_id,
+            host = %self.host,
+            bytes_from_box = self.from_box.load(Ordering::Relaxed),
+            bytes_to_box = self.to_box.load(Ordering::Relaxed),
+            duration_ms = self.started.elapsed().as_millis() as u64,
+            reason,
+            "egress tunnel closed"
+        );
+    }
+}
+
+/// Passes bytes between the box and the gateway until one side closes or the
+/// session ends. The gateway credential's expiry does not end it: the
+/// credential authenticated the opening, the session is what closes it.
+async fn run_egress_tunnel(
+    inbound: hyper::upgrade::OnUpgrade,
+    outbound: hyper::upgrade::OnUpgrade,
+    mut record: TunnelRecord,
     _slot: TunnelSlot,
 ) {
-    let started = std::time::Instant::now();
     let (inbound, outbound) = match tokio::try_join!(inbound, outbound) {
         Ok(streams) => streams,
         Err(error) => {
@@ -444,38 +506,28 @@ async fn run_tunnel(
             return;
         }
     };
+    record.opened = true;
+    let record = record;
     let (box_read, box_write) = tokio::io::split(TokioIo::new(inbound));
     let (gateway_read, gateway_write) = tokio::io::split(TokioIo::new(outbound));
-    let from_box = AtomicU64::new(0);
-    let to_box = AtomicU64::new(0);
     let relay = async {
         tokio::try_join!(
-            pump(box_read, gateway_write, &from_box),
-            pump(gateway_read, box_write, &to_box),
+            pump(box_read, gateway_write, &record.from_box),
+            pump(gateway_read, box_write, &record.to_box),
         )
     };
     let ended = async {
         loop {
             tokio::time::sleep(REVOCATION_POLL).await;
-            if !sessions.live(&session.id, now_unix()) {
+            if !record.sessions.live(&record.session.id, now_unix()) {
                 return;
             }
         }
     };
-    let reason = tokio::select! {
-        _ = relay => "closed",
-        () = ended => "revoked",
-    };
-    tracing::info!(
-        session = %session.id,
-        client_id = %session.client_id,
-        host = %host,
-        bytes_from_box = from_box.load(Ordering::Relaxed),
-        bytes_to_box = to_box.load(Ordering::Relaxed),
-        duration_ms = started.elapsed().as_millis() as u64,
-        reason,
-        "egress tunnel closed"
-    );
+    tokio::select! {
+        _ = relay => {}
+        () = ended => {}
+    }
 }
 
 /// Whether the peer of an accepted connection may use a launch listener: its

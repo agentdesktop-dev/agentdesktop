@@ -260,7 +260,9 @@ impl LaunchRelay for LaunchListeners {
         )]);
         config.bound = Some(LaunchBinding {
             session: Arc::from(session_id),
-            peer_uid: own_uid(),
+            // The peer check guards the requests that need no pairing;
+            // without a gateway there are none to guard.
+            peer_uid: self.config.egress.as_ref().and_then(|_| own_uid()),
         });
         let sessions = config.sessions.clone();
         let session_id = session_id.to_owned();
@@ -437,21 +439,27 @@ pub(crate) async fn serve_with_cache(
                         continue;
                     }
                 };
-                // A launch listener takes its box's connections only: they
-                // come from the daemon user's own network helper. Outbound
-                // requests on it carry no credential, so another local user
-                // must not get as far as sending one.
-                if let Some(uid) = config.bound.as_ref().and_then(|bound| bound.peer_uid)
-                    && !egress::peer_allowed(peer, uid)
-                {
-                    tracing::warn!(%peer, "launch relay listener: connection from another user closed");
-                    continue;
-                }
+                // A launch listener that sends requests on takes its box's
+                // connections only: they come from the daemon user's own
+                // network helper. Outbound requests on it carry no
+                // credential, so another local user must not get as far as
+                // sending one.
+                let peer_uid = config.bound.as_ref().and_then(|bound| bound.peer_uid);
                 let outbound = outbound.clone();
                 let state = state.clone();
                 let config = config.clone();
                 let cache = cache.clone();
                 connections.spawn(async move {
+                    // Reading the socket table is file I/O: off the accept
+                    // loop and off the async workers.
+                    if let Some(uid) = peer_uid
+                        && !tokio::task::spawn_blocking(move || egress::peer_allowed(peer, uid))
+                            .await
+                            .unwrap_or(false)
+                    {
+                        tracing::warn!(%peer, "launch relay listener: connection from another user closed");
+                        return;
+                    }
                     let pending: PendingTunnel = Arc::default();
                     let slot = pending.clone();
                     let service = service_fn(move |request| {

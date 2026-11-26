@@ -920,7 +920,7 @@ where
         policy: session_policy.clone(),
     };
     // The git allowlists/credentials and the central egress upstream the git
-    // routes serve, read once at startup from daemon.containment (PR 4), and
+    // routes serve, read once at startup from daemon.containment, and
     // the egress gateway of `egress: gateway`. The daemon listener and the
     // launch listeners share these settings and one credential cache.
     let proxy_config = pairing.map(|pairing| llm_proxy::ProxyConfig {
