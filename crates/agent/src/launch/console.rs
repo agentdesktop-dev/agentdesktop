@@ -181,6 +181,14 @@ mod linux {
     }
 
     /// Every process of this host as `(pid, parent)`.
+    /// Sends `signal` to `root` and every process below it.
+    pub(crate) fn signal_tree(root: u32, signal: libc::c_int) {
+        for pid in process_tree(root, &host_processes()) {
+            // SAFETY: kill on a pid read from /proc; a pid that is gone is an error we ignore.
+            unsafe { libc::kill(pid as libc::pid_t, signal) };
+        }
+    }
+
     fn host_processes() -> Vec<(u32, u32)> {
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();

@@ -975,7 +975,18 @@ where
         git: args.containment.as_ref().and_then(|c| c.git.clone()),
         claude_settings_overridden: args.claude_settings_overridden,
         engine,
-        wsl: None,
+        // Launches in WSL distros: this daemon keeps session, relay and
+        // record; the box is built in the distro.
+        wsl: args
+            .containment
+            .as_ref()
+            .and_then(|containment| containment.wsl.as_ref())
+            .filter(|_| cfg!(windows))
+            .map(|wsl| launch::WslState {
+                executor: wsl.executor.clone(),
+                clients: Arc::new(launch::host::OsClientProcesses),
+                launches: Arc::default(),
+            }),
     };
     let app = api::router(state.clone())
         .merge(llm_proxy::sessions::session_router(session_api))

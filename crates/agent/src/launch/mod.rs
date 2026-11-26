@@ -1244,6 +1244,26 @@ impl IntegrityCheck {
     }
 }
 
+/// The placeholders of a POSIX launch: records the denied paths that do not
+/// exist and the paths the box must not create, puts an empty file where a
+/// file placeholder is needed, and turns those from denied into read-only in
+/// the plan (a file placeholder makes a denied path a read-only one).
+pub(crate) fn prepare_posix_placeholders(
+    launch_dir: &Path,
+    launch_plan: &mut plan::LaunchPlan,
+    cwd: &Path,
+    host: &dyn LaunchHost,
+) -> io::Result<()> {
+    record_denied_stubs(launch_dir, &launch_plan.denied, &|path| host.exists(path))?;
+    record_forbidden_new(launch_dir, cwd, &|path| host.exists(path), &|path| {
+        host.is_dir(path)
+    })?;
+    let files = create_file_placeholders(launch_dir)?;
+    launch_plan.denied.retain(|path| !files.contains(path));
+    launch_plan.readonly.extend(files);
+    Ok(())
+}
+
 /// Whether an executor exit within the early-exit watch is the program's own
 /// result rather than a failed box start: only in same-terminal mode, and only
 /// once the helper has written its started marker (the executor was spawned and
@@ -2582,25 +2602,11 @@ async fn start_launch(
     );
     // Before the request is written: a file placeholder turns a denied path
     // into a read-only one.
-    if style == plan::PathStyle::Posix {
-        let prepared =
-            record_denied_stubs(&launch_dir, &launch_plan.denied, &|path| host.exists(path))
-                .and_then(|()| {
-                    record_forbidden_new(
-                        &launch_dir,
-                        &input.cwd,
-                        &|path| host.exists(path),
-                        &|path| host.is_dir(path),
-                    )
-                })
-                .and_then(|()| create_file_placeholders(&launch_dir));
-        match prepared {
-            Ok(files) => {
-                launch_plan.denied.retain(|path| !files.contains(path));
-                launch_plan.readonly.extend(files);
-            }
-            Err(error) => return fail(&launch_dir, format!("prepare launch: {error}")),
-        }
+    if style == plan::PathStyle::Posix
+        && let Err(error) =
+            prepare_posix_placeholders(&launch_dir, &mut launch_plan, &input.cwd, host.as_ref())
+    {
+        return fail(&launch_dir, format!("prepare launch: {error}"));
     }
     let request_bytes = match state.engine.request(&launch_plan, &launch_id) {
         Ok(bytes) => bytes,

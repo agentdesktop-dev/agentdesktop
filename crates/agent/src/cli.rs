@@ -61,6 +61,30 @@ pub enum ClientCommand {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Internal: the Windows side of a launch in a WSL distro. Started by
+    /// the helper in the distro; prints the grant as one JSON line, forwards
+    /// the helper's reports and stays for as long as the launch runs.
+    #[command(hide = true)]
+    WslLaunch {
+        #[arg(long)]
+        distro: String,
+        #[arg(long)]
+        program: String,
+    },
+    /// Internal: the box side of a launch in a WSL distro, started by the
+    /// launcher in the distro. Arguments after `--` go to the program.
+    #[command(hide = true)]
+    WslRun {
+        /// The Windows agentdesktop client as the distro sees it.
+        #[arg(long)]
+        windows_client: PathBuf,
+        /// The Windows daemon's endpoint, when it is not the default.
+        #[arg(long)]
+        windows_socket: Option<String>,
+        program: String,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Internal: attach the box to a client's console and run the executor.
     #[command(hide = true)]
     ConsoleAttach {
@@ -341,6 +365,41 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        ClientCommand::WslRun {
+            windows_client,
+            windows_socket,
+            program,
+            args,
+        } => {
+            let code = match crate::launch::wsl_helper::HelperEnv::from_process() {
+                Ok(env) => {
+                    crate::launch::wsl_helper::run(
+                        env,
+                        &windows_client,
+                        windows_socket.as_deref(),
+                        &program,
+                        args,
+                    )
+                    .await
+                }
+                Err(message) => {
+                    eprintln!("agentdesktop: {message}");
+                    1
+                }
+            };
+            std::process::exit(code);
+        }
+        #[cfg(not(target_os = "linux"))]
+        ClientCommand::WslRun { .. } => {
+            eprintln!(
+                "agentdesktop: wsl-run is the Linux build's command, for use inside a WSL distro"
+            );
+            std::process::exit(1);
+        }
+        ClientCommand::WslLaunch { distro, program } => {
+            std::process::exit(wsl_launch_client(&socket, distro, program).await);
+        }
         ClientCommand::ConsoleAttach {
             client_pid,
             executor,
@@ -459,6 +518,81 @@ pub fn run_error_message(error: &anyhow::Error) -> String {
         }
         Some(status) => status.to_string(),
         None => format!("{error:#}"),
+    }
+}
+
+/// The Windows side of a launch in a WSL distro, for the helper that started
+/// this process through interop with pipes on stdin and stdout.
+///
+/// Prints one line: the grant, or `{"error":{"status":..,"message":..}}`.
+/// Then holds the launch's `wait` request open on a connection of its own
+/// and forwards the helper's `started` and `ended` lines. Exit code 0 after a
+/// forwarded `ended`; 1 when the launch was refused; 3 when the launch or the
+/// daemon ended first, which closes stdout and tells the helper to stop the
+/// box.
+async fn wsl_launch_client(socket: &Path, distro: String, program: String) -> i32 {
+    // The terminal's Ctrl+C belongs to the helper and its box.
+    crate::launch::console::ignore_ctrl_c();
+    let request = agentdesktop_core::model::WslLaunchRequest { distro, program };
+    let grant: agentdesktop_core::model::WslLaunchGrant =
+        match client::post_json_response(socket, "/v1/launch/wsl", &request).await {
+            Ok(grant) => grant,
+            Err(error) => {
+                let status = error
+                    .downcast_ref::<agentdesktop_client::StatusError>()
+                    .map_or(0, |status| status.status);
+                let message = match error.downcast_ref::<agentdesktop_client::StatusError>() {
+                Some(status) if status.status == 404 => {
+                    "this daemon has no launches in WSL distros configured (daemon.containment.wsl)"
+                        .to_owned()
+                }
+                Some(status) => status.to_string(),
+                None => format!("{error:#}"),
+            };
+                println!(
+                    "{}",
+                    serde_json::json!({"error": {"status": status, "message": message}})
+                );
+                return 1;
+            }
+        };
+    // The one place the pairing is written: a pipe to the helper.
+    match serde_json::to_string(&grant) {
+        Ok(line) => println!("{line}"),
+        Err(_) => return 1,
+    }
+    let base = format!("/v1/launch/wsl/{}", grant.launch_id);
+    let wait_path = format!("{base}/wait");
+    let wait = client::get::<serde_json::Value>(socket, &wait_path);
+    // Standard input is read on a thread of its own: a blocking read there
+    // must not hold up the wait request.
+    let (lines, mut reports) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let forward = async {
+        while let Some(line) = reports.recv().await {
+            let Ok(report) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if let Some(started) = report.get("started") {
+                let _ = client::post_json(socket, &format!("{base}/started"), started).await;
+            }
+            if let Some(ended) = report.get("ended") {
+                let _ = client::post_json(socket, &format!("{base}/ended"), ended).await;
+                return true;
+            }
+        }
+        false
+    };
+    tokio::select! {
+        ended = forward => if ended { 0 } else { 3 },
+        _ = wait => 3,
     }
 }
 

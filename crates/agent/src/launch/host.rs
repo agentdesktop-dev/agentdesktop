@@ -615,6 +615,26 @@ pub fn process_alive(pid: u32, start_time: u64) -> bool {
 #[cfg(windows)]
 pub use windows::peer_identity;
 
+/// Opens the client processes of launches in WSL distros. On Windows a
+/// process is held by a handle for the whole launch, so its pid cannot be
+/// reused under the daemon; a process of another user is refused. Elsewhere
+/// there are no such launches.
+pub(crate) struct OsClientProcesses;
+
+#[cfg(windows)]
+impl super::ClientProcesses for OsClientProcesses {
+    fn open(&self, pid: u32) -> Result<std::sync::Arc<dyn super::ClientProcess>, String> {
+        windows::open_client(pid).map_err(|error| format!("{error:#}"))
+    }
+}
+
+#[cfg(not(windows))]
+impl super::ClientProcesses for OsClientProcesses {
+    fn open(&self, _pid: u32) -> Result<std::sync::Arc<dyn super::ClientProcess>, String> {
+        Err("launches in WSL distros need the Windows daemon".to_owned())
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod windows {
     use std::ffi::c_void;
@@ -623,7 +643,7 @@ pub(crate) mod windows {
     use windows_sys::Win32::{
         Foundation::{
             CloseHandle, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
-            STILL_ACTIVE, SetHandleInformation,
+            STILL_ACTIVE, SetHandleInformation, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::ConvertSidToStringSidW, GetTokenInformation,
@@ -637,7 +657,8 @@ pub(crate) mod windows {
         },
         System::Threading::{
             GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
         },
     };
 
@@ -671,6 +692,69 @@ pub(crate) mod windows {
                 CloseHandle(self.0);
             }
         }
+    }
+
+    /// A client process of a WSL launch, held open.
+    struct ClientHandle {
+        pid: u32,
+        handle: HANDLE,
+    }
+
+    // SAFETY: a process handle may be used from any thread.
+    unsafe impl Send for ClientHandle {}
+    // SAFETY: the calls made on the handle (wait, terminate) are thread-safe.
+    unsafe impl Sync for ClientHandle {}
+
+    impl Drop for ClientHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by `open_client` and is closed once.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    impl crate::launch::ClientProcess for ClientHandle {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn alive(&self) -> bool {
+            // SAFETY: the handle is open and was opened with SYNCHRONIZE.
+            unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
+        }
+
+        fn kill(&self) {
+            // SAFETY: the handle is open and was opened with PROCESS_TERMINATE.
+            unsafe { TerminateProcess(self.handle, 1) };
+        }
+    }
+
+    /// Opens `pid` for the length of a launch. The process must run as the
+    /// daemon's user and outside an AppContainer.
+    pub(crate) fn open_client(
+        pid: u32,
+    ) -> anyhow::Result<std::sync::Arc<dyn crate::launch::ClientProcess>> {
+        let daemon = peer_identity(std::process::id()).context("read the daemon's identity")?;
+        let client =
+            peer_identity(pid).with_context(|| format!("read process {pid}'s identity"))?;
+        if daemon.user_sid.is_none() || daemon.user_sid != client.user_sid {
+            bail!("process {pid} runs as another user");
+        }
+        if client.app_container {
+            bail!("process {pid} runs in an AppContainer");
+        }
+        // SAFETY: plain system call with valid arguments.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("open process {pid}"));
+        }
+        Ok(std::sync::Arc::new(ClientHandle { pid, handle }))
     }
 
     fn open_process(pid: u32) -> anyhow::Result<Handle> {

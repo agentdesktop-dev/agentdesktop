@@ -80,6 +80,481 @@ pub(crate) fn drop_windows_path_dirs(mountinfo: &str, dirs: Vec<PathBuf>) -> Vec
         .collect()
 }
 
+/// What the helper reads from its surroundings; a test supplies its own.
+#[cfg(target_os = "linux")]
+pub(crate) struct HelperEnv {
+    /// `WSL_DISTRO_NAME`; `None` outside WSL.
+    pub distro: Option<String>,
+    /// Whether this process is itself in a box.
+    pub in_box: bool,
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    /// The helper's state directory (`$XDG_STATE_HOME/agentdesktop`).
+    pub state_dir: PathBuf,
+    /// The text of `/proc/self/mountinfo`.
+    pub mountinfo: String,
+    pub path_dirs: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl HelperEnv {
+    pub(crate) fn from_process() -> Result<Self, String> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME is not set")?;
+        let state_base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/state"));
+        Ok(Self {
+            distro: std::env::var("WSL_DISTRO_NAME")
+                .ok()
+                .filter(|name| !name.is_empty()),
+            in_box: std::env::var_os("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST").is_some(),
+            cwd: std::env::current_dir()
+                .map_err(|error| format!("read the current directory: {error}"))?,
+            state_dir: state_base.join("agentdesktop"),
+            mountinfo: std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+            path_dirs: std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect())
+                .unwrap_or_default(),
+            home,
+        })
+    }
+}
+
+/// Exit code when the Windows daemon or its client went away during the
+/// launch.
+#[cfg(target_os = "linux")]
+pub(crate) const DAEMON_GONE_EXIT: i32 = 3;
+
+#[cfg(target_os = "linux")]
+const WINDOWS_DRIVE_REFUSAL: &str =
+    "workspace on a Windows drive is not supported for WSL launches; use a directory in the distro";
+
+/// Removes the launch directories earlier helpers left behind: one whose
+/// helper is gone, and one without a pid file that is older than a minute (a
+/// helper that died before it wrote one). A live helper's directory is not
+/// touched. Runs under an exclusive lock so two starting helpers do not
+/// clean up at once.
+#[cfg(target_os = "linux")]
+fn sweep_dead(launches: &Path) {
+    use std::os::fd::AsRawFd;
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(launches.join(".lock"))
+    else {
+        return;
+    };
+    // SAFETY: flock on an open descriptor; released when `lock` is dropped.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(launches) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let owner = std::fs::read_to_string(dir.join("pid"))
+            .ok()
+            .and_then(|text| {
+                let (pid, start) = text.trim().split_once(' ')?;
+                Some((pid.parse::<u32>().ok()?, start.parse::<u64>().ok()?))
+            });
+        let stale = match owner {
+            Some((pid, start)) => !super::host::process_alive(pid, start),
+            None => entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(60)),
+        };
+        if stale {
+            super::remove_denied_stubs(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// The box side of a launch in a WSL distro, on the caller's terminal. The
+/// Windows daemon holds the session, the relay and the credential; this
+/// process asks it for the launch through the Windows client, builds the box
+/// with the launch steps a Linux daemon uses, runs it and reports the end.
+/// Returns the process exit code.
+#[cfg(target_os = "linux")]
+pub(crate) async fn run(
+    env: HelperEnv,
+    windows_client: &Path,
+    windows_socket: Option<&str>,
+    program: &str,
+    args: Vec<String>,
+) -> i32 {
+    match run_launch(env, windows_client, windows_socket, program, args).await {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("agentdesktop: {message}");
+            1
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_launch(
+    env: HelperEnv,
+    windows_client: &Path,
+    windows_socket: Option<&str>,
+    program: &str,
+    args: Vec<String>,
+) -> Result<i32, String> {
+    use std::io::{BufRead, Write};
+    use std::os::unix::process::CommandExt;
+
+    let Some(distro) = env.distro.clone() else {
+        return Err("wsl-run starts launches from inside a WSL distro only".to_owned());
+    };
+    if env.in_box {
+        return Err("refusing to start a launch from inside an agentdesktop box".to_owned());
+    }
+    // The launcher's name for Claude Code is the command's, as for `run`.
+    let program = if program == "claude" {
+        "claude-code"
+    } else {
+        program
+    };
+    let profile = super::profile::program_profile(program).ok_or_else(super::unknown_program)?;
+    if on_windows_drive(&env.mountinfo, &env.cwd) {
+        return Err(WINDOWS_DRIVE_REFUSAL.to_owned());
+    }
+    let launches = env.state_dir.join("wsl-launches");
+    crate::secure_fs::ensure_private_dir(&launches)
+        .map_err(|error| format!("prepare {}: {error:#}", launches.display()))?;
+    sweep_dead(&launches);
+
+    // The Windows client: in a process group of its own, so the terminal's
+    // signals stay with this process and the box.
+    let mut command = std::process::Command::new(windows_client);
+    if let Some(socket) = windows_socket {
+        command.arg("--socket").arg(socket);
+    }
+    let mut client = command
+        .args([
+            "wsl-launch",
+            "--distro",
+            &distro,
+            "--program",
+            profile.program,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| format!("start {}: {error}", windows_client.display()))?;
+    let mut to_client = client.stdin.take().ok_or("the client has no input")?;
+    let mut from_client =
+        std::io::BufReader::new(client.stdout.take().ok_or("the client has no output")?);
+    let mut line = String::new();
+    let grant = from_client
+        .read_line(&mut line)
+        .map_err(|error| format!("read from the Windows agentdesktop client: {error}"))
+        .and_then(|_| parse_grant_line(&line));
+    let grant = match grant {
+        Ok(grant) => grant,
+        Err(message) => {
+            let _ = client.wait();
+            return Err(message);
+        }
+    };
+    // From here on the client's output only ends: when it does, the daemon
+    // or the launch is gone.
+    let (gone_tx, mut gone_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    std::thread::spawn(move || {
+        let mut rest = String::new();
+        while matches!(from_client.read_line(&mut rest), Ok(read) if read > 0) {
+            rest.clear();
+        }
+        let _ = gone_tx.send(());
+    });
+    let report = |to_client: &mut std::process::ChildStdin, value: serde_json::Value| {
+        let _ = writeln!(to_client, "{value}");
+        let _ = to_client.flush();
+    };
+
+    let launch_id = grant.launch_id.clone();
+    let launch_dir = launches.join(&launch_id);
+    let prepared = prepare_box(&env, &grant, profile, args, &launch_dir);
+    let (executor, request_path, integrity_check, posture, cwd) = match prepared {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            super::remove_denied_stubs(&launch_dir);
+            let _ = std::fs::remove_dir_all(&launch_dir);
+            report(
+                &mut to_client,
+                serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
+            );
+            drop(to_client);
+            let _ = client.wait();
+            return Err(message);
+        }
+    };
+    report(
+        &mut to_client,
+        serde_json::json!({"started": {
+            "cwd": cwd,
+            "managedSettingsSource": posture.source,
+            "managedHooksLocked": posture.hooks_locked,
+            "managedMcpLocked": posture.mcp_locked,
+        }}),
+    );
+
+    // The box, on this terminal. It dies with this process.
+    let terminal = super::console::save_terminal();
+    let mut spawn = std::process::Command::new(&executor);
+    spawn
+        .arg("--log-file")
+        .arg(launch_dir.join("wxc-exec.log"))
+        .arg(&request_path);
+    // SAFETY: prctl is async-signal-safe and touches only this child.
+    unsafe {
+        spawn.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match spawn.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let message = format!("start {}: {error}", executor.display());
+            super::remove_denied_stubs(&launch_dir);
+            let _ = std::fs::remove_dir_all(&launch_dir);
+            report(
+                &mut to_client,
+                serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
+            );
+            drop(to_client);
+            let _ = client.wait();
+            return Err(message);
+        }
+    };
+    let box_pid = child.id();
+    // A resize of the terminal reaches the program: the watcher reads the
+    // size of this terminal and signals the box's processes.
+    {
+        use std::io::IsTerminal;
+        use std::os::fd::AsFd;
+        let stdout = std::io::stdout();
+        if stdout.is_terminal()
+            && let Ok(duplicate) = stdout.as_fd().try_clone_to_owned()
+        {
+            super::console::watch_resize(std::fs::File::from(duplicate), box_pid);
+        }
+    }
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<Option<i32>>();
+    std::thread::spawn(move || {
+        let _ = exit_tx.send(child.wait().ok().and_then(|status| status.code()));
+    });
+    let signal =
+        |kind| tokio::signal::unix::signal(kind).map_err(|error| format!("watch signals: {error}"));
+    let mut interrupt = signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminate = signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hangup = signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut quit = signal(tokio::signal::unix::SignalKind::quit())?;
+    let mut integrity_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(60),
+    );
+    let mut drift = false;
+    let mut daemon_gone = false;
+    let stop_box = || super::console::signal_tree(box_pid, libc::SIGKILL);
+    let exit_code = loop {
+        tokio::select! {
+            code = exit_rx.recv() => break code.flatten(),
+            _ = interrupt.recv() => stop_box(),
+            _ = terminate.recv() => stop_box(),
+            _ = hangup.recv() => stop_box(),
+            _ = quit.recv() => stop_box(),
+            _ = gone_rx.recv(), if !daemon_gone => {
+                daemon_gone = true;
+                stop_box();
+            }
+            _ = integrity_tick.tick() => {
+                drift |= integrity_check.verify_and_log(&launch_id).await;
+            }
+        }
+    };
+    drift |= integrity_check.verify_and_log(&launch_id).await;
+    super::remove_denied_stubs(&launch_dir);
+    let _ = std::fs::remove_dir_all(&launch_dir);
+    super::console::restore_terminal(terminal);
+    if !daemon_gone {
+        report(
+            &mut to_client,
+            serde_json::json!({"ended": {"exitCode": exit_code, "integrityDrift": drift}}),
+        );
+    }
+    drop(to_client);
+    let _ = client.wait();
+    Ok(if daemon_gone {
+        DAEMON_GONE_EXIT
+    } else {
+        exit_code.unwrap_or(1)
+    })
+}
+
+/// Builds the launch in the distro: the steps a Linux daemon runs for a
+/// launch, in its order, without the ssh broker. Returns the executor, the
+/// request file, the integrity baseline, the managed-settings state and the
+/// workspace.
+#[cfg(target_os = "linux")]
+fn prepare_box(
+    env: &HelperEnv,
+    grant: &WslLaunchGrant,
+    profile: &'static super::profile::ProgramProfile,
+    args: Vec<String>,
+    launch_dir: &Path,
+) -> Result<
+    (
+        PathBuf,
+        PathBuf,
+        super::IntegrityCheck,
+        crate::provider::claude_code::managed::ManagedSettingsPosture,
+        PathBuf,
+    ),
+    String,
+> {
+    use super::engine::Engine;
+    use super::plan::PathStyle;
+    use super::{LaunchHost, host::HostEnvironment};
+
+    let own_exe =
+        std::env::current_exe().map_err(|error| format!("find this executable: {error}"))?;
+    let host = HostEnvironment::new(env.home.clone(), env.state_dir.clone(), &own_exe);
+    let cwd = super::validate_cwd(&env.cwd, &host.cwd_context(), host.cwd_fs())?;
+    if on_windows_drive(&env.mountinfo, &cwd) {
+        return Err(WINDOWS_DRIVE_REFUSAL.to_owned());
+    }
+    super::check_denied_args(profile, &args)?;
+    let args = super::check_args_for(PathStyle::Posix, &args)?;
+    let executable = match &grant.linux_executable {
+        Some(configured) => super::wrap::resolve_managed_program_posix(
+            profile,
+            Path::new(configured),
+            &env.home,
+            host.program_fs(),
+        )?,
+        None => super::resolve_program_styled(
+            profile,
+            &env.home,
+            &drop_windows_path_dirs(&env.mountinfo, env.path_dirs.clone()),
+            host.program_fs(),
+            PathStyle::Posix,
+        )?,
+    };
+    if on_windows_drive(&env.mountinfo, &executable) {
+        return Err(format!(
+            "{} is on a Windows drive; a WSL launch runs a program installed in the distro",
+            executable.display()
+        ));
+    }
+    if profile.program == "copilot" {
+        super::probe_copilot_pkg_cache_for(
+            &super::harness_path(&env.home, super::profile::COPILOT_PKG_CACHE),
+            None,
+            super::COPILOT_PKG_LINUX,
+        )?;
+    }
+    let executor = PathBuf::from(&grant.executor);
+    super::host::bubblewrap_ready(&executor)?;
+    let relay: std::net::SocketAddr = grant
+        .relay
+        .parse()
+        .map_err(|_| "the launch names no relay address".to_owned())?;
+    let engine = super::engine::mxc::MxcEngine;
+    let box_relay = engine.box_relay(PathStyle::Posix, relay);
+    let prepare = |error: anyhow::Error| format!("prepare launch: {error:#}");
+
+    super::prepare_program_home(profile, &env.home).map_err(prepare)?;
+    super::create_launch_dir(launch_dir).map_err(prepare)?;
+    // First file: the sweep of a later helper tells a live launch by it.
+    let own_pid = std::process::id();
+    std::fs::write(
+        launch_dir.join("pid"),
+        format!(
+            "{own_pid} {}",
+            super::console::process_start_ticks(own_pid).unwrap_or_default()
+        ),
+    )
+    .map_err(|error| format!("prepare launch: {error}"))?;
+    super::generate_gitconfig(
+        launch_dir,
+        &grant.pairing,
+        box_relay,
+        &grant.git_allow,
+        &host.git_identity(),
+        &[],
+    )
+    .map_err(prepare)?;
+    let exists = |path: &Path| host.exists(path);
+    let is_dir = |path: &Path| host.is_dir(path);
+    let mut launch_plan = super::plan_program(
+        &super::LaunchInput {
+            style: PathStyle::Posix,
+            host_proxy: Some(relay),
+            launch_id: grant.launch_id.clone(),
+            executable,
+            client_exe_dir: host.client_exe_dir(),
+            cwd: cwd.clone(),
+            args,
+            home: env.home.clone(),
+            state_dir: env.state_dir.clone(),
+            launch_dir: launch_dir.to_owned(),
+            git_dir: None,
+            program_files_claude: None,
+            egress: grant.egress,
+            relay_base_url: crate::llm_proxy::sessions::sandbox_base_url(box_relay),
+            pairing: grant.pairing.clone(),
+            base_env: host.base_env(),
+            ssh_enabled: false,
+            console: super::plan::ConsolePlan::Attach {
+                client_pid: own_pid,
+            },
+            exists: &exists,
+            is_dir: &is_dir,
+        },
+        profile,
+        grant.model.as_deref(),
+    );
+    super::prepare_posix_placeholders(launch_dir, &mut launch_plan, &cwd, &host)
+        .map_err(|error| format!("prepare launch: {error}"))?;
+    let request = engine
+        .request(&launch_plan, &grant.launch_id)
+        .map_err(|error| format!("encode launch request: {error:#}"))?;
+    let request_path = super::write_request(launch_dir, &request).map_err(prepare)?;
+    super::write_box_env(&launch_plan).map_err(prepare)?;
+    let roots = super::integrity::integrity_paths_for(profile, &env.home, &cwd);
+    let fs = host.integrity_fs();
+    let baseline = super::integrity::snapshot(&roots, fs.as_ref());
+    let integrity_check = super::IntegrityCheck {
+        roots,
+        baseline,
+        fs,
+        placeholders: super::recorded_denied_stubs(launch_dir).into(),
+    };
+    let posture = if profile.is_claude() {
+        crate::provider::claude_code::managed::managed_settings_state(&host.managed_sources())
+    } else {
+        crate::provider::claude_code::managed::ManagedSettingsPosture::default()
+    };
+    Ok((executor, request_path, integrity_check, posture, cwd))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -237,5 +712,177 @@ mod tests {
     #[test]
     fn dropping_from_no_directories_gives_none() {
         assert!(drop_windows_path_dirs(MOUNTINFO, Vec::new()).is_empty());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod run_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::{DAEMON_GONE_EXIT, HelperEnv, run};
+
+    struct Lab {
+        dir: tempfile::TempDir,
+        /// Where the client stand-in writes the helper's reports, when it
+        /// records them.
+        reports: Option<PathBuf>,
+    }
+
+    impl Lab {
+        /// A home with a workspace, a `claude` on PATH, an executor that
+        /// answers the backend question and then runs `box_script`, and a
+        /// stand-in for the Windows client that prints a grant and then runs
+        /// `client_tail`.
+        fn new(box_script: &str, client_tail: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let lab = Self { dir, reports: None };
+            for sub in ["home/ws", "bin", "state"] {
+                std::fs::create_dir_all(lab.path(sub)).unwrap();
+            }
+            lab.script("bin/claude", "exit 0");
+            lab.script(
+                "executor",
+                &format!(
+                    "if [ \"$1\" = --available-backends ]; then echo '[{{\"backend\":\"bubblewrap\",\"capabilities\":[\"proxyEnforcement\"]}}]'; exit 0; fi\n{box_script}"
+                ),
+            );
+            let grant = serde_json::json!({
+                "launchId": "0123456789abcdef",
+                "sessionId": "fedcba9876543210",
+                "pairing": "pairing-for-the-test",
+                "relay": "127.0.0.1:9",
+                "egress": "deny",
+                "gitAllow": [],
+                "executor": lab.path("executor"),
+                "program": "claude-code",
+            });
+            lab.script(
+                "client",
+                &format!(
+                    "touch '{}'\necho '{grant}'\n{client_tail}",
+                    lab.path("client-started").display()
+                ),
+            );
+            lab
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            self.dir.path().join(relative)
+        }
+
+        fn script(&self, relative: &str, body: &str) {
+            let path = self.path(relative);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn env(&self, mountinfo: &str) -> HelperEnv {
+            HelperEnv {
+                distro: Some("Test-Distro".to_owned()),
+                in_box: false,
+                cwd: self.path("home/ws"),
+                home: self.path("home"),
+                state_dir: self.path("state"),
+                mountinfo: mountinfo.to_owned(),
+                path_dirs: vec![self.path("bin")],
+            }
+        }
+
+        fn reports(&self) -> Vec<serde_json::Value> {
+            self.reports
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        }
+
+        fn launch_dirs(&self) -> Vec<String> {
+            std::fs::read_dir(self.path("state/wsl-launches"))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.path().is_dir())
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        async fn run(&self, mountinfo: &str) -> i32 {
+            run(
+                self.env(mountinfo),
+                &self.path("client"),
+                None,
+                "claude",
+                vec!["-p".to_owned(), "hi".to_owned()],
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_launch_reports_started_and_ended_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = dir.path().join("reports");
+        // The client stand-in records what the helper reports.
+        let mut lab = Lab::new("exit 7", &format!("cat > '{}'", reports.display()));
+        lab.reports = Some(reports);
+
+        assert_eq!(lab.run("").await, 7, "the box's exit code is the helper's");
+
+        let reports = lab.reports();
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert_eq!(
+            reports[0]["started"]["cwd"],
+            lab.path("home/ws").to_string_lossy().as_ref()
+        );
+        assert_eq!(reports[1]["ended"]["exitCode"], 7);
+        assert_eq!(reports[1]["ended"]["integrityDrift"], false);
+        assert!(lab.launch_dirs().is_empty(), "{:?}", lab.launch_dirs());
+        // No placeholder is left in the workspace.
+        assert_eq!(std::fs::read_dir(lab.path("home/ws")).unwrap().count(), 0);
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_on_a_windows_drive_is_refused_before_the_client_starts() {
+        let lab = Lab::new("exit 0", "");
+        let mountinfo = format!(
+            "20 1 8:1 / / rw - ext4 /dev/sda rw\n90 20 0:50 / {} rw - 9p drvfs rw\n",
+            lab.path("home/ws").display()
+        );
+        assert_eq!(lab.run(&mountinfo).await, 1);
+        assert!(
+            !lab.path("client-started").exists(),
+            "the client was started"
+        );
+        assert!(lab.launch_dirs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_client_going_away_stops_the_box() {
+        // The client prints the grant and exits; the box would run a minute.
+        let lab = Lab::new("sleep 60", "");
+        let started = std::time::Instant::now();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(20), lab.run(""))
+            .await
+            .expect("the helper did not stop the box");
+        assert_eq!(code, DAEMON_GONE_EXIT);
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert!(lab.launch_dirs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_daemon_is_printed_and_nothing_is_built() {
+        let lab = Lab::new("exit 0", "");
+        lab.script(
+            "client",
+            "echo '{\"error\":{\"status\":409,\"message\":\"egress: allow is not available for WSL launches\"}}'",
+        );
+        assert_eq!(lab.run("").await, 1);
+        assert!(lab.launch_dirs().is_empty());
     }
 }
