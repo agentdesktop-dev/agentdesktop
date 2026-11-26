@@ -20,14 +20,15 @@ use agentdesktop_core::{
     config::{ContainmentEgress, ContainmentStartupConfig, DaemonConfig},
     model::{
         ConsoleAttach, ContainmentInfo, DaemonScope, Launch, LaunchConsole, LaunchRequest,
-        LaunchStatus, LlmGatewayCredential,
+        LaunchStatus, LlmGatewayCredential, WslLaunchEnded, WslLaunchGrant, WslLaunchRequest,
+        WslLaunchStarted,
     },
 };
 use anyhow::Context;
 use async_trait::async_trait;
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{Path as AxumPath, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -51,6 +52,8 @@ pub(crate) mod wrap;
 mod wrap_tests;
 #[cfg(test)]
 mod writer_tests;
+#[cfg(target_os = "linux")]
+pub(crate) mod wsl_helper;
 
 /// Exited launches kept in the registry after the running ones.
 const KEPT_EXITED: usize = 32;
@@ -112,6 +115,9 @@ pub struct PipePeer {
     pub user_sid: Option<String>,
     /// Whether the peer runs in an AppContainer.
     pub app_container: bool,
+    /// Process id of the peer (`GetNamedPipeClientProcessId`); `None` when it
+    /// could not be read.
+    pub pid: Option<u32>,
 }
 
 /// `user_sid == daemon_sid` and `!app_container`; a missing peer or an
@@ -1458,6 +1464,133 @@ pub struct LaunchState {
     /// refused (the Claude box reads `<home>\.claude\settings.json`); other
     /// programs are not affected.
     pub(crate) claude_settings_overridden: bool,
+    /// Contained launches in WSL distros: set by the Windows daemon when
+    /// `daemon.containment.wsl` is present, `None` everywhere else (the WSL
+    /// routes then answer 404).
+    #[allow(dead_code)]
+    pub(crate) wsl: Option<WslState>,
+}
+
+/// The Windows daemon's side of launches in WSL distros.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct WslState {
+    /// `daemon.containment.wsl.executor`: `lxc-exec` inside the distros.
+    pub(crate) executor: String,
+    /// Opens the client processes that hold the launches.
+    pub(crate) clients: Arc<dyn ClientProcesses>,
+    /// Launches in progress, by launch id.
+    pub(crate) launches: Arc<Mutex<std::collections::HashMap<String, WslLaunch>>>,
+}
+
+/// Opens a handle to a client process by pid; the handle is kept for the
+/// whole launch so the pid cannot be reused. `Err` for a process that is not
+/// the daemon user's.
+#[allow(dead_code)]
+pub(crate) trait ClientProcesses: Send + Sync {
+    fn open(&self, pid: u32) -> Result<Arc<dyn ClientProcess>, String>;
+}
+
+#[allow(dead_code)]
+pub(crate) trait ClientProcess: Send + Sync {
+    fn pid(&self) -> u32;
+    fn alive(&self) -> bool;
+    /// Terminates the process.
+    fn kill(&self);
+}
+
+/// One launch in a WSL distro, as the daemon tracks it.
+#[allow(dead_code)]
+pub(crate) struct WslLaunch {
+    /// The client process that holds the launch; reports are accepted from
+    /// this pid only.
+    pub(crate) client_pid: u32,
+    pub(crate) handle: RemoteHandle,
+}
+
+/// The `LaunchChild` of a launch whose process runs in a distro: the poller
+/// watches the client process and the reported exit.
+#[allow(dead_code)]
+pub(crate) struct RemoteChild {
+    client: Arc<dyn ClientProcess>,
+}
+
+/// The reporting side of a [`RemoteChild`].
+#[allow(dead_code)]
+pub(crate) struct RemoteHandle {
+    client: Arc<dyn ClientProcess>,
+}
+
+impl RemoteHandle {
+    /// Records that the launch ended with `exit` (`None`: no code known).
+    #[allow(dead_code)]
+    pub(crate) fn ended(&self, _exit: Option<i32>) {
+        todo!("record the reported exit for the RemoteChild")
+    }
+}
+
+/// A `RemoteChild` for the client process and its handle.
+#[allow(dead_code)]
+pub(crate) fn remote_child(_client: Arc<dyn ClientProcess>) -> (RemoteChild, RemoteHandle) {
+    todo!("RemoteChild and RemoteHandle sharing the reported exit")
+}
+
+impl LaunchChild for RemoteChild {
+    fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        todo!("reported code, exited without a code, or running")
+    }
+
+    fn pid(&self) -> u32 {
+        todo!("the client's pid")
+    }
+
+    fn start_time(&self) -> u64 {
+        todo!("the client's start time")
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        todo!("terminate the client process")
+    }
+}
+
+/// A WSL distro name: 1 to 64 characters of `A-Z a-z 0-9 . _ -`.
+#[allow(dead_code)]
+pub(crate) fn wsl_distro_name_ok(_name: &str) -> bool {
+    todo!("distro name rule")
+}
+
+fn not_implemented() -> LaunchError {
+    (StatusCode::NOT_IMPLEMENTED, "not implemented".to_owned())
+}
+
+async fn wsl_launch(
+    State(_state): State<LaunchState>,
+    Json(_request): Json<WslLaunchRequest>,
+) -> Result<Json<WslLaunchGrant>, LaunchError> {
+    Err(not_implemented())
+}
+
+async fn wsl_wait(
+    State(_state): State<LaunchState>,
+    AxumPath(_launch_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, LaunchError> {
+    Err(not_implemented())
+}
+
+async fn wsl_started(
+    State(_state): State<LaunchState>,
+    AxumPath(_launch_id): AxumPath<String>,
+    Json(_body): Json<WslLaunchStarted>,
+) -> Result<StatusCode, LaunchError> {
+    Err(not_implemented())
+}
+
+async fn wsl_ended(
+    State(_state): State<LaunchState>,
+    AxumPath(_launch_id): AxumPath<String>,
+    Json(_body): Json<WslLaunchEnded>,
+) -> Result<StatusCode, LaunchError> {
+    Err(not_implemented())
 }
 
 /// `POST /v1/launch` and `GET /v1/launches`, behind the peer check.
@@ -1465,6 +1598,10 @@ pub fn router(state: LaunchState) -> Router {
     Router::new()
         .route("/v1/launch", post(launch))
         .route("/v1/launches", get(launches))
+        .route("/v1/launch/wsl", post(wsl_launch))
+        .route("/v1/launch/wsl/{launch_id}/wait", get(wsl_wait))
+        .route("/v1/launch/wsl/{launch_id}/started", post(wsl_started))
+        .route("/v1/launch/wsl/{launch_id}/ended", post(wsl_ended))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
@@ -2250,6 +2387,7 @@ async fn start_launch(
     }
 
     let launch = Launch {
+        distro: None,
         launch_id: launch_id.clone(),
         program: profile.program.to_owned(),
         cwd: input.cwd,
@@ -2311,7 +2449,7 @@ async fn start_launch(
         state.registry.clone(),
         host.clone(),
         launch_id,
-        launch_dir,
+        Some(launch_dir),
         integrity_check,
     ));
     Ok((StatusCode::CREATED, Json(launch)))
@@ -2533,14 +2671,16 @@ async fn poll_task(
     registry: LaunchRegistry,
     host: Arc<dyn LaunchHost>,
     launch_id: String,
-    launch_dir: PathBuf,
+    launch_dir: Option<PathBuf>,
     integrity_check: IntegrityCheck,
 ) {
-    let log_path = launch_dir.join("wxc-exec.log");
+    let log_path = launch_dir.as_ref().map(|dir| dir.join("wxc-exec.log"));
     let mut log_offset = 0u64;
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
-        log_offset = copy_log_lines(&launch_id, &log_path, log_offset);
+        if let Some(log_path) = &log_path {
+            log_offset = copy_log_lines(&launch_id, log_path, log_offset);
+        }
         let exit = match child.try_wait() {
             Ok(None) => continue,
             Ok(Some(code)) => Some(code),
@@ -2561,11 +2701,15 @@ async fn poll_task(
             registry.set_integrity_drift(&launch_id);
         }
         // The box is gone, and with it the mounts over the stubs.
-        remove_denied_stubs(&launch_dir);
+        if let Some(launch_dir) = &launch_dir {
+            remove_denied_stubs(launch_dir);
+        }
         sessions.revoke(&session_id);
 
         registry.mark_exited(&launch_id, exit, host.now());
-        if let Err(error) = std::fs::remove_dir_all(&launch_dir) {
+        if let Some(launch_dir) = &launch_dir
+            && let Err(error) = std::fs::remove_dir_all(launch_dir)
+        {
             tracing::warn!(launch_id, %error, "failed to remove the launch directory");
         }
         tracing::info!(launch_id, exit_code = ?exit, "sandboxed launch exited");

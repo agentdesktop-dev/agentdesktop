@@ -104,6 +104,7 @@ fn p(relative: &str) -> PathBuf {
 
 fn executor_cfg(path: &str) -> ContainmentStartupConfig {
     ContainmentStartupConfig {
+        wsl: None,
         executor: PathBuf::from(path),
         egress: agentdesktop_core::config::ContainmentEgress::default(),
         engine: agentdesktop_core::config::ContainmentEngine::default(),
@@ -202,6 +203,7 @@ fn peer(sid: Option<&str>, app_container: bool) -> PipePeer {
     PipePeer {
         user_sid: sid.map(str::to_owned),
         app_container,
+        pid: None,
     }
 }
 
@@ -1613,6 +1615,7 @@ fn write_request_uses_a_private_directory_and_a_0600_file() {
 
 fn launch(id: &str, started_at: u64) -> Launch {
     Launch {
+        distro: None,
         launch_id: id.to_owned(),
         program: "claude-code".into(),
         cwd: p("work/app"),
@@ -2249,6 +2252,11 @@ struct Setup {
     /// daemon PATH directory (`FakeHost::path_dirs`); `Harness::path_dir`
     /// then names it.
     extra_path_dir: bool,
+    /// The Windows daemon's WSL state (`LaunchState::wsl`); `None` for every
+    /// other daemon.
+    wsl: Option<FakeWsl>,
+    /// The launch relay (`LaunchState::launch_relay`); `None` by default.
+    launch_relay: Option<Arc<dyn crate::llm_proxy::LaunchRelay>>,
 }
 
 impl Default for Setup {
@@ -2276,7 +2284,123 @@ impl Default for Setup {
             client_exe_name: None,
             claude_settings_overridden: false,
             extra_path_dir: false,
+            wsl: None,
+            launch_relay: None,
         }
+    }
+}
+
+/// What `ClientProcesses` answers in the tests: every pid opens to a process
+/// that is alive until a test ends it, unless the fake refuses.
+pub(super) struct FakeWsl {
+    pub(super) executor: &'static str,
+    pub(super) open_error: Option<&'static str>,
+    processes: Mutex<std::collections::HashMap<u32, Arc<FakeClientProcess>>>,
+    opened: Mutex<Vec<u32>>,
+}
+
+impl FakeWsl {
+    pub(super) fn new() -> Self {
+        Self {
+            executor: "/opt/mxc/lxc-exec",
+            open_error: None,
+            processes: Mutex::new(std::collections::HashMap::new()),
+            opened: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn refusing(message: &'static str) -> Self {
+        Self {
+            open_error: Some(message),
+            ..Self::new()
+        }
+    }
+
+    /// The process for `pid`, created alive on first use.
+    pub(super) fn process(&self, pid: u32) -> Arc<FakeClientProcess> {
+        self.processes
+            .lock()
+            .unwrap()
+            .entry(pid)
+            .or_insert_with(|| Arc::new(FakeClientProcess::new(pid)))
+            .clone()
+    }
+
+    pub(super) fn opened(&self) -> Vec<u32> {
+        self.opened.lock().unwrap().clone()
+    }
+}
+
+impl ClientProcesses for FakeWsl {
+    fn open(&self, pid: u32) -> Result<Arc<dyn ClientProcess>, String> {
+        self.opened.lock().unwrap().push(pid);
+        if let Some(message) = self.open_error {
+            return Err(message.to_owned());
+        }
+        Ok(self.process(pid))
+    }
+}
+
+pub(super) struct FakeClientProcess {
+    pid: u32,
+    alive: AtomicBool,
+    kills: AtomicU32,
+}
+
+impl FakeClientProcess {
+    pub(super) fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            alive: AtomicBool::new(true),
+            kills: AtomicU32::new(0),
+        }
+    }
+
+    /// The process goes away without telling anyone.
+    pub(super) fn die(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
+
+    pub(super) fn kills(&self) -> u32 {
+        self.kills.load(Ordering::SeqCst)
+    }
+}
+
+impl ClientProcess for FakeClientProcess {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn kill(&self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        self.alive.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A launch relay that answers a fixed address (or a fixed error) and
+/// records the session ids it was asked for.
+pub(super) struct FakeRelay {
+    pub(super) answer: Result<std::net::SocketAddr, &'static str>,
+    pub(super) opened: Mutex<Vec<String>>,
+}
+
+impl FakeRelay {
+    pub(super) fn new(answer: Result<std::net::SocketAddr, &'static str>) -> Self {
+        Self {
+            answer,
+            opened: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::llm_proxy::LaunchRelay for FakeRelay {
+    fn open(&self, session_id: &str) -> std::io::Result<std::net::SocketAddr> {
+        self.opened.lock().unwrap().push(session_id.to_owned());
+        self.answer.map_err(std::io::Error::other)
     }
 }
 
@@ -2295,6 +2419,8 @@ struct Harness {
     /// The directory `Setup::extra_path_dir` created, `None` otherwise.
     #[allow(dead_code)]
     path_dir: Option<PathBuf>,
+    /// The fake behind `Setup::wsl`, `None` without it.
+    wsl: Option<Arc<FakeWsl>>,
 }
 
 fn strip_verbatim(path: PathBuf) -> PathBuf {
@@ -2435,6 +2561,7 @@ impl Harness {
             violation_ledger: None,
         };
         let integrity_reads: IntegrityReads = Arc::new(Mutex::new(Vec::new()));
+        let wsl = setup.wsl.map(Arc::new);
         let state = LaunchState {
             app,
             executor: executor.clone(),
@@ -2460,15 +2587,36 @@ impl Harness {
             daemon_sid: setup.daemon_sid.map(str::to_owned),
             sessions: setup.sessions.clone(),
             proxy_address: setup.proxy_address,
-            launch_relay: None,
+            launch_relay: setup.launch_relay,
             session_policy: setup.session_policy.clone(),
             egress: setup.egress,
             git: setup.git,
             engine: Arc::new(engine::mxc::MxcEngine),
             claude_settings_overridden: setup.claude_settings_overridden,
+            wsl: wsl.as_ref().map(|fake| WslState {
+                executor: fake.executor.to_owned(),
+                clients: fake.clone(),
+                launches: Arc::default(),
+            }),
         };
 
-        let mut router = router(state);
+        // A request may name the pid it comes from (`x-test-peer-pid`, a
+        // number or `none`); the pipe peer of a real connection is fixed.
+        let base_peer = setup.peer.clone();
+        let mut router = router(state).layer(axum::middleware::from_fn(
+            move |mut request: Request, next: Next| {
+                let base_peer = base_peer.clone();
+                async move {
+                    if let (Some(value), Some(base)) =
+                        (request.headers().get("x-test-peer-pid"), base_peer)
+                    {
+                        let pid = value.to_str().ok().and_then(|text| text.parse().ok());
+                        request.extensions_mut().insert(PipePeer { pid, ..base });
+                    }
+                    next.run(request).await
+                }
+            },
+        ));
         if let Some(peer) = setup.peer {
             router = router.layer(axum::Extension(peer));
         }
@@ -2488,6 +2636,7 @@ impl Harness {
             integrity_reads,
             sessions: setup.sessions,
             path_dir,
+            wsl,
         }
     }
 
@@ -4368,6 +4517,7 @@ fn posture_carries_engine_name() {
 
     let info = containment_info(
         Some(&agentdesktop_core::config::ContainmentStartupConfig {
+            wsl: None,
             executor: p("path/to/wxc-exec.exe"),
             egress: agentdesktop_core::config::ContainmentEgress::Allow,
             engine: agentdesktop_core::config::ContainmentEngine::Mxc,
@@ -4391,6 +4541,7 @@ fn posture_carries_engine_when_containment_unavailable() {
 
     let info = containment_info(
         Some(&agentdesktop_core::config::ContainmentStartupConfig {
+            wsl: None,
             executor: p("path/to/missing.exe"),
             egress: agentdesktop_core::config::ContainmentEgress::Allow,
             engine: agentdesktop_core::config::ContainmentEngine::Mxc,
@@ -7532,3 +7683,5 @@ async fn a_claude_settings_override_refuses_only_claude_code_launches() {
     h.install("opencode");
     assert_eq!(h.launch(&h.body_for("opencode", &[])).await.0, 201);
 }
+
+mod wsl;

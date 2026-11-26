@@ -1,0 +1,14 @@
+#!/bin/sh
+# Managed launcher for OpenCode in a WSL2 distro. Install it as `opencode` in a
+# directory that precedes the vendor binary on PATH inside the distro (see
+# docs/sandboxed-launch-wsl.md). The launch is held by the agentdesktop daemon
+# on Windows; this launcher starts the helper that builds the box in the
+# distro. Rendered by your organization's own package build; neither this file
+# nor the program binary is distributed by the agentdesktop project.
+# Every OpenCode box carries its provider in OPENCODE_CONFIG_CONTENT: refuse to start
+# a boxed launch from inside a box.
+if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then
+  echo "opencode: refusing to launch opencode from inside an agentdesktop box" >&2
+  exit 1
+fi
+exec "/usr/local/bin/agentdesktop" wsl-run --windows-client "/mnt/c/Program Files/Agent Desktop/agentdesktop.exe" opencode -- "$@"

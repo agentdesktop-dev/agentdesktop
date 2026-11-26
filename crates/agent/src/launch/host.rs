@@ -802,6 +802,7 @@ pub(crate) mod windows {
         Ok(PipePeer {
             user_sid: Some(user_sid),
             app_container: token_is_app_container(&token)?,
+            pid: Some(pid),
         })
     }
 

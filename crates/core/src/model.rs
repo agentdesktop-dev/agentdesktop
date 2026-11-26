@@ -291,6 +291,76 @@ pub struct Launch {
     /// Empty when an older daemon answers without the field.
     #[serde(default)]
     pub session_id: String,
+    /// The WSL distro this launch runs in; absent for a native launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro: Option<String>,
+}
+
+/// Body of `POST /v1/launch/wsl`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslLaunchRequest {
+    /// Name of the WSL distro the launch runs in.
+    pub distro: String,
+    /// Program ID: `claude-code`, `opencode` or `copilot`.
+    pub program: String,
+}
+
+/// The daemon's answer to `POST /v1/launch/wsl`: everything the helper in
+/// the distro needs to build the box. Carries the session pairing.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslLaunchGrant {
+    pub launch_id: String,
+    pub session_id: String,
+    /// Session pairing secret; never printed by `Debug`.
+    pub pairing: String,
+    /// `127.0.0.1:<port>`: the launch's relay listener.
+    pub relay: String,
+    pub egress: crate::config::ContainmentEgress,
+    /// URL prefixes the box may fetch from through the relay.
+    #[serde(default)]
+    pub git_allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_executable: Option<String>,
+    /// `lxc-exec` inside the distro.
+    pub executor: String,
+    pub program: String,
+}
+
+// The pairing never reaches a log or error through `{:?}`.
+impl std::fmt::Debug for WslLaunchGrant {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        todo!("hand-written Debug with the pairing redacted")
+    }
+}
+
+/// Body of `POST /v1/launch/wsl/{launchId}/started`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslLaunchStarted {
+    /// The workspace directory inside the distro.
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_settings_source: Option<ManagedSettingsSource>,
+    #[serde(default)]
+    pub managed_hooks_locked: bool,
+    #[serde(default)]
+    pub managed_mcp_locked: bool,
+}
+
+/// Body of `POST /v1/launch/wsl/{launchId}/ended`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslLaunchEnded {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub integrity_drift: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// State of the daemon's receiver for gateway usage.
@@ -589,8 +659,8 @@ mod tests {
 
     use super::{
         ConsoleAttach, ContainmentInfo, ControllerConnectionError, ControllerConnectionStatus,
-        Launch, LaunchConsole, LaunchRequest, LaunchStatus, ProgramChoice, ProgramPosture,
-        SessionCreated, SessionInfo, SessionRequest,
+        Launch, LaunchConsole, LaunchRequest, LaunchStatus, ManagedSettingsSource, ProgramChoice,
+        ProgramPosture, SessionCreated, SessionInfo, SessionRequest,
     };
 
     #[test]
@@ -691,6 +761,7 @@ mod tests {
     #[test]
     fn launch_without_console_decodes_as_window() {
         let mut value = serde_json::to_value(Launch {
+            distro: None,
             launch_id: "0123456789abcdef".into(),
             program: "claude-code".into(),
             cwd: "/work/app".into(),
@@ -719,6 +790,7 @@ mod tests {
     #[test]
     fn launch_serializes_with_camel_case_keys_and_lowercase_status() {
         let running = Launch {
+            distro: None,
             launch_id: "0123456789abcdef".into(),
             program: "claude-code".into(),
             cwd: "/work/app".into(),
@@ -752,6 +824,7 @@ mod tests {
         assert_eq!(again, running);
 
         let exited = Launch {
+            distro: None,
             status: LaunchStatus::Exited,
             exit_code: Some(3),
             ended_at_unix_seconds: Some(1_700_000_100),
@@ -767,6 +840,7 @@ mod tests {
     #[test]
     fn launch_integrity_drift_round_trip() {
         let without_drift = Launch {
+            distro: None,
             launch_id: "0123456789abcdef".into(),
             program: "claude-code".into(),
             cwd: "/work/app".into(),
@@ -789,6 +863,7 @@ mod tests {
         assert!(!parsed.integrity_drift);
 
         let with_drift = Launch {
+            distro: None,
             integrity_drift: true,
             ..without_drift
         };
@@ -805,6 +880,7 @@ mod tests {
 
         // Launch with managed-settings fields
         let launch_with_fields = Launch {
+            distro: None,
             launch_id: "0123456789abcdef".into(),
             program: "claude-code".into(),
             cwd: "/work/app".into(),
@@ -829,6 +905,7 @@ mod tests {
 
         // Launch without managed-settings fields (defaults)
         let launch_without_fields = Launch {
+            distro: None,
             launch_id: "fedcba9876543210".into(),
             program: "claude-code".into(),
             cwd: "/work/app".into(),
@@ -1109,5 +1186,154 @@ mod tests {
         assert!(!ProgramChoice::None.includes("claude-code"));
         assert!(selected.includes("codex"));
         assert!(!selected.includes("claude-code"));
+    }
+    fn grant() -> super::WslLaunchGrant {
+        super::WslLaunchGrant {
+            launch_id: "0123456789abcdef".into(),
+            session_id: "fedcba9876543210".into(),
+            pairing: "pairing-secret-1234567890".into(),
+            relay: "127.0.0.1:45123".into(),
+            egress: crate::config::ContainmentEgress::Deny,
+            git_allow: vec!["https://git.example.com/team/".into()],
+            model: Some("claude-sonnet".into()),
+            linux_executable: Some("/opt/anthropic/claude".into()),
+            executor: "/opt/mxc/lxc-exec".into(),
+            program: "claude-code".into(),
+        }
+    }
+
+    #[test]
+    fn wsl_launch_request_is_camel_case_json() {
+        let request = super::WslLaunchRequest {
+            distro: "Ubuntu-24.04".into(),
+            program: "claude-code".into(),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "distro": "Ubuntu-24.04", "program": "claude-code" })
+        );
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchRequest>(json).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn wsl_launch_grant_is_camel_case_json_and_omits_absent_options() {
+        let json = serde_json::to_value(grant()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "launchId": "0123456789abcdef",
+                "sessionId": "fedcba9876543210",
+                "pairing": "pairing-secret-1234567890",
+                "relay": "127.0.0.1:45123",
+                "egress": "deny",
+                "gitAllow": ["https://git.example.com/team/"],
+                "model": "claude-sonnet",
+                "linuxExecutable": "/opt/anthropic/claude",
+                "executor": "/opt/mxc/lxc-exec",
+                "program": "claude-code",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchGrant>(json).unwrap(),
+            grant()
+        );
+        let bare = super::WslLaunchGrant {
+            model: None,
+            linux_executable: None,
+            ..grant()
+        };
+        let json = serde_json::to_value(bare).unwrap();
+        assert!(json.get("model").is_none(), "{json}");
+        assert!(json.get("linuxExecutable").is_none(), "{json}");
+    }
+
+    #[test]
+    fn the_debug_output_of_a_wsl_launch_grant_does_not_contain_the_pairing() {
+        let text = format!("{:?}", grant());
+        assert!(!text.contains("pairing-secret-1234567890"), "{text}");
+        let pretty = format!("{:#?}", grant());
+        assert!(!pretty.contains("pairing-secret-1234567890"), "{pretty}");
+        // The rest of the grant stays visible to a reader of the log.
+        assert!(text.contains("0123456789abcdef"), "{text}");
+        assert!(text.contains("127.0.0.1:45123"), "{text}");
+    }
+
+    #[test]
+    fn wsl_launch_started_and_ended_are_camel_case_json() {
+        let started = super::WslLaunchStarted {
+            cwd: "/home/dev/app".into(),
+            managed_settings_source: Some(ManagedSettingsSource::File),
+            managed_hooks_locked: true,
+            managed_mcp_locked: false,
+        };
+        let json = serde_json::to_value(&started).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "cwd": "/home/dev/app",
+                "managedSettingsSource": "file",
+                "managedHooksLocked": true,
+                "managedMcpLocked": false,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchStarted>(json).unwrap(),
+            started
+        );
+        let ended = super::WslLaunchEnded {
+            exit_code: Some(3),
+            integrity_drift: true,
+            message: None,
+        };
+        let json = serde_json::to_value(&ended).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "exitCode": 3, "integrityDrift": true })
+        );
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchEnded>(json).unwrap(),
+            ended
+        );
+        let unknown: super::WslLaunchEnded =
+            serde_json::from_str(r#"{"integrityDrift":false}"#).unwrap();
+        assert_eq!(unknown.exit_code, None);
+    }
+
+    #[test]
+    fn a_launch_serializes_its_distro_only_when_it_has_one() {
+        let mut launch = Launch {
+            launch_id: "0123456789abcdef".into(),
+            program: "claude-code".into(),
+            cwd: "/home/dev/app".into(),
+            container_id: "agentdesktop-0123456789abcdef".into(),
+            status: LaunchStatus::Running,
+            exit_code: None,
+            console: LaunchConsole::Window,
+            started_at_unix_seconds: 1,
+            ended_at_unix_seconds: None,
+            integrity_drift: false,
+            managed_settings_source: None,
+            managed_hooks_locked: false,
+            managed_mcp_locked: false,
+            session_id: "s".into(),
+            distro: None,
+        };
+        let json = serde_json::to_value(&launch).unwrap();
+        assert!(json.get("distro").is_none(), "{json}");
+        launch.distro = Some("Ubuntu-24.04".into());
+        let json = serde_json::to_value(&launch).unwrap();
+        assert_eq!(json["distro"], "Ubuntu-24.04");
+        assert_eq!(serde_json::from_value::<Launch>(json).unwrap(), launch);
+        let older: Launch = serde_json::from_value(serde_json::json!({
+            "launchId": "0123456789abcdef", "program": "claude-code", "cwd": "/x",
+            "containerId": "c", "status": "running", "exitCode": null,
+            "startedAtUnixSeconds": 1, "endedAtUnixSeconds": null,
+        }))
+        .unwrap();
+        assert_eq!(older.distro, None);
     }
 }

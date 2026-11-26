@@ -195,6 +195,23 @@ pub struct ContainmentStartupConfig {
     /// egress. Read at startup only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitConfig>,
+    /// Contained launches in WSL distros from this Windows daemon. Absent:
+    /// WSL launches are refused. Windows daemon only. Read at startup only
+    /// (restart the daemon after changing it); ignored with `--once` and
+    /// `--dry-run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslContainmentConfig>,
+}
+
+/// Settings for contained launches in WSL distros.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WslContainmentConfig {
+    /// Absolute path of `lxc-exec` inside the distros; one path for every
+    /// distro on the machine. A WSL launch still needs the Windows executor
+    /// configured, because `daemon.containment` needs it.
+    pub executor: String,
 }
 
 /// The central L7 egress endpoint the git leg chains to.
@@ -4039,6 +4056,7 @@ programs:
 
     fn containment(executor: &str) -> super::ContainmentStartupConfig {
         super::ContainmentStartupConfig {
+            wsl: None,
             executor: executor.into(),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -4104,6 +4122,113 @@ programs:
                 "{executor}"
             );
         }
+    }
+
+    fn containment_with_wsl(executor: &str) -> super::ContainmentStartupConfig {
+        super::ContainmentStartupConfig {
+            wsl: Some(super::WslContainmentConfig {
+                executor: executor.to_owned(),
+            }),
+            ..containment(r"C:\mxc\wxc-exec.exe")
+        }
+    }
+
+    const WSL_RELATIVE_ERROR: &str = "daemon.containment.wsl.executor must be an absolute path inside the distro (starting with /, no control characters)";
+    const WSL_WINDOWS_ONLY_ERROR: &str = "daemon.containment.wsl is only used by a Windows daemon";
+
+    #[test]
+    fn containment_wsl_executor_parses_and_the_block_is_optional() {
+        let cfg: super::ContainmentStartupConfig = serde_json::from_value(serde_json::json!({
+            "executor": r"C:\mxc\wxc-exec.exe",
+            "wsl": { "executor": "/opt/mxc/lxc-exec" },
+        }))
+        .unwrap();
+        assert_eq!(cfg.wsl.unwrap().executor, "/opt/mxc/lxc-exec");
+        let cfg: super::ContainmentStartupConfig =
+            serde_json::from_value(serde_json::json!({ "executor": r"C:\mxc\wxc-exec.exe" }))
+                .unwrap();
+        assert!(cfg.wsl.is_none());
+        let json = serde_json::to_value(containment(r"C:\mxc\wxc-exec.exe")).unwrap();
+        assert!(
+            json.get("wsl").is_none(),
+            "an absent block is not serialized"
+        );
+    }
+
+    #[test]
+    fn containment_wsl_block_refuses_unknown_fields_and_a_missing_executor() {
+        for wsl in [
+            serde_json::json!({ "executor": "/opt/lxc-exec", "distro": "Ubuntu" }),
+            serde_json::json!({}),
+        ] {
+            let result = serde_json::from_value::<super::ContainmentStartupConfig>(
+                serde_json::json!({ "executor": r"C:\mxc\wxc-exec.exe", "wsl": wsl }),
+            );
+            assert!(result.is_err(), "{wsl}");
+        }
+    }
+
+    #[test]
+    fn containment_wsl_executor_on_a_windows_daemon_accepts_an_absolute_distro_path() {
+        for executor in ["/opt/mxc/lxc-exec", "/usr/local/bin/lxc-exec", "/lxc-exec"] {
+            assert_eq!(
+                super::validate_containment_startup(&containment_with_wsl(executor), true),
+                Ok(()),
+                "{executor}"
+            );
+        }
+    }
+
+    #[test]
+    fn containment_wsl_executor_must_be_an_absolute_path_without_control_characters() {
+        for executor in [
+            "",
+            "lxc-exec",
+            "opt/mxc/lxc-exec",
+            r"C:\mxc\lxc-exec",
+            "./lxc-exec",
+            "/opt/mxc/lxc\nexec",
+            "/opt/mxc/lxc\0exec",
+            "/opt/mxc/lxc\texec",
+            "/opt/mxc/lxc\u{7f}exec",
+        ] {
+            assert_eq!(
+                super::validate_containment_startup(&containment_with_wsl(executor), true),
+                Err(WSL_RELATIVE_ERROR.to_owned()),
+                "{executor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn containment_wsl_block_is_refused_by_a_daemon_that_is_not_windows() {
+        assert_eq!(
+            super::validate_containment_startup(&containment_with_wsl("/opt/mxc/lxc-exec"), false),
+            Err(WSL_WINDOWS_ONLY_ERROR.to_owned())
+        );
+    }
+
+    #[test]
+    fn containment_without_a_wsl_block_validates_as_before() {
+        assert_eq!(
+            super::validate_containment_startup(&containment(r"C:\mxc\wxc-exec.exe"), true),
+            Ok(())
+        );
+        assert_eq!(
+            super::validate_containment_startup(&containment("/x/wxc-exec"), false),
+            Ok(())
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_local_config_with_a_wsl_block_is_refused_on_a_daemon_that_is_not_windows() {
+        let error = super::parse_local_daemon(
+            "daemon:\n  containment:\n    executor: /x/wxc-exec\n    wsl:\n      executor: /opt/mxc/lxc-exec\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(WSL_WINDOWS_ONLY_ERROR), "{error}");
     }
 
     #[test]
@@ -4444,6 +4569,7 @@ programs:
     fn containment_egress_unset_not_serialized() {
         // PR 4: default flipped to Deny, so Deny is not serialized and Allow is
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("/x/wxc-exec"),
             egress: super::ContainmentEgress::Deny,
             engine: super::ContainmentEngine::default(),
@@ -4458,6 +4584,7 @@ programs:
         );
 
         let cfg_allow = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("/x/wxc-exec"),
             egress: super::ContainmentEgress::Allow,
             engine: super::ContainmentEngine::default(),
@@ -4479,6 +4606,7 @@ programs:
         egress: super::ContainmentEgress,
     ) -> super::ContainmentStartupConfig {
         super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("/x/wxc-exec"),
             egress,
             engine: super::ContainmentEngine::default(),
@@ -4679,6 +4807,7 @@ programs:
     #[test]
     fn containment_engine_unset_not_serialized() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("/x/wxc-exec"),
             egress: super::ContainmentEgress::Allow,
             engine: super::ContainmentEngine::default(),
@@ -4917,6 +5046,7 @@ programs:
             })
         };
         let cfg = |upstream, allow: &[&str], push_allow: &[&str]| super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5011,6 +5141,7 @@ programs:
         assert!(!rendered.contains("sup3rs3cret-PAT"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
         let containment = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5104,6 +5235,7 @@ programs:
     #[test]
     fn git_ssh_host_validation_rejects_scheme() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5134,6 +5266,7 @@ programs:
     fn git_ssh_host_validation_charset() {
         fn validate_host(host: &str) -> Result<(), String> {
             let cfg = super::ContainmentStartupConfig {
+                wsl: None,
                 executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
                 egress: super::ContainmentEgress::default(),
                 engine: super::ContainmentEngine::default(),
@@ -5189,6 +5322,7 @@ programs:
     #[test]
     fn git_ssh_host_validation_rejects_path() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5218,6 +5352,7 @@ programs:
     #[test]
     fn git_ssh_host_validation_rejects_port() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5247,6 +5382,7 @@ programs:
     #[test]
     fn git_ssh_host_validation_rejects_empty() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5272,6 +5408,7 @@ programs:
     #[test]
     fn git_ssh_key_validation_rejects_non_sha256() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5302,6 +5439,7 @@ programs:
     #[test]
     fn git_ssh_key_validation_accepts_sha256() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5323,6 +5461,7 @@ programs:
     #[test]
     fn git_ssh_key_validation_accepts_wildcard() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5344,6 +5483,7 @@ programs:
     #[test]
     fn git_ssh_with_egress_upstream_and_hosts_rejected() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),
@@ -5378,6 +5518,7 @@ programs:
     #[test]
     fn git_ssh_with_egress_upstream_and_empty_hosts_allowed() {
         let cfg = super::ContainmentStartupConfig {
+            wsl: None,
             executor: std::path::PathBuf::from("C:\\mxc\\wxc-exec.exe"),
             egress: super::ContainmentEgress::default(),
             engine: super::ContainmentEngine::default(),

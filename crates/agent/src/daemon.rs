@@ -975,6 +975,7 @@ where
         git: args.containment.as_ref().and_then(|c| c.git.clone()),
         claude_settings_overridden: args.claude_settings_overridden,
         engine,
+        wsl: None,
     };
     let app = api::router(state.clone())
         .merge(llm_proxy::sessions::session_router(session_api))
@@ -1619,6 +1620,7 @@ fn pipe_peer(connected: &NamedPipeServer) -> launch::PipePeer {
         return launch::PipePeer {
             user_sid: None,
             app_container: false,
+            pid: None,
         };
     }
     launch::peer_identity(pid).unwrap_or_else(|error| {
@@ -1626,6 +1628,7 @@ fn pipe_peer(connected: &NamedPipeServer) -> launch::PipePeer {
         launch::PipePeer {
             user_sid: None,
             app_container: false,
+            pid: None,
         }
     })
 }
@@ -2775,6 +2778,7 @@ programs:
     fn startup_with_containment() -> config::DaemonStartupConfig {
         config::DaemonStartupConfig {
             containment: Some(config::ContainmentStartupConfig {
+                wsl: None,
                 executor: PathBuf::from(r"C:\mxc\x64\wxc-exec.exe"),
                 egress: config::ContainmentEgress::default(),
                 engine: config::ContainmentEngine::default(),

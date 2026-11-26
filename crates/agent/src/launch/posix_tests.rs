@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::engine::{Engine, mxc::MxcEngine};
 use super::plan::{ConsolePlan, PathStyle};
+use super::tests::FakeRelay;
 use super::*;
 
 const HOME: &str = "/home/dev";
@@ -597,27 +598,6 @@ fn the_box_environment_file_exports_the_plan_environment() {
 }
 
 // --- Which relay address a launch gets.
-
-struct FakeRelay {
-    answer: Result<SocketAddr, &'static str>,
-    opened: std::sync::Mutex<Vec<String>>,
-}
-
-impl FakeRelay {
-    fn new(answer: Result<SocketAddr, &'static str>) -> Self {
-        Self {
-            answer,
-            opened: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl crate::llm_proxy::LaunchRelay for FakeRelay {
-    fn open(&self, session_id: &str) -> std::io::Result<SocketAddr> {
-        self.opened.lock().unwrap().push(session_id.to_owned());
-        self.answer.map_err(std::io::Error::other)
-    }
-}
 
 #[test]
 fn a_posix_launch_gets_its_own_relay_listener() {

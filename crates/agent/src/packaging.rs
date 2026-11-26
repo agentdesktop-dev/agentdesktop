@@ -31,6 +31,21 @@ pub(crate) fn render(template: &str, manifest: &Manifest) -> Result<String, Stri
     ))
 }
 
+/// Renders a Linux launcher template: `{{agentdesktopPath}}` always, and
+/// `{{windowsClientPath}}` for the WSL launchers (the path of the Windows
+/// agentdesktop client as the distro sees it, e.g. `/mnt/c/.../agentdesktop.exe`).
+/// Both paths must be absolute and free of `"` `$` a backtick `\` `|` `&` and
+/// newlines; the client path must also end in `.exe`. The shell recipe
+/// (`scripts/linux-package/build-package.sh`) applies the same rules; its
+/// parity is a lab item.
+pub(crate) fn render_linux(
+    _template: &str,
+    _agentdesktop_path: &str,
+    _windows_client_path: Option<&str>,
+) -> Result<String, String> {
+    todo!("render a Linux launcher template and apply the path rules")
+}
+
 /// The install path is substituted verbatim into a cmd line and a
 /// double-quoted sh word, so it must be a drive-absolute Windows path
 /// (`X:\...`; a UNC `\\server\...` path is refused) and must not contain
@@ -57,7 +72,7 @@ fn validate_install_path(path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Manifest, render};
+    use super::{Manifest, render, render_linux};
     use crate::provider::claude_code::managed::{ManagedSources, managed_settings_state};
 
     const CLAUDE_CMD_TEMPLATE: &str =
@@ -263,5 +278,173 @@ mod tests {
         // path to check.
         // Compiling this test at all is the assertion.
         let _: fn(&str, &Manifest) -> Result<String, String> = render;
+    }
+    const CLAUDE_WSL_TEMPLATE: &str =
+        include_str!("../../../scripts/linux-package/templates/claude-wsl.tmpl");
+    const OPENCODE_WSL_TEMPLATE: &str =
+        include_str!("../../../scripts/linux-package/templates/opencode-wsl.tmpl");
+    const COPILOT_WSL_TEMPLATE: &str =
+        include_str!("../../../scripts/linux-package/templates/copilot-wsl.tmpl");
+    const CLAUDE_LINUX_TEMPLATE: &str =
+        include_str!("../../../scripts/linux-package/templates/claude.tmpl");
+    const CLAUDE_WSL_GOLDEN: &str =
+        include_str!("../../../scripts/linux-package/templates/goldens/claude-wsl");
+    const OPENCODE_WSL_GOLDEN: &str =
+        include_str!("../../../scripts/linux-package/templates/goldens/opencode-wsl");
+    const COPILOT_WSL_GOLDEN: &str =
+        include_str!("../../../scripts/linux-package/templates/goldens/copilot-wsl");
+
+    const AGENTDESKTOP: &str = "/usr/local/bin/agentdesktop";
+    const WINDOWS_CLIENT: &str = "/mnt/c/Program Files/Agent Desktop/agentdesktop.exe";
+
+    #[test]
+    fn the_wsl_launchers_render_to_their_goldens() {
+        for (template, golden) in [
+            (CLAUDE_WSL_TEMPLATE, CLAUDE_WSL_GOLDEN),
+            (OPENCODE_WSL_TEMPLATE, OPENCODE_WSL_GOLDEN),
+            (COPILOT_WSL_TEMPLATE, COPILOT_WSL_GOLDEN),
+        ] {
+            assert_eq!(
+                render_linux(template, AGENTDESKTOP, Some(WINDOWS_CLIENT)).unwrap(),
+                golden
+            );
+        }
+    }
+
+    #[test]
+    fn a_wsl_launcher_refuses_inside_a_box_and_then_hands_over_to_the_helper() {
+        for (golden, program, marker) in [
+            (
+                CLAUDE_WSL_GOLDEN,
+                "claude",
+                "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+            ),
+            (OPENCODE_WSL_GOLDEN, "opencode", "OPENCODE_CONFIG_CONTENT"),
+            (COPILOT_WSL_GOLDEN, "copilot", "COPILOT_PROVIDER_HEADERS"),
+        ] {
+            assert!(
+                golden.contains(&format!("if [ -n \"${marker}\" ]")),
+                "{golden}"
+            );
+            let exec: Vec<&str> = golden
+                .lines()
+                .filter(|line| line.starts_with("exec "))
+                .collect();
+            assert_eq!(
+                exec,
+                vec![format!(
+                    "exec \"{AGENTDESKTOP}\" wsl-run --windows-client \"{WINDOWS_CLIENT}\" {program} -- \"$@\""
+                )]
+            );
+            let guard = golden.find(marker).unwrap();
+            let run = golden.find("exec ").unwrap();
+            assert!(guard < run, "the guard comes before the exec");
+        }
+    }
+
+    #[test]
+    fn the_wsl_templates_have_exactly_the_two_placeholders() {
+        for template in [
+            CLAUDE_WSL_TEMPLATE,
+            OPENCODE_WSL_TEMPLATE,
+            COPILOT_WSL_TEMPLATE,
+        ] {
+            let rendered = render_linux(template, AGENTDESKTOP, Some(WINDOWS_CLIENT)).unwrap();
+            assert!(!rendered.contains("{{"), "{rendered}");
+            assert!(template.contains("{{agentdesktopPath}}"));
+            assert!(template.contains("{{windowsClientPath}}"));
+        }
+    }
+
+    #[test]
+    fn the_plain_linux_launcher_renders_without_a_windows_client_path() {
+        let rendered = render_linux(CLAUDE_LINUX_TEMPLATE, AGENTDESKTOP, None).unwrap();
+        assert!(
+            rendered.contains("exec \"/usr/local/bin/agentdesktop\" --socket"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("{{"), "{rendered}");
+    }
+
+    #[test]
+    fn a_wsl_template_needs_a_windows_client_path() {
+        assert!(render_linux(CLAUDE_WSL_TEMPLATE, AGENTDESKTOP, None).is_err());
+    }
+
+    #[test]
+    fn a_windows_client_path_that_is_relative_or_not_an_exe_is_refused() {
+        for path in [
+            "",
+            "agentdesktop.exe",
+            "mnt/c/Tools/agentdesktop.exe",
+            "./agentdesktop.exe",
+            "/mnt/c/Tools/agentdesktop",
+            "/mnt/c/Tools/agentdesktop.exe.txt",
+            "/mnt/c/Tools/",
+        ] {
+            let error = render_linux(CLAUDE_WSL_TEMPLATE, AGENTDESKTOP, Some(path))
+                .expect_err(&format!("{path:?} must be refused"));
+            assert!(error.contains("windows client path"), "{path:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_windows_client_path_with_a_shell_metacharacter_is_refused() {
+        for path in [
+            "/mnt/c/A\"B/agentdesktop.exe",
+            "/mnt/c/A$HOME/agentdesktop.exe",
+            "/mnt/c/A`id`/agentdesktop.exe",
+            "/mnt/c/A\\B/agentdesktop.exe",
+            "/mnt/c/A|B/agentdesktop.exe",
+            "/mnt/c/A&B/agentdesktop.exe",
+            "/mnt/c/A\nB/agentdesktop.exe",
+        ] {
+            let error = render_linux(CLAUDE_WSL_TEMPLATE, AGENTDESKTOP, Some(path))
+                .expect_err(&format!("{path:?} must be refused"));
+            assert!(error.contains("windows client path"), "{path:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_agentdesktop_path_is_refused_for_every_linux_template() {
+        for path in [
+            "",
+            "agentdesktop",
+            "bin/agentdesktop",
+            "/opt/a\"b/agentdesktop",
+            "/opt/$(id)/agentdesktop",
+            "/opt/`id`/agentdesktop",
+            "/opt/a\nb/agentdesktop",
+        ] {
+            for template in [CLAUDE_LINUX_TEMPLATE, CLAUDE_WSL_TEMPLATE] {
+                let error = render_linux(template, path, Some(WINDOWS_CLIENT))
+                    .expect_err(&format!("{path:?} must be refused"));
+                assert!(error.contains("agentdesktop path"), "{path:?}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_with_a_space_is_carried_inside_the_quotes() {
+        let rendered = render_linux(
+            CLAUDE_WSL_TEMPLATE,
+            "/opt/Agent Desktop/agentdesktop",
+            Some("/mnt/c/Program Files/Agent Desktop/agentdesktop.exe"),
+        )
+        .unwrap();
+        assert!(
+            rendered.contains("exec \"/opt/Agent Desktop/agentdesktop\" wsl-run"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn rendering_a_wsl_launcher_is_deterministic_and_carries_no_incidental_paths() {
+        let first = render_linux(CLAUDE_WSL_TEMPLATE, AGENTDESKTOP, Some(WINDOWS_CLIENT)).unwrap();
+        let second = render_linux(CLAUDE_WSL_TEMPLATE, AGENTDESKTOP, Some(WINDOWS_CLIENT)).unwrap();
+        assert_eq!(first, second);
+        for incidental in ["/tmp", "/home/", "out/"] {
+            assert!(!first.contains(incidental), "{first}");
+        }
     }
 }

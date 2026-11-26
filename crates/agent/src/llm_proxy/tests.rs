@@ -4011,6 +4011,7 @@ fn validate_containment_egress_upstream_url() {
     use url::Url;
 
     let mut cfg = ContainmentStartupConfig {
+        wsl: None,
         executor: PathBuf::from("C:\\wxc\\wxc-exec.exe"),
         egress: Default::default(),
         engine: Default::default(),
@@ -4055,6 +4056,7 @@ fn validate_containment_git_urls_must_be_https() {
     use std::path::PathBuf;
 
     let mut cfg = ContainmentStartupConfig {
+        wsl: None,
         executor: PathBuf::from("C:\\wxc\\wxc-exec.exe"),
         egress: Default::default(),
         engine: Default::default(),

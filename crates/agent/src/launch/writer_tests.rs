@@ -395,6 +395,7 @@ mod handler {
             host: Arc::new(Host { home, state_dir }),
             git: None,
             claude_settings_overridden: false,
+            wsl: None,
             registry: LaunchRegistry::new(),
             availability: Some(ContainmentInfo {
                 executor: "wxc-exec.exe".into(),

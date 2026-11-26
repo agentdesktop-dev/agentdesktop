@@ -742,6 +742,7 @@ mod tests {
     fn run_success_line_formats_launch_and_container_id() {
         use agentdesktop_core::model::{Launch, LaunchStatus};
         let launch = Launch {
+            distro: None,
             launch_id: "0123456789abcdef".into(),
             program: "claude-code".into(),
             cwd: "/work/app".into(),
@@ -882,6 +883,7 @@ mod tests {
 
         fn launch_json(status: LaunchStatus, exit_code: Option<i32>) -> String {
             serde_json::to_string(&Launch {
+                distro: None,
                 launch_id: "0123456789abcdef".into(),
                 program: "claude-code".into(),
                 cwd: "/work/app".into(),
