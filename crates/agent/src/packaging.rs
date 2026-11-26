@@ -39,11 +39,34 @@ pub(crate) fn render(template: &str, manifest: &Manifest) -> Result<String, Stri
 /// (`scripts/linux-package/build-package.sh`) applies the same rules; its
 /// parity is a lab item.
 pub(crate) fn render_linux(
-    _template: &str,
-    _agentdesktop_path: &str,
-    _windows_client_path: Option<&str>,
+    template: &str,
+    agentdesktop_path: &str,
+    windows_client_path: Option<&str>,
 ) -> Result<String, String> {
-    todo!("render a Linux launcher template and apply the path rules")
+    // Each path is substituted verbatim into a double-quoted sh word.
+    let check = |name: &str, path: &str| {
+        if !path.starts_with('/') {
+            return Err(format!("{name} must be an absolute path: '{path}'"));
+        }
+        if path.contains(['"', '$', '`', '\\', '|', '&', '\n', '\r']) {
+            return Err(format!(
+                "{name} must not contain \" $ ` \\ | & or a newline: '{path}'"
+            ));
+        }
+        Ok(())
+    };
+    check("agentdesktop path", agentdesktop_path)?;
+    let mut rendered = template.replace("{{agentdesktopPath}}", agentdesktop_path);
+    if template.contains("{{windowsClientPath}}") {
+        let client = windows_client_path
+            .ok_or_else(|| "this launcher needs the windows client path".to_owned())?;
+        check("windows client path", client)?;
+        if !client.to_ascii_lowercase().ends_with(".exe") {
+            return Err(format!("windows client path must end in .exe: '{client}'"));
+        }
+        rendered = rendered.replace("{{windowsClientPath}}", client);
+    }
+    Ok(rendered)
 }
 
 /// The install path is substituted verbatim into a cmd line and a

@@ -384,6 +384,19 @@ pub fn validate_containment_startup(
             "daemon.containment.egress: gateway is not available on Windows yet".to_owned(),
         );
     }
+    // Launches in WSL distros: a Windows daemon's setting. The path is
+    // spawned as written, never through a shell.
+    if let Some(wsl) = &cfg.wsl {
+        if !windows {
+            return Err("daemon.containment.wsl is only used by a Windows daemon".to_owned());
+        }
+        if !wsl.executor.starts_with('/') || wsl.executor.chars().any(char::is_control) {
+            return Err(
+                "daemon.containment.wsl.executor must be an absolute path inside the distro (starting with /, no control characters)"
+                    .to_owned(),
+            );
+        }
+    }
     // `egress: gateway` and its listener belong together.
     match (cfg.egress, &cfg.egress_proxy) {
         (ContainmentEgress::Gateway, None) => {

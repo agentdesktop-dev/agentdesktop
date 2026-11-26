@@ -7,23 +7,77 @@ use agentdesktop_core::model::WslLaunchGrant;
 
 /// Reads the one line the Windows client prints: a grant, or
 /// `{"error":{"status":..,"message":..}}` (answered as that message).
-#[allow(dead_code)]
-pub(crate) fn parse_grant_line(_line: &str) -> Result<WslLaunchGrant, String> {
-    todo!("grant line, error object or garbage")
+pub(crate) fn parse_grant_line(line: &str) -> Result<WslLaunchGrant, String> {
+    let value: serde_json::Value = serde_json::from_str(line.trim())
+        .map_err(|_| "the Windows agentdesktop client did not answer with a launch".to_owned())?;
+    if let Some(error) = value.get("error") {
+        return Err(error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the Windows agentdesktop daemon refused the launch")
+            .to_owned());
+    }
+    serde_json::from_value(value)
+        .map_err(|_| "the Windows agentdesktop client did not answer with a launch".to_owned())
+}
+
+/// The mount point and filesystem type of each line of a mountinfo text.
+/// Mount points are written with octal escapes for space, tab, newline and
+/// backslash.
+fn mounts(mountinfo: &str) -> Vec<(PathBuf, &str)> {
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let mount_point = before.split(' ').nth(4)?;
+            let fs_type = after.split(' ').next()?;
+            Some((PathBuf::from(unescape_mount_point(mount_point)), fs_type))
+        })
+        .collect()
+}
+
+fn unescape_mount_point(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let octal = bytes
+            .get(index + 1..index + 4)
+            .filter(|_| bytes[index] == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match octal {
+            Some(byte) => {
+                out.push(byte);
+                index += 4;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Whether `path` lies on a Windows drive mount: the longest mount point in
 /// `mountinfo` (the text of `/proc/self/mountinfo`) that is a prefix of
 /// `path`, by path components, has filesystem type `9p` or `drvfs`.
-#[allow(dead_code)]
-pub(crate) fn on_windows_drive(_mountinfo: &str, _path: &Path) -> bool {
-    todo!("longest mount point decides")
+pub(crate) fn on_windows_drive(mountinfo: &str, path: &Path) -> bool {
+    mounts(mountinfo)
+        .into_iter()
+        .filter(|(mount_point, _)| path.starts_with(mount_point))
+        // A later line for the same mount point is mounted over the earlier.
+        .enumerate()
+        .max_by_key(|(order, (mount_point, _))| (mount_point.components().count(), *order))
+        .is_some_and(|(_, (_, fs_type))| matches!(fs_type, "9p" | "drvfs"))
 }
 
 /// `dirs` without the entries that lie on a Windows drive mount, in order.
-#[allow(dead_code)]
-pub(crate) fn drop_windows_path_dirs(_mountinfo: &str, _dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-    todo!("filter with on_windows_drive")
+pub(crate) fn drop_windows_path_dirs(mountinfo: &str, dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.into_iter()
+        .filter(|dir| !on_windows_drive(mountinfo, dir))
+        .collect()
 }
 
 #[cfg(test)]

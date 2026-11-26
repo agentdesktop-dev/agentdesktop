@@ -1415,6 +1415,28 @@ impl LaunchRegistry {
         }
     }
 
+    /// What the helper of a launch in a distro reports once the box is
+    /// prepared: the workspace and the managed-settings state it found.
+    pub fn set_started(
+        &self,
+        launch_id: &str,
+        cwd: PathBuf,
+        managed_settings_source: Option<agentdesktop_core::model::ManagedSettingsSource>,
+        managed_hooks_locked: bool,
+        managed_mcp_locked: bool,
+    ) {
+        if let Some(launch) = self
+            .lock()
+            .iter_mut()
+            .find(|launch| launch.launch_id == launch_id)
+        {
+            launch.cwd = cwd;
+            launch.managed_settings_source = managed_settings_source;
+            launch.managed_hooks_locked = managed_hooks_locked;
+            launch.managed_mcp_locked = managed_mcp_locked;
+        }
+    }
+
     pub fn set_integrity_drift(&self, launch_id: &str) {
         if let Some(launch) = self
             .lock()
@@ -1473,7 +1495,6 @@ pub struct LaunchState {
 
 /// The Windows daemon's side of launches in WSL distros.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct WslState {
     /// `daemon.containment.wsl.executor`: `lxc-exec` inside the distros.
     pub(crate) executor: String,
@@ -1508,89 +1529,463 @@ pub(crate) struct WslLaunch {
     pub(crate) handle: RemoteHandle,
 }
 
+/// What a [`RemoteChild`] and its [`RemoteHandle`] share: the reported end
+/// of the launch, and whether the daemon has finished with it.
+#[derive(Default)]
+struct RemoteState {
+    /// `Some` once the launch was reported as ended; the inner value is the
+    /// exit code when one is known.
+    reported: Mutex<Option<Option<i32>>>,
+    finished: std::sync::atomic::AtomicBool,
+    finished_notify: tokio::sync::Notify,
+}
+
 /// The `LaunchChild` of a launch whose process runs in a distro: the poller
 /// watches the client process and the reported exit.
-#[allow(dead_code)]
 pub(crate) struct RemoteChild {
     client: Arc<dyn ClientProcess>,
+    state: Arc<RemoteState>,
 }
 
 /// The reporting side of a [`RemoteChild`].
-#[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) struct RemoteHandle {
     client: Arc<dyn ClientProcess>,
+    state: Arc<RemoteState>,
 }
 
 impl RemoteHandle {
     /// Records that the launch ended with `exit` (`None`: no code known).
-    #[allow(dead_code)]
-    pub(crate) fn ended(&self, _exit: Option<i32>) {
-        todo!("record the reported exit for the RemoteChild")
+    /// The first report stands.
+    pub(crate) fn ended(&self, exit: Option<i32>) {
+        let mut reported = self
+            .state
+            .reported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reported.is_none() {
+            *reported = Some(exit);
+        }
+    }
+
+    fn reported(&self) -> bool {
+        self.state
+            .reported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// The daemon is done with the launch: its session is revoked and it is
+    /// recorded as exited.
+    fn finish(&self) {
+        self.state
+            .finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state.finished_notify.notify_waiters();
+    }
+
+    async fn finished(&self) {
+        loop {
+            let notified = self.state.finished_notify.notified();
+            if self
+                .state
+                .finished
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn client_pid(&self) -> u32 {
+        self.client.pid()
     }
 }
 
 /// A `RemoteChild` for the client process and its handle.
-#[allow(dead_code)]
-pub(crate) fn remote_child(_client: Arc<dyn ClientProcess>) -> (RemoteChild, RemoteHandle) {
-    todo!("RemoteChild and RemoteHandle sharing the reported exit")
+pub(crate) fn remote_child(client: Arc<dyn ClientProcess>) -> (RemoteChild, RemoteHandle) {
+    let state = Arc::new(RemoteState::default());
+    (
+        RemoteChild {
+            client: client.clone(),
+            state: state.clone(),
+        },
+        RemoteHandle { client, state },
+    )
 }
 
 impl LaunchChild for RemoteChild {
+    /// The reported exit code; an error when the launch ended without one
+    /// (reported so, or the client process is gone), which the poller records
+    /// as an exit without a code; `None` while the client lives and nothing
+    /// was reported.
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        todo!("reported code, exited without a code, or running")
+        let reported = *self
+            .state
+            .reported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match reported {
+            Some(Some(code)) => Ok(Some(code)),
+            Some(None) => Err(io::Error::other("the launch ended without an exit code")),
+            None if !self.client.alive() => {
+                Err(io::Error::other("the client process of the launch is gone"))
+            }
+            None => Ok(None),
+        }
     }
 
     fn pid(&self) -> u32 {
-        todo!("the client's pid")
+        self.client.pid()
     }
 
+    /// The handle to the client process is what pins it; no start time is
+    /// read.
     fn start_time(&self) -> u64 {
-        todo!("the client's start time")
+        0
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        todo!("terminate the client process")
+        self.client.kill();
+        Ok(())
     }
 }
 
 /// A WSL distro name: 1 to 64 characters of `A-Z a-z 0-9 . _ -`.
-#[allow(dead_code)]
-pub(crate) fn wsl_distro_name_ok(_name: &str) -> bool {
-    todo!("distro name rule")
+pub(crate) fn wsl_distro_name_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn not_implemented() -> LaunchError {
-    (StatusCode::NOT_IMPLEMENTED, "not implemented".to_owned())
+fn wsl_not_found() -> LaunchError {
+    (StatusCode::NOT_FOUND, "no such WSL launch".to_owned())
 }
 
+/// The handle of a launch, for a caller that is the launch's client process.
+fn wsl_handle_for(
+    state: &LaunchState,
+    launch_id: &str,
+    peer: Option<&PipePeer>,
+) -> Result<RemoteHandle, LaunchError> {
+    let wsl = state.wsl.as_ref().ok_or_else(wsl_not_found)?;
+    let launches = wsl
+        .launches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let launch = launches.get(launch_id).ok_or_else(wsl_not_found)?;
+    if peer.and_then(|peer| peer.pid) != Some(launch.client_pid) {
+        return Err(wsl_not_found());
+    }
+    Ok(launch.handle.clone())
+}
+
+/// `POST /v1/launch/wsl`: the daemon's half of a launch in a WSL distro. The
+/// box is built and run in the distro by the helper that asked; this side
+/// holds the session, the relay listener and the record of the launch.
 async fn wsl_launch(
-    State(_state): State<LaunchState>,
-    Json(_request): Json<WslLaunchRequest>,
+    State(state): State<LaunchState>,
+    peer: Option<axum::Extension<PipePeer>>,
+    Json(request): Json<WslLaunchRequest>,
 ) -> Result<Json<WslLaunchGrant>, LaunchError> {
-    Err(not_implemented())
+    let Some(wsl) = state.wsl.clone() else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "WSL launches are not configured (daemon.containment.wsl)".to_owned(),
+        ));
+    };
+    match state.availability.as_ref() {
+        Some(info) if info.available => {}
+        Some(info) => {
+            return Err((
+                StatusCode::CONFLICT,
+                info.error
+                    .clone()
+                    .unwrap_or_else(|| "containment is unavailable".to_owned()),
+            ));
+        }
+        None => {
+            return Err((
+                StatusCode::CONFLICT,
+                "containment is not configured (daemon.containment.executor)".to_owned(),
+            ));
+        }
+    }
+    let Some(profile) = profile::program_profile(&request.program) else {
+        return Err(bad_request(unknown_program()));
+    };
+    if !wsl_distro_name_ok(&request.distro) {
+        return Err(bad_request(
+            "distro must be 1 to 64 characters of A-Z a-z 0-9 . _ -".to_owned(),
+        ));
+    }
+    let forbidden = |message: &str| (StatusCode::FORBIDDEN, message.to_owned());
+    let client_pid = peer
+        .as_ref()
+        .and_then(|peer| peer.pid)
+        .ok_or_else(|| forbidden("the caller's process could not be identified"))?;
+    let client = wsl
+        .clients
+        .open(client_pid)
+        .map_err(|message| (StatusCode::FORBIDDEN, message))?;
+    let effective =
+        api::load_effective_config(&state.app.config, &state.app.state_dir).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("read applied configuration: {error:#}"),
+            )
+        })?;
+    let linux_executable = effective
+        .containment
+        .as_ref()
+        .and_then(|policy| (profile.containment_policy)(&policy.programs))
+        .filter(|entry| entry.mode == agentdesktop_core::config::ContainmentMode::Wrap)
+        .map(|entry| {
+            entry.linux_executable.clone().ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    format!(
+                        "containment.programs.{}.linuxExecutable is required in wrap mode",
+                        profile.containment_field
+                    ),
+                )
+            })
+        })
+        .transpose()?;
+    let conflict = |message: String| (StatusCode::CONFLICT, message);
+    (profile.preconditions)(&effective, state.egress).map_err(conflict)?;
+    // The box in a distro is the bubblewrap box: its only way out is the
+    // relay, so there is no open form of it.
+    if state.egress == ContainmentEgress::Allow {
+        return Err(conflict(
+            "egress: allow is not available for WSL launches".to_owned(),
+        ));
+    }
+    // The model only; the other launch checks describe this Windows host,
+    // and the helper does its own in the distro.
+    let model = match profile.program {
+        "opencode" => Some(opencode_model(&effective).map_err(conflict)?),
+        "copilot" => Some(copilot_wire_model(&effective).map_err(conflict)?),
+        _ => None,
+    };
+    if state.proxy_address.is_none() {
+        return Err(conflict(
+            "the local LLM proxy is not running (daemon.llmProxy.listen)".to_owned(),
+        ));
+    }
+    if state.sessions.len(state.host.now()) >= crate::llm_proxy::sessions::MAX_SESSIONS {
+        return Err(too_many_sessions());
+    }
+    state.session_policy.check(profile.program).await?;
+    let _credential = state.credentials.credential(profile.program, true).await?;
+
+    // In a task of its own: a caller that disconnects now must not leave a
+    // registered session and an open listener that nothing watches.
+    let distro = request.distro;
+    let granted = tokio::spawn(async move {
+        grant_wsl_launch(
+            state,
+            wsl,
+            profile,
+            distro,
+            client,
+            model,
+            linux_executable.map(|path| path.to_string_lossy().into_owned()),
+        )
+    });
+    match granted.await {
+        Ok(result) => result.map(Json),
+        Err(error) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("launch task failed: {error}"),
+        )),
+    }
 }
 
+/// Registers the session, opens the launch's relay listener, records the
+/// launch and starts its poller.
+fn grant_wsl_launch(
+    state: LaunchState,
+    wsl: WslState,
+    profile: &'static profile::ProgramProfile,
+    distro: String,
+    client: Arc<dyn ClientProcess>,
+    model: Option<String>,
+    linux_executable: Option<String>,
+) -> Result<WslLaunchGrant, LaunchError> {
+    let launch_id = format!("{:016x}", rand::random::<u64>());
+    let internal = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
+    let session = match state.sessions.register(
+        profile.program,
+        &format!("wsl {distro} {launch_id}"),
+        crate::llm_proxy::sessions::DEFAULT_IDLE_TTL,
+        state.host.now(),
+    ) {
+        Ok(session) => session,
+        Err(crate::llm_proxy::sessions::SessionError::Full) => return Err(too_many_sessions()),
+        Err(_) => return Err(internal("invalid session request".to_owned())),
+    };
+    let relay = state
+        .launch_relay
+        .as_ref()
+        .ok_or_else(|| std::io::Error::other("no launch relay is available"))
+        .and_then(|relay| relay.open(&session.id));
+    let relay = match relay {
+        Ok(address) => address,
+        Err(error) => {
+            state.sessions.revoke(&session.id);
+            return Err(internal(format!("bind the launch relay listener: {error}")));
+        }
+    };
+    let (child, handle) = remote_child(client);
+    let launch = Launch {
+        launch_id: launch_id.clone(),
+        program: profile.program.to_owned(),
+        cwd: PathBuf::new(),
+        container_id: format!("agentdesktop-{launch_id}"),
+        status: LaunchStatus::Running,
+        exit_code: None,
+        console: LaunchConsole::Attached,
+        started_at_unix_seconds: state.host.now(),
+        ended_at_unix_seconds: None,
+        integrity_drift: false,
+        managed_settings_source: None,
+        managed_hooks_locked: false,
+        managed_mcp_locked: false,
+        session_id: session.id.clone(),
+        distro: Some(distro.clone()),
+    };
+    state.registry.insert(launch);
+    wsl.launches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            launch_id.clone(),
+            WslLaunch {
+                client_pid: handle.client_pid(),
+                handle: handle.clone(),
+            },
+        );
+    tracing::info!(launch_id, session_id = %session.id, %distro, "WSL launch granted");
+
+    let periodic = tokio::spawn(std::future::pending::<()>());
+    let poller = poll_task(
+        Box::new(child),
+        state.sessions.clone(),
+        session.id.clone(),
+        periodic.abort_handle(),
+        state.registry.clone(),
+        state.host.clone(),
+        launch_id.clone(),
+        None,
+        IntegrityCheck {
+            roots: Vec::new(),
+            baseline: BTreeMap::new(),
+            fs: state.host.integrity_fs(),
+            placeholders: Vec::new().into(),
+        },
+    );
+    {
+        let sessions = state.sessions.clone();
+        let session_id = session.id.clone();
+        let launches = wsl.launches.clone();
+        let launch_id = launch_id.clone();
+        let host = state.host.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            tokio::pin!(poller);
+            loop {
+                tokio::select! {
+                    () = &mut poller => break,
+                    // A session that ended first (revoked, or expired) ends
+                    // the launch: the poller sees it as an exit without a
+                    // code.
+                    () = tokio::time::sleep(POLL_INTERVAL) => {
+                        if !sessions.live(&session_id, host.now()) {
+                            handle.ended(None);
+                        }
+                    }
+                }
+            }
+            launches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&launch_id);
+            handle.finish();
+        });
+    }
+    Ok(WslLaunchGrant {
+        launch_id,
+        session_id: session.id.clone(),
+        pairing: session.pairing.to_string(),
+        relay: relay.to_string(),
+        egress: state.egress,
+        git_allow: state
+            .git
+            .as_ref()
+            .map(|git| git.allow.clone())
+            .unwrap_or_default(),
+        model,
+        linux_executable,
+        executor: wsl.executor,
+        program: profile.program.to_owned(),
+    })
+}
+
+/// `GET /v1/launch/wsl/{launchId}/wait`: answers when the launch has ended.
+/// The client holds it open; when the daemon goes away the request fails,
+/// which is how the client learns of it.
 async fn wsl_wait(
-    State(_state): State<LaunchState>,
-    AxumPath(_launch_id): AxumPath<String>,
+    State(state): State<LaunchState>,
+    peer: Option<axum::Extension<PipePeer>>,
+    AxumPath(launch_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, LaunchError> {
-    Err(not_implemented())
+    let handle = wsl_handle_for(&state, &launch_id, peer.as_deref())?;
+    handle.finished().await;
+    Ok(Json(serde_json::json!({})))
 }
 
 async fn wsl_started(
-    State(_state): State<LaunchState>,
-    AxumPath(_launch_id): AxumPath<String>,
-    Json(_body): Json<WslLaunchStarted>,
+    State(state): State<LaunchState>,
+    peer: Option<axum::Extension<PipePeer>>,
+    AxumPath(launch_id): AxumPath<String>,
+    Json(body): Json<WslLaunchStarted>,
 ) -> Result<StatusCode, LaunchError> {
-    Err(not_implemented())
+    let handle = wsl_handle_for(&state, &launch_id, peer.as_deref())?;
+    if handle.reported() {
+        return Err(wsl_not_found());
+    }
+    state.registry.set_started(
+        &launch_id,
+        body.cwd,
+        body.managed_settings_source,
+        body.managed_hooks_locked,
+        body.managed_mcp_locked,
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn wsl_ended(
-    State(_state): State<LaunchState>,
-    AxumPath(_launch_id): AxumPath<String>,
-    Json(_body): Json<WslLaunchEnded>,
+    State(state): State<LaunchState>,
+    peer: Option<axum::Extension<PipePeer>>,
+    AxumPath(launch_id): AxumPath<String>,
+    Json(body): Json<WslLaunchEnded>,
 ) -> Result<StatusCode, LaunchError> {
-    Err(not_implemented())
+    let handle = wsl_handle_for(&state, &launch_id, peer.as_deref())?;
+    if handle.reported() {
+        return Err(wsl_not_found());
+    }
+    if body.integrity_drift {
+        state.registry.set_integrity_drift(&launch_id);
+    }
+    if let Some(message) = body.message.as_deref() {
+        tracing::warn!(launch_id, %message, "WSL launch ended with a message from its helper");
+    }
+    handle.ended(body.exit_code);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /v1/launch` and `GET /v1/launches`, behind the peer check.

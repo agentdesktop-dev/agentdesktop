@@ -332,8 +332,19 @@ pub struct WslLaunchGrant {
 
 // The pairing never reaches a log or error through `{:?}`.
 impl std::fmt::Debug for WslLaunchGrant {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        todo!("hand-written Debug with the pairing redacted")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WslLaunchGrant")
+            .field("launch_id", &self.launch_id)
+            .field("session_id", &self.session_id)
+            .field("pairing", &"<redacted>")
+            .field("relay", &self.relay)
+            .field("egress", &self.egress)
+            .field("git_allow", &self.git_allow)
+            .field("model", &self.model)
+            .field("linux_executable", &self.linux_executable)
+            .field("executor", &self.executor)
+            .field("program", &self.program)
+            .finish()
     }
 }
 
