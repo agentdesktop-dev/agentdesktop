@@ -164,7 +164,7 @@ impl HelperEnv {
 /// without building a box.
 #[cfg(target_os = "linux")]
 pub(crate) const DAEMON_HELLO_WAIT: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_secs(1)
+    std::time::Duration::from_secs(10)
 } else {
     std::time::Duration::from_secs(5)
 };
@@ -1234,6 +1234,8 @@ mod run_tests {
 
     use super::{DAEMON_GONE_EXIT, HelperEnv, run};
 
+    static SCRIPT_SOURCES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     struct Lab {
         dir: tempfile::TempDir,
     }
@@ -1294,7 +1296,23 @@ mod run_tests {
         fn script(&self, relative: &str, body: &str) {
             let path = self.path(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            // The file that gets executed is written by a child process: a
+            // descriptor open for writing in this multi-threaded process can
+            // be inherited by a fork another test makes at that moment, and
+            // executing the file while a forked child still holds it fails
+            // with ETXTBSY.
+            let source = self.dir.path().join(format!(
+                "script-source-{}",
+                SCRIPT_SOURCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let status = std::process::Command::new("cp")
+                .arg(&source)
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "cp {source:?} {path:?}");
+            std::fs::remove_file(&source).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
@@ -1595,6 +1613,9 @@ mod run_tests {
         pending: Vec<u8>,
         /// Answers `started` as soon as it reads it, as the daemon does.
         answers_started: bool,
+        /// Made by the client stand-in once it has printed the grant and its
+        /// relays between the fifos and its stdio are running.
+        ready: PathBuf,
     }
 
     fn mkfifo(path: &std::path::Path) {
@@ -1623,6 +1644,7 @@ mod run_tests {
             changes.insert("channel".into(), 1.into());
             changes.insert("relay".into(), serde_json::Value::Null);
             let lab = Self::with_grant(box_script, "", serde_json::Value::Object(changes));
+            let ready = lab.path("relays-ready");
             let (to, from) = (lab.path("to-helper"), lab.path("from-helper"));
             mkfifo(&to);
             mkfifo(&from);
@@ -1634,13 +1656,14 @@ mod run_tests {
             lab.script(
                 "client",
                 &format!(
-                    "touch '{started}'\nprintf '%s\\n' \"$@\" > '{args}'\ncat '{first}'\nexec 3<&0\n( cat <&3 > '{from}'; touch '{closed}' ) &\ninput=$!\ncat '{to}' &\noutput=$!\nwhile kill -0 $input 2>/dev/null && kill -0 $output 2>/dev/null; do sleep 0.05; done\nkill $input $output 2>/dev/null\nexit 0",
+                    "touch '{started}'\nprintf '%s\\n' \"$@\" > '{args}'\nexec 3<&0\n( cat <&3 > '{from}'; touch '{closed}' ) &\ninput=$!\ncat '{to}' &\noutput=$!\ncat '{first}'\ntouch '{ready}'\nwhile kill -0 $input 2>/dev/null && kill -0 $output 2>/dev/null; do sleep 0.05; done\nkill $input $output 2>/dev/null\nexit 0",
                     started = lab.path("client-started").display(),
                     args = lab.path("client-args").display(),
                     first = first.display(),
                     from = from.display(),
                     to = to.display(),
                     closed = lab.path("stdin-closed").display(),
+                    ready = lab.path("relays-ready").display(),
                 ),
             );
             let open = |path: &std::path::Path| {
@@ -1668,6 +1691,7 @@ mod run_tests {
                     from_helper,
                     pending: Vec::new(),
                     answers_started: true,
+                    ready,
                 },
             )
         }
@@ -1736,8 +1760,26 @@ mod run_tests {
             }
         }
 
+        /// Waits until the client stand-in has printed the grant and its
+        /// relays between the fifos and its stdio are running. The helper
+        /// waits for the daemon's HELLO from the moment it has read the
+        /// grant, so the HELLO is sent once the stand-in relays it at once,
+        /// and never ahead of the grant line.
+        async fn relays_ready(&mut self) {
+            let end = tokio::time::Instant::now() + 30 * SECOND;
+            while !self.ready.exists() {
+                assert!(
+                    tokio::time::Instant::now() < end,
+                    "the client stand-in never became ready"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            std::fs::remove_file(&self.ready).unwrap();
+        }
+
         /// The daemon's `HELLO`, and the helper's read back.
         async fn handshake(&mut self) -> Got {
+            self.relays_ready().await;
             self.send(&wire::hello_daemon());
             self.frame(5 * SECOND).await.expect("the helper's HELLO")
         }
@@ -1786,6 +1828,7 @@ mod run_tests {
             .expect("a frame at the daemon");
         assert_eq!(hello.frame_type, 0);
 
+        daemon.relays_ready().await;
         daemon.send(&wire::hello_daemon());
         let grant_line_and_hello = tokio::task::spawn_blocking(move || {
             let mut bytes = vec![0u8; 4096];
