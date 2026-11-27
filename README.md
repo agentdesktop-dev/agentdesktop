@@ -882,6 +882,14 @@ On Windows, `gateway` changes the box's network for native launches:
   Node.js `fetch` (unless `NODE_USE_ENV_PROXY=1` is set), PowerShell
   `Invoke-WebRequest` and `WebClient`, and anything else that reads the
   system proxy instead. `curl.exe` and `git` use the variables.
+- Programs that use the Windows TLS library (Schannel: `curl.exe`,
+  PowerShell, git when built with it) have their certificate revocation
+  checks made by a Windows system service outside the box. Those fetches
+  reach the relay port from that service, are not the box, and are closed:
+  `curl.exe` then fails with a revocation error for a host whose revocation
+  data Windows has not cached (`--ssl-no-revoke` avoids it), and git's first
+  request can take several seconds. Programs that bring their own TLS
+  (Node.js based harnesses, npm) are not affected.
 - Git over ssh (`git.ssh.hosts`) goes through the relay port too: the
   generated `ssh_config` makes the agentdesktop executable the
   `ProxyCommand`, which asks the relay port for the host's leg with a
@@ -1057,8 +1065,13 @@ above; `daemon.containment.egress: allow` opts out); under `deny` and `allow`
 the box can reach every loopback listener on this machine and its LAN address
 (host loopback is allowed so it can reach the local LLM proxy), under
 `gateway` only its own relay port (see **Egress through a gateway**), and the
-clipboard is off in the box; a gateway behind a private CA is not supported
-yet.
+clipboard is off in the box. The daemon's TLS client (to the LLM gateway, the
+egress gateway and git remotes) trusts the roots it reads at start: on
+Windows the current user's Trusted Root Certification Authorities store,
+which includes the machine's (`LocalMachine\Root`), so a private CA
+installed there is trusted; on Linux the system CA bundle found in the usual
+OpenSSL locations (for example `/etc/ssl/certs`). `SSL_CERT_FILE` or
+`SSL_CERT_DIR` in the daemon's environment replace these roots on both.
 
 The box gets no pipe to the daemon, no sign-in and no gateway credential.
 Each `run` registers a session with the local LLM proxy and gives the box only
