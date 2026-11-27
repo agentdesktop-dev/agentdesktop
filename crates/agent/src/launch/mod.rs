@@ -1543,6 +1543,8 @@ pub(crate) struct WslState {
     pub(crate) clients: Arc<dyn ClientProcesses>,
     /// Launches in progress, by launch id.
     pub(crate) launches: Arc<Mutex<std::collections::HashMap<String, WslLaunch>>>,
+    /// Creates each launch's pipe and serves its channel.
+    pub(crate) channels: Arc<dyn wsl_channel::ChannelPipes>,
 }
 
 /// Opens a handle to a client process by pid; the handle is kept for the
@@ -1565,6 +1567,97 @@ pub(crate) struct WslLaunch {
     /// this pid only.
     pub(crate) client_pid: u32,
     pub(crate) handle: RemoteHandle,
+    /// Ends the launch's channel with `GOAWAY stopping` when the daemon
+    /// stops.
+    pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// Tells the channel of every WSL launch that the daemon is stopping and
+/// gives them a moment to say so before the process ends.
+pub(crate) async fn stop_wsl_channels(state: &LaunchState) {
+    let Some(wsl) = state.wsl.as_ref() else {
+        return;
+    };
+    let stops: Vec<_> = wsl
+        .launches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values_mut()
+        .filter_map(|launch| launch.stop.take())
+        .collect();
+    if stops.is_empty() {
+        return;
+    }
+    for stop in stops {
+        let _ = stop.send(());
+    }
+    tokio::time::sleep(WSL_STOP_GRACE).await;
+}
+
+/// How long a stopping daemon waits for its WSL channels to say goodbye.
+const WSL_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// What a launch's channel does to the daemon's record of the launch.
+struct WslChannelHost {
+    launch_id: String,
+    session_id: String,
+    registry: LaunchRegistry,
+    sessions: crate::llm_proxy::sessions::SessionRegistry,
+    host: Arc<dyn LaunchHost>,
+    handle: RemoteHandle,
+}
+
+impl wsl_channel::ChannelHost for WslChannelHost {
+    fn started(&self, started: WslLaunchStarted) {
+        self.registry.set_started(
+            &self.launch_id,
+            started.cwd,
+            started.managed_settings_source,
+            started.managed_hooks_locked,
+            started.managed_mcp_locked,
+        );
+    }
+
+    fn ended(&self, ended: WslLaunchEnded) {
+        let launch_id = self.launch_id.as_str();
+        if ended.integrity_drift || !ended.drift_paths.is_empty() {
+            self.registry.set_integrity_drift(launch_id);
+        }
+        // The helper's words, from the distro: quoted, and no more than a few.
+        let reported = ended
+            .drift_paths_total
+            .map_or(ended.drift_paths.len(), |total| total as usize)
+            .max(ended.drift_paths.len());
+        if reported > WSL_DRIFT_PATHS_LOGGED {
+            tracing::warn!(
+                launch_id,
+                reported,
+                logged = WSL_DRIFT_PATHS_LOGGED,
+                "the WSL launch's helper reports more changed paths than are logged"
+            );
+        }
+        for path in ended.drift_paths.iter().take(WSL_DRIFT_PATHS_LOGGED) {
+            let path: String = path.chars().take(WSL_DRIFT_PATH_CHARS).collect();
+            tracing::warn!(
+                launch_id,
+                path = ?path,
+                "executable config changed while the WSL launch ran, as its helper reports"
+            );
+        }
+        if let Some(message) = ended.message.as_deref() {
+            tracing::warn!(launch_id, %message, "WSL launch ended with a message from its helper");
+        }
+        self.handle.ended(ended.exit_code);
+    }
+
+    fn session_live(&self) -> bool {
+        self.sessions.live(&self.session_id, self.host.now())
+    }
+
+    fn lost(&self) {
+        self.handle.ended(None);
+        self.sessions.revoke(&self.session_id);
+    }
 }
 
 /// What a [`RemoteChild`] and its [`RemoteHandle`] share: the reported end
@@ -1785,24 +1878,13 @@ async fn wsl_launch(
             "egress: allow is not available for WSL launches".to_owned(),
         ));
     }
-    // Under `gateway` the box reaches the relay through the helper's
-    // forwarder, under the port the helper bound for it. An older helper has
-    // no forwarder: its box would reach no relay that admits it.
-    let box_port = match (state.egress, request.box_port) {
-        (ContainmentEgress::Gateway, None) => {
-            return Err(conflict(
-                "egress: gateway needs the WSL helper of this version".to_owned(),
-            ));
-        }
-        // Port 0 names no forwarder: the box would reach nothing that
-        // admits it.
-        (ContainmentEgress::Gateway, Some(0)) => {
-            return Err(conflict(
-                "egress: gateway needs the port of the WSL helper's forwarder".to_owned(),
-            ));
-        }
-        (ContainmentEgress::Gateway, port) => port,
-        _ => None,
+    // The box reaches the relay through the helper's forwarder, under the
+    // port the helper bound for it, and the forwarder through the launch's
+    // channel. A helper or client without the channel would build a box
+    // that reaches nothing.
+    let box_port = match (request.channel, request.box_port) {
+        (Some(WSL_CHANNEL_VERSION), Some(port)) if port != 0 => port,
+        _ => return Err(conflict(WSL_CHANNEL_REFUSAL.to_owned())),
     };
     // The model only; the other launch checks describe this Windows host,
     // and the helper does its own in the distro.
@@ -1840,6 +1922,10 @@ async fn wsl_launch(
     }
 }
 
+/// The channel version this daemon speaks with a WSL launch's helper.
+const WSL_CHANNEL_VERSION: u32 = 1;
+const WSL_CHANNEL_REFUSAL: &str = "this launch needs agentdesktop with channel 1 in the distro and on Windows; update agentdesktop in the distro";
+
 /// What the policy says about the program of a WSL launch.
 struct WslProgram {
     /// The managed executable the policy names for the distro.
@@ -1870,9 +1956,20 @@ fn wsl_listener_spec(
     }
 }
 
-/// Registers the session, opens the launch's relay listener, records the
-/// launch and starts its poller. `box_port` is the forwarder's under
-/// `egress: gateway`.
+/// The relay entry of a WSL launch: the box names it by the gateway address
+/// of its network under the forwarder's port; the pipe admitted the
+/// channel, so streams carry no peer to check.
+fn wsl_entry_spec(box_port: u16) -> crate::llm_proxy::ListenerSpec {
+    crate::llm_proxy::ListenerSpec {
+        alias: std::net::SocketAddr::from(([10, 0, 2, 2], box_port)),
+        peer: crate::llm_proxy::peer::PeerRule::Channel,
+        ssh_legs: None,
+    }
+}
+
+/// Registers the session, opens the launch's relay entry and its pipe,
+/// records the launch and starts its poller. `box_port` is the helper's
+/// forwarder's.
 #[allow(clippy::too_many_arguments)]
 fn grant_wsl_launch(
     state: LaunchState,
@@ -1882,7 +1979,7 @@ fn grant_wsl_launch(
     client: Arc<dyn ClientProcess>,
     model: Option<String>,
     program: WslProgram,
-    box_port: Option<u16>,
+    box_port: u16,
 ) -> Result<WslLaunchGrant, LaunchError> {
     let launch_id = format!("{:016x}", rand::random::<u64>());
     let internal = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
@@ -1896,19 +1993,48 @@ fn grant_wsl_launch(
         Err(crate::llm_proxy::sessions::SessionError::Full) => return Err(too_many_sessions()),
         Err(_) => return Err(internal("invalid session request".to_owned())),
     };
-    let relay = state
+    let entry = state
         .launch_relay
         .as_ref()
         .ok_or_else(|| std::io::Error::other("no launch relay is available"))
-        .and_then(|relay| relay.open(&session.id, wsl_listener_spec(state.egress, box_port)));
-    let relay = match relay {
-        Ok(address) => address,
+        .and_then(|relay| relay.open_entry(&session.id, wsl_entry_spec(box_port)));
+    let entry = match entry {
+        Ok(entry) => entry,
         Err(error) => {
             state.sessions.revoke(&session.id);
-            return Err(internal(format!("bind the launch relay listener: {error}")));
+            return Err(internal(format!("open the launch relay: {error}")));
         }
     };
     let (child, handle) = remote_child(client);
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    let served = wsl.channels.serve(wsl_channel::ChannelLaunch {
+        launch_id: launch_id.clone(),
+        client_pid: handle.client_pid(),
+        host: Arc::new(WslChannelHost {
+            launch_id: launch_id.clone(),
+            session_id: session.id.clone(),
+            registry: state.registry.clone(),
+            sessions: state.sessions.clone(),
+            host: state.host.clone(),
+            handle: handle.clone(),
+        }),
+        streams: entry,
+        stopping,
+    });
+    if let Err(error) = served {
+        state.sessions.revoke(&session.id);
+        let message = if error.kind() == std::io::ErrorKind::PermissionDenied {
+            // The first-instance flag fails on a name that exists: a squat.
+            tracing::warn!(
+                launch_id,
+                "the WSL launch's channel pipe exists already; launch refused"
+            );
+            "the launch's channel pipe exists already".to_owned()
+        } else {
+            format!("create the launch's channel pipe: {error}")
+        };
+        return Err(internal(message));
+    }
     let launch = Launch {
         launch_id: launch_id.clone(),
         program: profile.program.to_owned(),
@@ -1935,6 +2061,7 @@ fn grant_wsl_launch(
             WslLaunch {
                 client_pid: handle.client_pid(),
                 handle: handle.clone(),
+                stop: Some(stop),
             },
         );
     tracing::info!(launch_id, session_id = %session.id, %distro, "WSL launch granted");
@@ -1989,8 +2116,8 @@ fn grant_wsl_launch(
         launch_id,
         session_id: session.id.clone(),
         pairing: session.pairing.to_string(),
-        relay: Some(relay.to_string()),
-        channel: None,
+        relay: None,
+        channel: Some(WSL_CHANNEL_VERSION),
         egress: state.egress,
         git_allow: state
             .git

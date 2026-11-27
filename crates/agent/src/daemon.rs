@@ -995,8 +995,13 @@ where
                 executor: wsl.executor.clone(),
                 clients: Arc::new(launch::host::OsClientProcesses),
                 launches: Arc::default(),
+                channels: Arc::new(launch::wsl_channel::OsChannelPipes {
+                    daemon_sid: daemon_sid.clone(),
+                }),
             }),
     };
+    // Kept to tell the WSL launches' channels when the daemon stops.
+    let stopping_launches = launch_state.clone();
     let app = api::router(state.clone())
         .merge(llm_proxy::sessions::session_router(session_api))
         .merge(launch::router(launch_state));
@@ -1026,6 +1031,7 @@ where
         result = local_api => result,
         result = proxy => result,
     };
+    launch::stop_wsl_channels(&stopping_launches).await;
     session_sweep.abort();
     result?;
 

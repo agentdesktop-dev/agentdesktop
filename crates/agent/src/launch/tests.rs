@@ -2365,8 +2365,13 @@ const HARNESS_BOX_SID: &str = "S-1-15-2-1-2-3-4-5-6-7";
 pub(super) struct FakeWsl {
     pub(super) executor: &'static str,
     pub(super) open_error: Option<&'static str>,
+    /// The error the launch's pipe fails with, `None` for a pipe that is
+    /// created.
+    pub(super) pipe_error: Option<std::io::ErrorKind>,
     processes: Mutex<std::collections::HashMap<u32, Arc<FakeClientProcess>>>,
     opened: Mutex<Vec<u32>>,
+    /// The channels the daemon asked to serve, kept as they were handed over.
+    pub(super) channels: Mutex<Vec<crate::launch::wsl_channel::ChannelLaunch>>,
 }
 
 impl FakeWsl {
@@ -2374,8 +2379,10 @@ impl FakeWsl {
         Self {
             executor: "/opt/mxc/lxc-exec",
             open_error: None,
+            pipe_error: None,
             processes: Mutex::new(std::collections::HashMap::new()),
             opened: Mutex::new(Vec::new()),
+            channels: Mutex::new(Vec::new()),
         }
     }
 
@@ -2398,6 +2405,16 @@ impl FakeWsl {
 
     pub(super) fn opened(&self) -> Vec<u32> {
         self.opened.lock().unwrap().clone()
+    }
+}
+
+impl crate::launch::wsl_channel::ChannelPipes for FakeWsl {
+    fn serve(&self, launch: crate::launch::wsl_channel::ChannelLaunch) -> std::io::Result<()> {
+        if let Some(kind) = self.pipe_error {
+            return Err(std::io::Error::from(kind));
+        }
+        self.channels.lock().unwrap().push(launch);
+        Ok(())
     }
 }
 
@@ -2701,6 +2718,7 @@ impl Harness {
                 executor: fake.executor.to_owned(),
                 clients: fake.clone(),
                 launches: Arc::default(),
+                channels: fake.clone(),
             }),
         };
 

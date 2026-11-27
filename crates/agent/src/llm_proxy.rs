@@ -319,23 +319,68 @@ pub(crate) trait LaunchRelay: Send + Sync {
 /// The relay of one launch served through its channel: each `relay` stream
 /// is one connection, served as a connection of a launch listener, with
 /// tunnels counted per entry.
-pub(crate) struct RelayEntry {}
+pub(crate) struct RelayEntry {
+    state: AppState,
+    config: Arc<ProxyConfig>,
+    cache: Arc<CredentialCache>,
+    /// The entry's own: its tunnel count is the launch's.
+    outbound: egress::Outbound,
+    /// The connections being served; dropped (and so ended) with the entry
+    /// or when the session ends.
+    connections: std::sync::Mutex<JoinSet<()>>,
+}
 
 impl RelayEntry {
     /// Serves one connection until it ends: the HTTP exchange of a launch
     /// listener's connection, minus the peer rule (the pipe admitted the
     /// stream) and the peer address in logs.
-    // STUB (tests first): the connection is dropped.
-    pub(crate) async fn serve_connection<S>(&self, _io: S)
+    pub(crate) async fn serve_connection<S>(&self, io: S)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        serve_relay_connection(
+            io,
+            self.state.clone(),
+            self.config.clone(),
+            self.cache.clone(),
+            self.outbound.clone(),
+        )
+        .await;
+    }
+
+    fn connections(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
 impl crate::launch::wsl_channel::StreamServer for RelayEntry {
-    // STUB (tests first)
-    fn serve(&self, _kind: crate::channel::StreamKind, _stream: crate::channel::Stream) {}
+    fn serve(&self, kind: crate::channel::StreamKind, stream: crate::channel::Stream) {
+        let session = self
+            .config
+            .bound
+            .as_ref()
+            .map(|bound| bound.session.clone())
+            .unwrap_or_else(|| Arc::from(""));
+        let id = stream.id();
+        if kind != crate::channel::StreamKind::Relay {
+            // Dropping the stream resets it: this entry serves the relay only.
+            tracing::debug!(%session, stream = id, "launch relay entry: a stream of another kind was refused");
+            return;
+        }
+        tracing::debug!(%session, stream = id, "launch relay entry: stream opened");
+        let state = self.state.clone();
+        let config = self.config.clone();
+        let cache = self.cache.clone();
+        let outbound = self.outbound.clone();
+        let mut connections = self.connections();
+        // Reap what has ended, so the set holds live connections only.
+        while connections.try_join_next().is_some() {}
+        connections.spawn(serve_relay_connection(
+            stream, state, config, cache, outbound,
+        ));
+    }
 }
 
 /// How a launch listener is reached and who may use it.
@@ -370,13 +415,42 @@ pub(crate) struct LaunchListeners {
 
 impl LaunchListeners {
     /// [`LaunchRelay::open_entry`] with the entry's own type.
-    // STUB (tests first)
     pub(crate) fn relay_entry(
         &self,
-        _session_id: &str,
-        _spec: ListenerSpec,
+        session_id: &str,
+        spec: ListenerSpec,
     ) -> std::io::Result<Arc<RelayEntry>> {
-        Ok(Arc::new(RelayEntry {}))
+        let mut config = self.config.clone();
+        config.box_aliases = Arc::from(vec![spec.alias.to_string()]);
+        config.bound = Some(LaunchBinding {
+            session: Arc::from(session_id),
+            peer: spec.peer,
+        });
+        config.ssh_legs = spec.ssh_legs;
+        let sessions = config.sessions.clone();
+        let entry = Arc::new(RelayEntry {
+            state: self.state.clone(),
+            config: Arc::new(config),
+            cache: self.cache.clone(),
+            outbound: outbound().map_err(std::io::Error::other)?,
+            connections: std::sync::Mutex::new(JoinSet::new()),
+        });
+        // Every way a launch ends revokes its session; the entry's
+        // connections and tunnels end with it.
+        let watched = Arc::downgrade(&entry);
+        let session_id = session_id.to_owned();
+        tokio::spawn(async move {
+            while sessions.live(&session_id, now_unix()) {
+                tokio::time::sleep(REVOCATION_POLL).await;
+                if watched.strong_count() == 0 {
+                    return;
+                }
+            }
+            if let Some(entry) = watched.upgrade() {
+                entry.connections().abort_all();
+            }
+        });
+        Ok(entry)
     }
 }
 
@@ -549,21 +623,7 @@ pub(crate) async fn serve_with_cache(
     config: ProxyConfig,
     cache: Arc<CredentialCache>,
 ) -> anyhow::Result<()> {
-    let mut http = HttpConnector::new();
-    http.enforce_http(false);
-    http.set_connect_timeout(Some(Duration::from_secs(30)));
-    let connector = HttpsConnectorBuilder::new()
-        .with_provider_and_native_roots(std::sync::Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))?
-        .https_or_http()
-        .enable_http1()
-        .wrap_connector(http);
-    let outbound = egress::Outbound {
-        client: Client::builder(TokioExecutor::new()).build(connector.clone()),
-        connector,
-        tunnels: Arc::default(),
-    };
+    let outbound = outbound()?;
     let config = Arc::new(config);
     let unadmitted = Arc::new(tokio::sync::Semaphore::new(MAX_UNADMITTED_CONNECTIONS));
     // Dropping the server cancels active connections and their upstream streams.
@@ -605,54 +665,7 @@ pub(crate) async fn serve_with_cache(
                     let Some(stream) = admitted else {
                         return;
                     };
-                    let pending: PendingTunnel = Arc::default();
-                    let slot = pending.clone();
-                    let service = service_fn(move |request| {
-                        let state = state.clone();
-                        let config = config.clone();
-                        let cache = cache.clone();
-                        let slot = slot.clone();
-                        let outbound = outbound.clone();
-                        async move {
-                            let mut log = RequestLog::default();
-                            let response = match forward(request, &outbound, &state, &config, &cache, &slot, &mut log).await {
-                                Ok(response) => match log.sandbox.take() {
-                                    // A sandbox request: the event is emitted
-                                    // when the response body ends, so it can
-                                    // carry the bytes delivered and the outcome.
-                                    Some(sandbox) => {
-                                        let status = response.status().as_u16();
-                                        response.map(|body| LoggedBody::new(body, sandbox.with_status(status, None)).boxed())
-                                    }
-                                    None => response,
-                                },
-                                Err(error) => {
-                                    tracing::warn!(status = %error.status, code = error.code, message = %error.message, "LLM proxy request failed");
-                                    if let Some(sandbox) = log.sandbox.take() {
-                                        sandbox.with_status(error.status.as_u16(), Some(error.code)).emit(0, "complete");
-                                    }
-                                    error.into_response()
-                                }
-                            };
-                            Ok::<_, Infallible>(response)
-                        }
-                    });
-                    if let Err(error) = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .with_upgrades()
-                        .await
-                    {
-                        tracing::debug!(%error, "LLM proxy connection closed");
-                    }
-                    // An upgraded connection leaves its tunnel here; awaiting it
-                    // in this task keeps it under the server's JoinSet.
-                    let tunnel = pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take();
-                    if let Some(tunnel) = tunnel {
-                        tunnel.await;
-                    }
+                    serve_relay_connection(stream, state, config, cache, outbound).await;
                 });
             }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -664,6 +677,95 @@ pub(crate) async fn serve_with_cache(
     }
 }
 
+/// The client the relay sends requests on and the connector its tunnels
+/// dial with.
+fn outbound() -> anyhow::Result<egress::Outbound> {
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(Duration::from_secs(30)));
+    let connector = HttpsConnectorBuilder::new()
+        .with_provider_and_native_roots(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))?
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    Ok(egress::Outbound {
+        client: Client::builder(TokioExecutor::new()).build(connector.clone()),
+        connector,
+        tunnels: Arc::default(),
+    })
+}
+
+/// Serves one admitted connection: HTTP/1 with upgrades, each request
+/// through `forward`, and the tunnel an upgraded connection leaves behind.
+async fn serve_relay_connection<S>(
+    stream: S,
+    state: AppState,
+    config: Arc<ProxyConfig>,
+    cache: Arc<CredentialCache>,
+    outbound: egress::Outbound,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let pending: PendingTunnel = Arc::default();
+    let slot = pending.clone();
+    let service = service_fn(move |request| {
+        let state = state.clone();
+        let config = config.clone();
+        let cache = cache.clone();
+        let slot = slot.clone();
+        let outbound = outbound.clone();
+        async move {
+            let mut log = RequestLog::default();
+            let response = match forward(
+                request, &outbound, &state, &config, &cache, &slot, &mut log,
+            )
+            .await
+            {
+                Ok(response) => match log.sandbox.take() {
+                    // A sandbox request: the event is emitted when the
+                    // response body ends, so it can carry the bytes delivered
+                    // and the outcome.
+                    Some(sandbox) => {
+                        let status = response.status().as_u16();
+                        response.map(|body| {
+                            LoggedBody::new(body, sandbox.with_status(status, None)).boxed()
+                        })
+                    }
+                    None => response,
+                },
+                Err(error) => {
+                    tracing::warn!(status = %error.status, code = error.code, message = %error.message, "LLM proxy request failed");
+                    if let Some(sandbox) = log.sandbox.take() {
+                        sandbox
+                            .with_status(error.status.as_u16(), Some(error.code))
+                            .emit(0, "complete");
+                    }
+                    error.into_response()
+                }
+            };
+            Ok::<_, Infallible>(response)
+        }
+    });
+    if let Err(error) = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await
+    {
+        tracing::debug!(%error, "LLM proxy connection closed");
+    }
+    // An upgraded connection leaves its tunnel here; awaiting it in this
+    // task keeps it under the caller's JoinSet.
+    let tunnel = pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(tunnel) = tunnel {
+        tunnel.await;
+    }
+}
+
 /// The connection, when the launch listener's peer rule lets it through. A
 /// refused connection is dropped without a response.
 async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Option<Rewind> {
@@ -672,8 +774,12 @@ async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Opt
     };
     match &bound.peer {
         peer::PeerRule::None => Some(Rewind::new(stream, Vec::new())),
-        // STUB (tests first): streams do not pass here.
-        peer::PeerRule::Channel => Some(Rewind::new(stream, Vec::new())),
+        // Channel streams are admitted by their pipe and never reach a TCP
+        // listener; a listener with this rule takes nothing.
+        peer::PeerRule::Channel => {
+            tracing::warn!(%peer, "launch relay listener: a channel-only listener took a TCP connection; closed");
+            None
+        }
         // A launch listener that sends requests on takes its box's
         // connections only: they come from the daemon user's own network
         // helper. Outbound requests on it carry no credential, so another
