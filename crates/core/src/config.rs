@@ -169,7 +169,7 @@ pub struct ContainmentStartupConfig {
     /// Windows, `lxc-exec` on Linux); no default. Read at startup only (restart the daemon after changing it). Requires user
     /// mode; ignored with `--once` and `--dry-run`.
     pub executor: PathBuf,
-    /// Outbound network for the sandboxed program: `deny` (default), `gateway` or `allow`. With `deny` the box reaches only loopback and configured egress routes. With `gateway` its outbound requests go through the agentgateway egress listener named in `egressProxy`, which decides and logs them; not available on Windows yet. Read at startup only (restart the daemon after changing it); ignored with `--once` and `--dry-run`.
+    /// Outbound network for the sandboxed program: `deny` (default), `gateway` or `allow`. With `deny` the box reaches only loopback and configured egress routes. With `gateway` its outbound requests go through the agentgateway egress listener named in `egressProxy`, which decides and logs them. Read at startup only (restart the daemon after changing it); ignored with `--once` and `--dry-run`.
     #[serde(default, skip_serializing_if = "ContainmentEgress::is_default")]
     pub egress: ContainmentEgress,
     /// Sandbox engine: `mxc` (default, the only engine). Read at startup only
@@ -379,11 +379,6 @@ pub fn validate_containment_startup(
         }
     }
 
-    if cfg.egress == ContainmentEgress::Gateway && windows {
-        return Err(
-            "daemon.containment.egress: gateway is not available on Windows yet".to_owned(),
-        );
-    }
     // Launches in WSL distros: a Windows daemon's setting. The path is
     // spawned as written, never through a shell.
     if let Some(wsl) = &cfg.wsl {

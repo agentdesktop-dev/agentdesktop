@@ -314,7 +314,7 @@
       "type": "object",
       "properties": {
         "egress": {
-          "description": "Outbound network for the sandboxed program: `deny` (default), `gateway` or `allow`. With `deny` the box reaches only loopback and configured egress routes. With `gateway` its outbound requests go through the agentgateway egress listener named in `egressProxy`, which decides and logs them; not available on Windows yet. Read at startup only (restart the daemon after changing it); ignored with `--once` and `--dry-run`.",
+          "description": "Outbound network for the sandboxed program: `deny` (default), `gateway` or `allow`. With `deny` the box reaches only loopback and configured egress routes. With `gateway` its outbound requests go through the agentgateway egress listener named in `egressProxy`, which decides and logs them. Read at startup only (restart the daemon after changing it); ignored with `--once` and `--dry-run`.",
           "$ref": "#/$defs/ContainmentEgress"
         },
         "egressProxy": {
