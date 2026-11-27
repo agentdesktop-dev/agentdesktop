@@ -427,7 +427,7 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
             channel,
         } => {
             let request = wsl_launch_request(distro, program, box_port, channel);
-            std::process::exit(crate::wsl_client::run(&socket, request).await);
+            crate::wsl_client::exit_now(crate::wsl_client::run(&socket, request).await);
         }
         ClientCommand::ConsoleAttach {
             client_pid,

@@ -32,8 +32,9 @@ const CHUNK: usize = 64 * 1024;
 /// Chunks in flight per direction: with the chunk size, what the client
 /// holds is bounded at 2 x 4 x 64 KiB.
 const CHUNKS_IN_FLIGHT: usize = 4;
-/// How long the client keeps writing to stdout after the pipe ended.
-const STDOUT_DRAIN: Duration = Duration::from_secs(1);
+/// How long the other direction may still finish once one side ended:
+/// stdout after the pipe ended, the pipe after stdin ended.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
 /// Pause between two attempts on a busy pipe.
 const BUSY_RETRY: Duration = Duration::from_millis(50);
 
@@ -105,13 +106,14 @@ where
 
 /// Moves bytes between `stdin` and `pipe`, and `pipe` and `stdout`, until
 /// one side ends; returns the exit code: 0 when stdin ended (what was read
-/// is written to the pipe first, then the pipe is closed; the stdout thread
-/// is never waited for), 3 when the pipe ended or failed (what was read is
-/// written to stdout, for at most a second).
+/// is written to the pipe first, for at most [`CLOSE_GRACE`]; the stdout
+/// thread is never waited for), 3 when the pipe ended or failed (what was
+/// read is written to stdout, for at most [`CLOSE_GRACE`]).
 ///
 /// The two directions share nothing: a blocked write in one never stops the
 /// other. The blocking stdio calls run on threads of their own, which are
-/// not joined (the caller exits the process).
+/// never joined: the caller ends the process while one may still be blocked
+/// in a read or a write.
 pub(crate) async fn pump<I, O, P>(stdin: I, stdout: O, pipe: P) -> i32
 where
     I: Read + Send + 'static,
@@ -121,7 +123,11 @@ where
     let (mut pipe_in, mut pipe_out) = tokio::io::split(pipe);
 
     let (to_pipe, mut from_stdin) = mpsc::channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
-    std::thread::spawn(move || read_stdin(stdin, to_pipe));
+    let (stdin_done, stdin_ended) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        read_stdin(stdin, to_pipe);
+        let _ = stdin_done.send(());
+    });
 
     let (to_stdout, from_pipe) = mpsc::channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
     let (stdout_done, stdout_drained) = tokio::sync::oneshot::channel::<()>();
@@ -155,27 +161,34 @@ where
         }
     });
 
-    tokio::select! {
-        stdin_ended = &mut upstream => {
-            // Dropping the read half closes the pipe.
-            downstream.abort();
-            let _ = downstream.await;
-            if matches!(stdin_ended, Ok(true)) {
+    let code = tokio::select! {
+        upstream_end = &mut upstream => {
+            if matches!(upstream_end, Ok(true)) {
                 0
             } else {
                 // The pipe refused a write: it is gone.
                 3
             }
         }
+        _ = stdin_ended => {
+            // What stdin delivered gets the grace to reach the pipe; a pipe
+            // that takes nothing does not hold the client.
+            match tokio::time::timeout(CLOSE_GRACE, &mut upstream).await {
+                Ok(Ok(false)) => 3,
+                _ => 0,
+            }
+        }
         _ = &mut downstream => {
-            upstream.abort();
-            let _ = upstream.await;
             // The sender went with the task: the stdout thread ends once it
             // has written what it holds.
-            let _ = tokio::time::timeout(STDOUT_DRAIN, stdout_drained).await;
+            let _ = tokio::time::timeout(CLOSE_GRACE, stdout_drained).await;
             3
         }
-    }
+    };
+    // Dropping the halves closes the pipe; neither task is waited for.
+    upstream.abort();
+    downstream.abort();
+    code
 }
 
 fn read_stdin<I: Read>(mut stdin: I, to_pipe: mpsc::Sender<Vec<u8>>) {
@@ -329,6 +342,24 @@ fn pipe_server_pid(
         return Err(std::io::Error::last_os_error());
     }
     Ok(pid)
+}
+
+/// Ends the client's process with `code` at once. On Windows the process is
+/// terminated rather than exited: an exit runs the process's teardown
+/// (runtime and library cleanup, DLL detach) while the stdio threads still
+/// live, and one of them may be blocked in a call on a handle whose WSL side
+/// has gone. Nothing is buffered in the client: the pipe and stdout were
+/// written through their raw handles.
+pub(crate) fn exit_now(code: i32) -> ! {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: plain system calls on the pseudo handle of this process.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+    }
+    std::process::exit(code)
 }
 
 /// The `wsl-launch` command: asks the daemon at `socket` for the grant and

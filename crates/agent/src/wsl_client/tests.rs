@@ -215,6 +215,42 @@ async fn the_pipe_ending_writes_what_was_read_to_stdout_and_exits_3() {
     assert_eq!(out.bytes(), bytes);
 }
 
+#[tokio::test]
+async fn stdin_ending_while_the_pipe_takes_nothing_ends_the_client_within_the_grace() {
+    let log = Log::default();
+    let (tx, input) = stdin();
+    // Nobody reads the daemon's end, and its buffer is small.
+    let (client, _daemon) = tokio::io::duplex(1024);
+    let pumping = tokio::spawn(pump(input, FakeStdout::new(&log), client));
+    tx.send(pattern(200_000)).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    drop(tx);
+    assert_eq!(within(3, pumping).await.unwrap(), 0);
+    let waited = started.elapsed();
+    assert!(
+        waited < CLOSE_GRACE + Duration::from_millis(500),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_pipe_ending_while_stdin_never_ends_and_stdout_is_blocked_exits_3_within_the_grace() {
+    let (_tx, input) = stdin();
+    let (client, mut daemon) = pipe();
+    let pumping = tokio::spawn(pump(input, BlockedStdout, client));
+    daemon.write_all(&pattern(5000)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    drop(daemon);
+    assert_eq!(within(3, pumping).await.unwrap(), 3);
+    let waited = started.elapsed();
+    assert!(
+        waited < CLOSE_GRACE + Duration::from_millis(500),
+        "{waited:?}"
+    );
+}
+
 // --- The order of grant and pipe.
 
 fn grant(channel: Option<u32>, relay: Option<&str>) -> WslLaunchGrant {
