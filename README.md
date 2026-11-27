@@ -819,8 +819,12 @@ over the Windows client's stdio and a per-launch named pipe, in NAT and
 mirrored networking alike; no port is opened on Windows. The Linux build in
 the distro and the Windows installation are updated together: until both
 speak the channel, WSL launches are refused with a message naming the side to
-update. See [docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md) for
-what the distro needs and what is not provided yet.
+update. Every 60 seconds the daemon also looks for runs of a managed program
+outside a box in the running WSL 2 distros, through the distro's own
+agentdesktop run as root; it never starts a stopped distro, and a user in the
+distro can hide a run from it. See
+[docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md) for what the
+distro needs, what the scan reports, and what is not provided yet.
 
 **Egress through a gateway.** With `daemon.containment.egress: gateway`
 and `egressProxy.url` the box still has no direct outbound network. A boxed

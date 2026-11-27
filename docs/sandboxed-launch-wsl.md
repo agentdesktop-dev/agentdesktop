@@ -199,6 +199,65 @@ Limits:
 - Programs in the box that ignore `HTTP_PROXY` and `HTTPS_PROXY` (Node.js
   `fetch` without `NODE_USE_ENV_PROXY=1`) cannot reach the network.
 
+## Violation scan in distros
+
+The Windows daemon looks for runs of a managed program outside a box in the
+running WSL 2 distros. It does this only in user mode, only on Windows, and
+only when `daemon.containment.wsl` is set.
+
+Every 60 seconds the daemon asks `wsl.exe` which distros are running. It
+calls only those, and only the ones the registry lists as WSL 2. A stopped
+distro is never called, so the scan never starts it. A distro stops about 16
+seconds after its last command, so a scan every 60 seconds does not keep it
+running. A distro that stops just between the list and the call is started
+once by that call and stops again on its own.
+
+In each running distro the daemon runs `agentdesktop wsl-scan` as root, at
+the path in `daemon.containment.wsl.agentdesktop` (default
+`/usr/bin/agentdesktop`). The list of watched paths goes on standard input,
+not on the command line. A call that takes longer than 15 seconds is
+stopped. The scanner makes no network call and writes nothing.
+
+The paths watched for a program in a distro come from three places:
+
+- `policy`: `containment.programs.<program>.linuxExecutable`.
+- `launcher`: the `--executable` the program's WSL launcher in
+  `/usr/local/bin` names.
+- `launch`: the executable a launch in that distro ran, as its helper
+  reported it. The daemon keeps these until it restarts.
+
+A process counts as a violation when it runs a watched path and is not in a
+box, whatever its uid in the distro. Every account in a distro belongs to
+the Windows user, who can become root there. Each process is counted once,
+by distro, pid and start time, and logged once with the distro, program,
+pid and uid.
+
+Once an hour, and on the first scan after a distro appears in the running
+list, the scanner also reports the posture: whether each program has a WSL
+launcher, whether it names an executable, and for each watched path whether
+it is there, owned by root, and writable by another account.
+
+`daemon-info` reports the result per distro under `containment.wslDistros`:
+the scanner state (`ok`, `missing`, `failed`, `timeout`, `tooOld`), the time
+of the scan, the agentdesktop version in the distro, and per program the
+watched paths, the posture and the violation count. A distro that stopped
+keeps its last result. The counts start at zero when the daemon restarts.
+
+What the scan does not do:
+
+- It relies on the distro's own agentdesktop, run as root in the distro. The
+  user controls the distro and can change or remove that binary. A missing
+  or failing scanner shows as `missing` or `failed`, not as zero violations.
+- A user in the distro can hide a run: copy or rename the program to another
+  path, run it under another name, or stop the scanner. The scan finds the
+  default path and the accidental run, not someone who wants to hide.
+- A distro cannot report a violation in another distro. Its answer only
+  changes its own result.
+- The control stays the credential: outside a granted session a program has
+  no model access, whether the scan sees it or not.
+- The scanner of an older agentdesktop in the distro shows as `tooOld`, and
+  nothing is counted there until it is updated.
+
 ## What is not provided in this version
 
 - Git over ssh: a WSL launch has no ssh agent broker. Git over HTTPS through
@@ -206,8 +265,7 @@ Limits:
 - A workspace on a Windows drive (`/mnt/c/...`): the launch is refused. Use a
   directory in the distro. Programs on Windows drives are not started either,
   and Windows entries in `PATH` are not searched.
-- The violation scan and the launcher posture for distros, and an inventory
-  of distros.
+- An inventory of distros.
 - Windows Copilot policies do not apply to a WSL launch.
 
 ## Limits
