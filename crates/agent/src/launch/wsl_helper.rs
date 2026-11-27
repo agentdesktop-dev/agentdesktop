@@ -179,11 +179,106 @@ pub(crate) struct ForwarderSpec {
 /// Windows listener of the launch behind the preface
 /// `AGENTDESKTOP-WSL/1 <pairing>\r\n`, once it answered `OK\r\n`. Runs until
 /// it is dropped.
-// STUB (PR 11 tests first): serves nothing.
 #[cfg(target_os = "linux")]
 pub(crate) async fn forward(listener: tokio::net::TcpListener, spec: ForwarderSpec) {
-    let _keep = (listener, spec);
-    std::future::pending::<()>().await;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let spec = Arc::new(spec);
+    let room = Arc::new(tokio::sync::Semaphore::new(FORWARDER_MAX_CONNECTIONS));
+    // Once a dial is refused the daemon is gone, and whatever listens on its
+    // port later is not the relay: it must not get the pairing.
+    let refused = Arc::new(AtomicBool::new(false));
+    // Dropping the forwarder ends its connections.
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let Ok(slot) = room.clone().try_acquire_owned() else {
+                    continue;
+                };
+                if refused.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let spec = spec.clone();
+                let refused = refused.clone();
+                connections.spawn(async move {
+                    let _slot = slot;
+                    forward_one(stream, peer, &spec, &refused).await;
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+/// How long the Windows side has to answer the preface.
+#[cfg(target_os = "linux")]
+const FORWARDER_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One box connection: the peer check, the dial, the preface and its
+/// answer, then bytes both ways until both directions are closed.
+#[cfg(target_os = "linux")]
+async fn forward_one(
+    mut stream: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    spec: &ForwarderSpec,
+    refused: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Only the helper's uid: the box runs as it. Another user of the distro
+    // must not get its connection sent on with the pairing in front.
+    let lookup = spec.peer_uid.clone();
+    let owner = tokio::task::spawn_blocking(move || lookup(peer))
+        .await
+        .ok()
+        .flatten();
+    if owner != Some(spec.uid) {
+        return;
+    }
+    if refused.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut windows = match tokio::net::TcpStream::connect(spec.windows).await {
+        Ok(windows) => windows,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::ConnectionRefused {
+                refused.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+    };
+    let preface = format!("AGENTDESKTOP-WSL/1 {}\r\n", spec.pairing);
+    if windows.write_all(preface.as_bytes()).await.is_err() {
+        return;
+    }
+    // Nothing of the box goes on before the relay has accepted the preface.
+    let mut answer = [0u8; 4];
+    match tokio::time::timeout(FORWARDER_ANSWER_TIMEOUT, windows.read_exact(&mut answer)).await {
+        Ok(Ok(_)) if &answer == b"OK\r\n" => {}
+        _ => return,
+    }
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut windows).await;
+}
+
+/// Aborts a task when dropped.
+#[cfg(target_os = "linux")]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(target_os = "linux")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Exit code when the Windows daemon or its client went away during the
@@ -361,6 +456,17 @@ async fn run_launch(
         .map_err(|error| format!("prepare {}: {error:#}", launches.display()))?;
     sweep_dead(&launches);
 
+    // The forwarder's port is bound before the launch is asked for: the
+    // daemon names it to the box under `egress: gateway`. The policy is not
+    // known before the grant, so the port is always passed on.
+    let forwarder = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| format!("bind the relay forwarder: {error}"))?;
+    let forwarder_address = forwarder
+        .local_addr()
+        .map_err(|error| format!("bind the relay forwarder: {error}"))?;
+    let box_port = forwarder_address.port().to_string();
+
     // The Windows client: in a process group of its own, so the terminal's
     // signals stay with this process and the box.
     let mut command = std::process::Command::new(windows_client);
@@ -374,6 +480,8 @@ async fn run_launch(
             &distro,
             "--program",
             profile.program,
+            "--box-port",
+            &box_port,
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -432,9 +540,37 @@ async fn run_launch(
         let _ = to_client.flush();
     };
 
+    // Under `gateway` the box's requests that carry no pairing reach the
+    // Windows listener through the forwarder, which proves the pairing at
+    // the start of each connection. It ends with this function.
+    let mut box_proxy = None;
+    let _forwarding = match grant.relay.parse() {
+        Ok(windows) if grant.egress == agentdesktop_core::config::ContainmentEgress::Gateway => {
+            box_proxy = Some(forwarder_address);
+            Some(AbortOnDrop(tokio::spawn(forward(
+                forwarder,
+                ForwarderSpec {
+                    windows,
+                    pairing: grant.pairing.clone(),
+                    // SAFETY: geteuid has no preconditions.
+                    uid: unsafe { libc::geteuid() },
+                    peer_uid: std::sync::Arc::new(|peer| {
+                        let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+                        crate::llm_proxy::tcp_peer_uid(
+                            &read("/proc/net/tcp"),
+                            &read("/proc/net/tcp6"),
+                            peer,
+                        )
+                    }),
+                },
+            ))))
+        }
+        _ => None,
+    };
+
     let launch_id = grant.launch_id.clone();
     let launch_dir = launches.join(&launch_id);
-    let prepared = prepare_box(&env, &grant, profile, args, &launch_dir);
+    let prepared = prepare_box(&env, &grant, profile, args, &launch_dir, box_proxy);
     let (executor, request_path, integrity_check, posture, cwd) = match prepared {
         Ok(prepared) => prepared,
         Err(message) => {
@@ -642,6 +778,7 @@ fn prepare_box(
     profile: &'static super::profile::ProgramProfile,
     args: Vec<String>,
     launch_dir: &Path,
+    box_proxy: Option<std::net::SocketAddr>,
 ) -> Result<
     (
         PathBuf,
@@ -681,10 +818,15 @@ fn prepare_box(
     }
     let executor = PathBuf::from(&grant.executor);
     super::host::bubblewrap_ready(&executor)?;
-    let relay: std::net::SocketAddr = grant
-        .relay
-        .parse()
-        .map_err(|_| "the launch names no relay address".to_owned())?;
+    // The relay as the box's proxy: the forwarder under `gateway`, the
+    // Windows listener otherwise.
+    let relay: std::net::SocketAddr = match box_proxy {
+        Some(forwarder) => forwarder,
+        None => grant
+            .relay
+            .parse()
+            .map_err(|_| "the launch names no relay address".to_owned())?,
+    };
     let engine = super::engine::mxc::MxcEngine;
     let box_relay = engine.box_relay(PathStyle::Posix, relay);
     let prepare = |error: anyhow::Error| format!("prepare launch: {error:#}");

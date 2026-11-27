@@ -1972,11 +1972,21 @@ struct FakeHost {
     /// the Setup asks for one; the wrap sentinel test plants a native
     /// claude.exe there).
     path_dirs: Vec<PathBuf>,
+    box_sid: Option<&'static str>,
+    proxy_enforcement: Result<(), &'static str>,
 }
 
 impl LaunchHost for FakeHost {
     fn home(&self) -> PathBuf {
         self.home.clone()
+    }
+
+    fn box_sid(&self, _pid: u32, _start_time: u64) -> anyhow::Result<Option<String>> {
+        Ok(self.box_sid.map(str::to_owned))
+    }
+
+    fn proxy_enforcement(&self, _executor: &Path) -> Result<(), String> {
+        self.proxy_enforcement.map_err(str::to_owned)
     }
 
     fn git_identity(&self) -> Vec<(String, Vec<String>)> {
@@ -2303,6 +2313,11 @@ struct Setup {
     wsl: Option<FakeWsl>,
     /// The launch relay (`LaunchState::launch_relay`); `None` by default.
     launch_relay: Option<Arc<dyn crate::llm_proxy::LaunchRelay>>,
+    /// The AppContainer SID the host finds under the executor; `None`: no
+    /// box process appears.
+    box_sid: Option<&'static str>,
+    /// What the executor says about confining a box to its proxy.
+    proxy_enforcement: Result<(), &'static str>,
 }
 
 impl Default for Setup {
@@ -2332,9 +2347,13 @@ impl Default for Setup {
             extra_path_dir: false,
             wsl: None,
             launch_relay: None,
+            box_sid: Some(HARNESS_BOX_SID),
+            proxy_enforcement: Ok(()),
         }
     }
 }
+
+const HARNESS_BOX_SID: &str = "S-1-15-2-1-2-3-4-5-6-7";
 
 /// What `ClientProcesses` answers in the tests: every pid opens to a process
 /// that is alive until a test ends it, unless the fake refuses.
@@ -2635,6 +2654,8 @@ impl Harness {
                 known_hosts: setup.known_hosts,
                 wrap_fs: WrapAwareProgramFs { root: root.clone() },
                 path_dirs: path_dir.iter().cloned().collect(),
+                box_sid: setup.box_sid,
+                proxy_enforcement: setup.proxy_enforcement,
             }),
             registry: LaunchRegistry::new(),
             availability,
@@ -7885,6 +7906,74 @@ async fn a_windows_launch_under_deny_still_uses_the_daemon_listener() {
         env_map(&request)["ANTHROPIC_BASE_URL"],
         "http://127.0.0.1:4000/sandbox"
     );
+}
+
+/// The listener's identity, as the launch asked for it.
+fn listener_identity(relay: &FakeRelay) -> Arc<crate::llm_proxy::peer::BoxIdentity> {
+    match &relay.specs.lock().unwrap()[0].peer {
+        crate::llm_proxy::peer::PeerRule::AppContainer(identity) => identity.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_windows_launch_under_gateway_gives_its_listener_the_box_sid() {
+    let relay = Arc::new(FakeRelay::new(Ok(LAUNCH_LISTENER.parse().unwrap())));
+    let h = Harness::start(Setup {
+        egress: GATEWAY,
+        launch_relay: Some(relay.clone()),
+        ..Setup::default()
+    })
+    .await;
+    let _ = h.launch_ok().await;
+    assert_eq!(
+        listener_identity(&relay).sid().as_deref(),
+        Some(HARNESS_BOX_SID)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_windows_launch_under_gateway_whose_box_is_not_found_fails_and_revokes_its_session() {
+    let relay = Arc::new(FakeRelay::new(Ok(LAUNCH_LISTENER.parse().unwrap())));
+    let h = Harness::start(Setup {
+        egress: GATEWAY,
+        launch_relay: Some(relay.clone()),
+        box_sid: None,
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = h.launch(&h.body()).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("no AppContainer box process"), "{body}");
+    assert_eq!(h.sessions.len(h.credentials.clock.now()), 0);
+    assert_eq!(listener_identity(&relay).sid(), None);
+    assert!(h.listed().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_windows_launch_under_gateway_is_refused_when_the_executor_does_not_confine_the_box() {
+    let relay = Arc::new(FakeRelay::new(Ok(LAUNCH_LISTENER.parse().unwrap())));
+    let h = Harness::start(Setup {
+        egress: GATEWAY,
+        launch_relay: Some(relay.clone()),
+        proxy_enforcement: Err("the processcontainer backend cannot confine a box"),
+        ..Setup::default()
+    })
+    .await;
+    let (status, body) = h.launch(&h.body()).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("cannot confine a box"), "{body}");
+    assert!(relay.opened.lock().unwrap().is_empty());
+    h.assert_untouched();
+
+    // Under `deny` the executor is not asked.
+    let h = Harness::start(Setup {
+        egress: DENY,
+        proxy_enforcement: Err("the processcontainer backend cannot confine a box"),
+        ..Setup::default()
+    })
+    .await;
+    let _ = h.launch_ok().await;
 }
 
 mod wsl;

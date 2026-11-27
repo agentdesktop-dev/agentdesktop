@@ -30,7 +30,11 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+};
 
 use agentdesktop_core::config::GitHubTokenSource;
 
@@ -146,11 +150,11 @@ pub(crate) struct ProxyConfig {
     /// to this central L7 egress endpoint instead of directly to the remote.
     pub egress_upstream: Option<url::Url>,
     /// `host:port` names under which a boxed program reaches a launch
-    /// listener (MXC bubblewrap: `10.0.2.2:<port>`). A request addressed to
-    /// such a name, in origin form or as a proxy-form request for that same
-    /// name, is served on the session-paired routes only. Empty on the daemon
-    /// listener: a box that does not share host loopback gets a listener of
-    /// its own.
+    /// listener (MXC bubblewrap: `10.0.2.2:<port>`; a Windows box under
+    /// `egress: gateway`: `127.0.0.1:<port>`; a WSL box under `gateway`: the
+    /// forwarder's `10.0.2.2:<port>`). A request addressed to such a name, in
+    /// origin form or as a proxy-form request for that same name, is served
+    /// on the session-paired routes only. Empty on the daemon listener.
     pub box_aliases: Arc<[String]>,
     /// Set on a launch listener: the one session it serves, and the peer
     /// check. `None` on the daemon listener.
@@ -163,7 +167,11 @@ pub(crate) struct ProxyConfig {
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchBinding {
     pub session: Arc<str>,
-    /// Which connections the listener serves.
+    /// Which connections the listener serves: on Linux under `gateway` the
+    /// daemon user's (`Uid`), for a Windows box under `gateway` the box's
+    /// (`AppContainer`), for a WSL box under `gateway` the helper's
+    /// forwarder (`Preface`); `None` where every request carries its
+    /// pairing.
     pub peer: peer::PeerRule,
 }
 
@@ -228,9 +236,41 @@ pub(crate) fn tcp_peer_uid(
 /// Binds a proxy listener (the daemon's and each launch's). On Windows no
 /// other socket of the machine can take the port over it: the socket is
 /// bound with `SO_EXCLUSIVEADDRUSE`.
-// STUB (PR 11 tests first): a plain bind.
 pub(crate) fn bind_listener(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    std::net::TcpListener::bind(address)
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt,
+        };
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(address),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        let on: i32 = 1;
+        // SAFETY: the socket is open for the call; the value is an `i32` and
+        // the length is its size.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as SOCKET,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&on as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        Ok(socket.into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::net::TcpListener::bind(address)
+    }
 }
 
 /// The address of the host, as a box on the MXC bubblewrap backend sees it:
@@ -276,26 +316,20 @@ pub(crate) struct LaunchListeners {
 }
 
 impl LaunchRelay for LaunchListeners {
-    // STUB (PR 11 tests first): the spec is not read yet.
     fn open(&self, session_id: &str, spec: ListenerSpec) -> std::io::Result<SocketAddr> {
-        let _ = spec;
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let listener = bind_listener(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let listener = TcpListener::from_std(listener)?;
+        let mut alias = spec.alias;
+        if alias.port() == 0 {
+            alias.set_port(address.port());
+        }
         let mut config = self.config.clone();
-        config.box_aliases = Arc::from(vec![format!(
-            "{BUBBLEWRAP_HOST_GATEWAY}:{}",
-            address.port()
-        )]);
+        config.box_aliases = Arc::from(vec![alias.to_string()]);
         config.bound = Some(LaunchBinding {
             session: Arc::from(session_id),
-            // The peer check guards the requests that need no pairing;
-            // without a gateway there are none to guard.
-            peer: match self.config.egress.as_ref().and_then(|_| own_uid()) {
-                Some(uid) => peer::PeerRule::Uid(uid),
-                None => peer::PeerRule::None,
-            },
+            peer: spec.peer,
         });
         let sessions = config.sessions.clone();
         let session_id = session_id.to_owned();
@@ -324,9 +358,10 @@ impl LaunchRelay for LaunchListeners {
     }
 }
 
-/// The uid launch listeners accept connections from: the daemon's own.
-/// `None` where the peer check does not exist.
-fn own_uid() -> Option<u32> {
+/// The uid launch listeners of Linux boxes accept connections from: the
+/// daemon's own. `None` off Linux, where boxes are told apart otherwise
+/// (by AppContainer SID or by the WSL preface).
+pub(crate) fn own_uid() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: geteuid has no preconditions.
@@ -472,30 +507,14 @@ pub(crate) async fn serve_with_cache(
                         continue;
                     }
                 };
-                // A launch listener that sends requests on takes its box's
-                // connections only: they come from the daemon user's own
-                // network helper. Outbound requests on it carry no
-                // credential, so another local user must not get as far as
-                // sending one.
-                let peer_uid = match config.bound.as_ref().map(|bound| &bound.peer) {
-                    Some(peer::PeerRule::Uid(uid)) => Some(*uid),
-                    _ => None,
-                };
                 let outbound = outbound.clone();
                 let state = state.clone();
                 let config = config.clone();
                 let cache = cache.clone();
                 connections.spawn(async move {
-                    // Reading the socket table is file I/O: off the accept
-                    // loop and off the async workers.
-                    if let Some(uid) = peer_uid
-                        && !tokio::task::spawn_blocking(move || egress::peer_allowed(peer, uid))
-                            .await
-                            .unwrap_or(false)
-                    {
-                        tracing::warn!(%peer, "launch relay listener: connection from another user closed");
+                    let Some(stream) = admit(stream, peer, &config).await else {
                         return;
-                    }
+                    };
                     let pending: PendingTunnel = Arc::default();
                     let slot = pending.clone();
                     let service = service_fn(move |request| {
@@ -552,6 +571,177 @@ pub(crate) async fn serve_with_cache(
                 }
             }
         }
+    }
+}
+
+/// The connection, when the launch listener's peer rule lets it through. A
+/// refused connection is dropped without a response.
+async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Option<Rewind> {
+    let Some(bound) = config.bound.as_ref() else {
+        return Some(Rewind::new(stream, Vec::new()));
+    };
+    match &bound.peer {
+        peer::PeerRule::None => Some(Rewind::new(stream, Vec::new())),
+        // A launch listener that sends requests on takes its box's
+        // connections only: they come from the daemon user's own network
+        // helper. Outbound requests on it carry no credential, so another
+        // local user must not get as far as sending one.
+        peer::PeerRule::Uid(uid) => {
+            let uid = *uid;
+            // Reading the socket table is file I/O: off the accept loop and
+            // off the async workers.
+            if tokio::task::spawn_blocking(move || egress::peer_allowed(peer, uid))
+                .await
+                .unwrap_or(false)
+            {
+                Some(Rewind::new(stream, Vec::new()))
+            } else {
+                tracing::warn!(%peer, "launch relay listener: connection from another user closed");
+                None
+            }
+        }
+        // A Windows box reaches every loopback port, and so does every
+        // other process: the connection's owning process must carry the
+        // box's AppContainer SID. The box may connect before the launch has
+        // read that SID; its connection waits, unread, until then.
+        peer::PeerRule::AppContainer(identity) => {
+            let local = stream.local_addr().ok()?;
+            let Some(sid) = identity.wait_for_sid().await else {
+                tracing::warn!(%peer, "launch relay listener: the box is not known; connection closed");
+                return None;
+            };
+            let identity = identity.clone();
+            if tokio::task::spawn_blocking(move || identity.owns(&sid, peer, local))
+                .await
+                .unwrap_or(false)
+            {
+                Some(Rewind::new(stream, Vec::new()))
+            } else {
+                tracing::warn!(%peer, "launch relay listener: connection from outside the box closed");
+                None
+            }
+        }
+        peer::PeerRule::Preface => {
+            match tokio::time::timeout(
+                PREFACE_TIMEOUT,
+                read_preface(stream, &config.sessions, &bound.session),
+            )
+            .await
+            {
+                Ok(Some(stream)) => Some(stream),
+                _ => {
+                    tracing::warn!(%peer, "launch relay listener: connection without a valid preface closed");
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// The first line a WSL helper's forwarder sends, before the pairing.
+const PREFACE_PREFIX: &[u8] = b"AGENTDESKTOP-WSL/1 ";
+/// The answer to a valid preface; the forwarder sends nothing on before it.
+const PREFACE_OK: &[u8] = b"OK\r\n";
+
+/// Reads and checks the preface `AGENTDESKTOP-WSL/1 <pairing>\r\n`, answers
+/// `OK`, and returns the stream with the bytes read after the preface put
+/// back in front.
+async fn read_preface(
+    mut stream: TcpStream,
+    sessions: &SessionRegistry,
+    session_id: &str,
+) -> Option<Rewind> {
+    let mut buffer = Vec::with_capacity(PREFACE_MAX_BYTES * 4);
+    let end = loop {
+        if let Some(end) = buffer.windows(2).position(|pair| pair == b"\r\n") {
+            break end;
+        }
+        if buffer.len() >= PREFACE_MAX_BYTES {
+            return None;
+        }
+        if stream.read_buf(&mut buffer).await.ok()? == 0 {
+            return None;
+        }
+    };
+    if end + 2 > PREFACE_MAX_BYTES {
+        return None;
+    }
+    let pairing = std::str::from_utf8(buffer[..end].strip_prefix(PREFACE_PREFIX)?).ok()?;
+    if !sessions.matches(pairing, session_id, now_unix()) {
+        return None;
+    }
+    stream.write_all(PREFACE_OK).await.ok()?;
+    Some(Rewind::new(stream, buffer.split_off(end + 2)))
+}
+
+/// A stream whose first reads return bytes already read from it.
+struct Rewind {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: TcpStream,
+}
+
+impl Rewind {
+    fn new(inner: TcpStream, prefix: Vec<u8>) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for Rewind {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.offset < this.prefix.len() {
+            let rest = &this.prefix[this.offset..];
+            let count = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..count]);
+            this.offset += count;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Rewind {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 

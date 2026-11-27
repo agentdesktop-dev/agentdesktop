@@ -83,6 +83,7 @@ plist = "1.10"
 [target.'cfg(windows)'.dependencies]
 aws-lc-rs.workspace = true
 keyring.workspace = true
+socket2 = "0.6"
 windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",

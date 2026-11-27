@@ -544,17 +544,15 @@ pub fn run_error_message(error: &anyhow::Error) -> String {
 }
 
 /// The body of `POST /v1/launch/wsl` for the helper's arguments.
-// STUB (PR 11 tests first): the port is not passed on yet.
 fn wsl_launch_request(
     distro: String,
     program: String,
     box_port: Option<u16>,
 ) -> agentdesktop_core::model::WslLaunchRequest {
-    let _ = box_port;
     agentdesktop_core::model::WslLaunchRequest {
         distro,
         program,
-        box_port: None,
+        box_port,
     }
 }
 

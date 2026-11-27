@@ -319,7 +319,8 @@ pub struct WslLaunchGrant {
     pub session_id: String,
     /// Session pairing secret; never printed by `Debug`.
     pub pairing: String,
-    /// `127.0.0.1:<port>`: the launch's relay listener.
+    /// `127.0.0.1:<port>`: the launch's relay listener on Windows. Under
+    /// `egress: gateway` the box reaches it through the helper's forwarder.
     pub relay: String,
     pub egress: crate::config::ContainmentEgress,
     /// URL prefixes the box may fetch from through the relay.

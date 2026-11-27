@@ -220,6 +220,54 @@ pub fn bubblewrap_ready(executor: &Path) -> Result<(), String> {
     super::engine::mxc::bubblewrap_ready(&output.stdout)
 }
 
+/// One scan for the box of a running Windows launch: the AppContainer SID of
+/// the first AppContainer process under the executor `pid` started at
+/// `start_time`; `None` while there is none yet.
+pub(crate) fn box_sid(pid: u32, start_time: u64) -> anyhow::Result<Option<String>> {
+    #[cfg(windows)]
+    {
+        windows::app_container_descendant_sid(pid, start_time)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, start_time);
+        anyhow::bail!("there is no AppContainer box on this operating system")
+    }
+}
+
+/// The Windows backend whose report `proxy_enforcement` reads.
+// The name the lab saw in every box (`wxc-exec --probe`).
+pub(crate) const WINDOWS_PROXY_BACKEND: &str = "processcontainer";
+/// The capability that says the Windows backend confines a box to its
+/// `networkProxy`. The Linux backend reports this name; that the Windows
+/// backend reports the same one is not confirmed.
+pub(crate) const WINDOWS_PROXY_CAPABILITY: &str = "proxyEnforcement";
+
+/// Asks the Windows executor whether its backend confines a box to the proxy
+/// the request names. `Err` carries the reason a launch under `egress:
+/// gateway` is refused.
+pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
+    let mut command = Command::new(executor);
+    command
+        .arg("--available-backends")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("run {} --available-backends: {error}", executor.display()))?;
+    super::engine::mxc::backend_enforces_proxy(
+        &output.stdout,
+        WINDOWS_PROXY_BACKEND,
+        WINDOWS_PROXY_CAPABILITY,
+    )
+}
+
 /// Runs the executor on a request file (`wxc-exec.exe <request.json>` on
 /// Windows, `lxc-exec <request.json>` on Linux) with its output appended to
 /// the launch's log file; no console window of its own.
@@ -1196,6 +1244,86 @@ pub(crate) mod windows {
             )?
         };
         Ok(Some(sid))
+    }
+
+    /// The IPv4 TCP connections of the machine with their owning pids
+    /// (`GetExtendedTcpTable`, `TCP_TABLE_OWNER_PID_CONNECTIONS`).
+    pub(crate) fn tcp_table() -> anyhow::Result<Vec<crate::llm_proxy::peer::TcpRow>> {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
+            NetworkManagement::IpHelper::{
+                GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+            },
+            Networking::WinSock::AF_INET,
+        };
+        // The table can grow between the size query and the read: retry a
+        // few times with the size the last call asked for.
+        let mut length = 0u32;
+        let mut buffer: Vec<u32> = Vec::new();
+        for _ in 0..4 {
+            // SAFETY: the buffer holds `length` bytes (a null buffer with
+            // length 0 is a size query); `length` is a valid in/out pointer.
+            let result = unsafe {
+                GetExtendedTcpTable(
+                    if buffer.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        buffer.as_mut_ptr().cast::<c_void>()
+                    },
+                    &mut length,
+                    0,
+                    u32::from(AF_INET),
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
+                    0,
+                )
+            };
+            if result == ERROR_INSUFFICIENT_BUFFER {
+                // `u32` elements keep the table's alignment.
+                buffer = vec![0u32; (length as usize).div_ceil(4) + 1];
+                length = (buffer.len() * 4) as u32;
+                continue;
+            }
+            if result != NO_ERROR {
+                bail!("GetExtendedTcpTable failed with {result}");
+            }
+            if buffer.is_empty() {
+                return Ok(Vec::new());
+            }
+            let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+            let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            // SAFETY: the call succeeded, so the buffer starts with a
+            // MIB_TCPTABLE_OWNER_PID; the u32 buffer is aligned for it.
+            let entries =
+                unsafe { (*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()).dwNumEntries };
+            let entries = entries as usize;
+            if header + entries * row_size > buffer.len() * 4 {
+                bail!("GetExtendedTcpTable returned more rows than its buffer holds");
+            }
+            // SAFETY: `entries` rows follow the header inside the buffer
+            // (checked above), aligned as the table's own field.
+            let rows = unsafe {
+                std::slice::from_raw_parts(
+                    buffer
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(header)
+                        .cast::<MIB_TCPROW_OWNER_PID>(),
+                    entries,
+                )
+            };
+            return Ok(rows
+                .iter()
+                .map(|row| crate::llm_proxy::peer::TcpRow {
+                    local_addr: row.dwLocalAddr,
+                    local_port: row.dwLocalPort,
+                    remote_addr: row.dwRemoteAddr,
+                    remote_port: row.dwRemotePort,
+                    owning_pid: row.dwOwningPid,
+                })
+                .collect());
+        }
+        bail!("GetExtendedTcpTable: the table kept growing")
     }
 
     /// The AppContainer SID of the first AppContainer descendant of `root`

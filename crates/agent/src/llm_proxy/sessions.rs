@@ -216,10 +216,12 @@ impl SessionRegistry {
     /// Whether `pairing` is the pairing of the live session `session_id`.
     /// Read-only: the idle timeout is not restarted. The digest is compared
     /// in constant time, as in `authorize`.
-    // STUB (PR 11 tests first)
     pub(crate) fn matches(&self, pairing: &str, session_id: &str, now: u64) -> bool {
-        let _ = (pairing, session_id, now);
-        false
+        let offered = pairing_hash(pairing);
+        self.lock()
+            .iter()
+            .find(|entry| entry.id == session_id && !entry.expired(now))
+            .is_some_and(|entry| constant_time_eq(&offered, &entry.pairing_hash))
     }
 
     /// The session with this id, with its idle timeout restarted like

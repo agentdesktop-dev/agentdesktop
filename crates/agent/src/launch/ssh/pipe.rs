@@ -33,15 +33,10 @@ mod windows_impl {
         SessionClock, broker_connection,
     };
     use super::{AGENT_PIPE_PREFIX, OPENSSH_AGENT_PIPE};
-    use crate::launch::EARLY_EXIT_WATCH;
-    use crate::launch::host::windows::{app_container_descendant_sid, app_container_sid};
+    use crate::launch::host::windows::app_container_sid;
     use crate::llm_proxy::REVOCATION_POLL;
     use crate::llm_proxy::sessions::SessionRegistry;
     use crate::windows_security::SecurityDescriptor;
-
-    /// How often the launcher re-scans for the box process under the
-    /// executor child (needs-lab-check L1).
-    const SID_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
     /// The production upstream (D2, AC 4): a fresh client connection to the
     /// user's Windows OpenSSH agent per request — stateless; LOCK/UNLOCK are
@@ -117,15 +112,13 @@ mod windows_impl {
         .with_context(|| format!("bind named pipe {name}"))
     }
 
-    /// Reads the box's AppContainer SID from the running box (the first
-    /// AppContainer descendant of the executor child, polled within the
-    /// early-exit watch window), creates the per-launch pipe and starts its
-    /// server task. Any failure must fail the launch (AC 3, fail-closed).
+    /// Creates the per-launch pipe for the box whose AppContainer SID the
+    /// launch read from the running box, and starts its server task. Any
+    /// failure must fail the launch (AC 3, fail-closed).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_agent_pipe_server(
         launch_id: &str,
-        executor_pid: u32,
-        executor_start_time: u64,
+        box_sid: String,
         daemon_sid: Option<&str>,
         policy: AgentPolicy,
         sessions: SessionRegistry,
@@ -134,25 +127,6 @@ mod windows_impl {
     ) -> Result<()> {
         let Some(daemon_sid) = daemon_sid else {
             bail!("the daemon's own SID is unknown; cannot scope the agent pipe");
-        };
-        let deadline = tokio::time::Instant::now() + EARLY_EXIT_WATCH;
-        let box_sid = loop {
-            match tokio::task::spawn_blocking(move || {
-                app_container_descendant_sid(executor_pid, executor_start_time)
-            })
-            .await
-            .context("join the box process scan")?
-            {
-                Ok(Some(sid)) => break sid,
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(launch_id, error = %format!("{error:#}"), "box process scan failed; retrying");
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("no AppContainer box process found under the executor (pid {executor_pid})");
-            }
-            tokio::time::sleep(SID_SCAN_INTERVAL).await;
         };
         let name = format!("{AGENT_PIPE_PREFIX}{launch_id}");
         let sddl = format!("D:(A;;GA;;;{daemon_sid})(A;;GRGW;;;{box_sid})");
@@ -299,8 +273,7 @@ mod stub_impl {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_agent_pipe_server(
         _launch_id: &str,
-        _executor_pid: u32,
-        _executor_start_time: u64,
+        _box_sid: String,
         _daemon_sid: Option<&str>,
         _policy: AgentPolicy,
         _sessions: SessionRegistry,

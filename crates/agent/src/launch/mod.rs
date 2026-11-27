@@ -1339,6 +1339,22 @@ pub trait LaunchHost: Send + Sync {
         host::copilot_policies()
     }
 
+    /// One scan for the box of a running Windows launch: its AppContainer
+    /// SID, `None` while no box process runs yet. Blocking.
+    fn box_sid(
+        &self,
+        executor_pid: u32,
+        executor_start_time: u64,
+    ) -> anyhow::Result<Option<String>> {
+        host::box_sid(executor_pid, executor_start_time)
+    }
+
+    /// Whether the Windows executor confines a box to the proxy its request
+    /// names; `Err` carries the reason. Blocking: it runs the executor.
+    fn proxy_enforcement(&self, executor: &Path) -> Result<(), String> {
+        host::proxy_enforcement(executor)
+    }
+
     /// The PE product version of `executable` (`a.b.c.d`), read from
     /// its version resource without running it; `None` when it has none or
     /// off Windows.
@@ -1768,6 +1784,15 @@ async fn wsl_launch(
             "egress: allow is not available for WSL launches".to_owned(),
         ));
     }
+    // Under `gateway` the box reaches the relay through the helper's
+    // forwarder, under the port the helper bound for it. An older helper has
+    // no forwarder: its box would reach no relay that admits it.
+    let box_port = match state.egress {
+        ContainmentEgress::Gateway => Some(request.box_port.ok_or_else(|| {
+            conflict("egress: gateway needs the WSL helper of this version".to_owned())
+        })?),
+        _ => None,
+    };
     // The model only; the other launch checks describe this Windows host,
     // and the helper does its own in the distro.
     let model = match profile.program {
@@ -1792,6 +1817,7 @@ async fn wsl_launch(
                 linux_executable: linux_executable.map(|path| path.to_string_lossy().into_owned()),
                 managed_only,
             },
+            box_port,
         )
     });
     match granted.await {
@@ -1812,7 +1838,9 @@ struct WslProgram {
 }
 
 /// Registers the session, opens the launch's relay listener, records the
-/// launch and starts its poller.
+/// launch and starts its poller. `box_port` is the forwarder's under
+/// `egress: gateway`.
+#[allow(clippy::too_many_arguments)]
 fn grant_wsl_launch(
     state: LaunchState,
     wsl: WslState,
@@ -1821,6 +1849,7 @@ fn grant_wsl_launch(
     client: Arc<dyn ClientProcess>,
     model: Option<String>,
     program: WslProgram,
+    box_port: Option<u16>,
 ) -> Result<WslLaunchGrant, LaunchError> {
     let launch_id = format!("{:016x}", rand::random::<u64>());
     let internal = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
@@ -1839,15 +1868,22 @@ fn grant_wsl_launch(
         .as_ref()
         .ok_or_else(|| std::io::Error::other("no launch relay is available"))
         .and_then(|relay| {
-            // STUB (PR 11 tests first): the listener's alias and peer rule
-            // for a WSL launch are not decided here yet.
-            relay.open(
-                &session.id,
-                crate::llm_proxy::ListenerSpec {
+            // Under `gateway` the listener forwards requests that carry no
+            // pairing, and every Windows process can reach it: the helper's
+            // forwarder proves the pairing at the start of each connection.
+            // The box names the forwarder's port. Under `deny` every request
+            // carries its pairing and no peer rule is needed.
+            let spec = match box_port {
+                Some(port) => crate::llm_proxy::ListenerSpec {
+                    alias: std::net::SocketAddr::from(([10, 0, 2, 2], port)),
+                    peer: crate::llm_proxy::peer::PeerRule::Preface,
+                },
+                None => crate::llm_proxy::ListenerSpec {
                     alias: std::net::SocketAddr::from(([10, 0, 2, 2], 0)),
                     peer: crate::llm_proxy::peer::PeerRule::None,
                 },
-            )
+            };
+            relay.open(&session.id, spec)
         });
     let relay = match relay {
         Ok(address) => address,
@@ -2128,6 +2164,29 @@ async fn launch(
     Json(request): Json<LaunchRequest>,
 ) -> Result<(StatusCode, Json<Launch>), LaunchError> {
     let executor = available_executor(&state)?;
+    // Under `gateway` a Windows box's only way out is the proxy its request
+    // names; an executor that does not enforce that would leave the box
+    // with no relay or with more than the relay.
+    if state.egress == ContainmentEgress::Gateway
+        && state.host.path_style() == plan::PathStyle::Windows
+    {
+        let host = state.host.clone();
+        let checked = executor.clone();
+        tokio::task::spawn_blocking(move || host.proxy_enforcement(&checked))
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("check the executor: {error}"),
+                )
+            })?
+            .map_err(|reason| {
+                (
+                    StatusCode::CONFLICT,
+                    format!("egress: gateway needs an executor that confines the box to its proxy: {reason}"),
+                )
+            })?;
+    }
     let Some(profile) = profile::program_profile(&request.program) else {
         return Err(bad_request(unknown_program()));
     };
@@ -2372,7 +2431,6 @@ struct StartInput {
 /// The third element is the identity the listener checks its peers against:
 /// `Some` for a Windows box under `egress: gateway`, whose SID the launch
 /// sets once the box runs.
-// STUB (PR 11 tests first): `egress` is not read yet.
 fn relay_addresses(
     engine: &dyn engine::Engine,
     style: plan::PathStyle,
@@ -2385,18 +2443,42 @@ fn relay_addresses(
     Option<std::net::SocketAddr>,
     Option<Arc<crate::llm_proxy::peer::BoxIdentity>>,
 )> {
-    let _ = egress;
-    if engine.box_relay(style, daemon_relay) == daemon_relay {
+    use crate::llm_proxy::{ListenerSpec, peer::PeerRule};
+    let shares_loopback = engine.box_relay(style, daemon_relay) == daemon_relay;
+    // A Windows box shares host loopback and uses the daemon listener, except
+    // under `gateway`: then the executor lets it reach exactly one port, its
+    // own listener, which takes only the box's connections.
+    if shares_loopback && egress != ContainmentEgress::Gateway {
         return Ok((daemon_relay, None, None));
     }
     let Some(relay) = launch_relay else {
         return Err(std::io::Error::other("no launch relay is available"));
     };
+    if shares_loopback {
+        let identity = Arc::new(crate::llm_proxy::peer::BoxIdentity::new(
+            crate::llm_proxy::peer::system_lookup(),
+            EARLY_EXIT_WATCH,
+        ));
+        let host_relay = relay.open(
+            session_id,
+            ListenerSpec {
+                alias: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                peer: PeerRule::AppContainer(identity.clone()),
+            },
+        )?;
+        return Ok((host_relay, Some(host_relay), Some(identity)));
+    }
+    // The peer check guards the requests that need no pairing; without a
+    // gateway there are none to guard.
+    let peer = match crate::llm_proxy::own_uid() {
+        Some(uid) if egress == ContainmentEgress::Gateway => PeerRule::Uid(uid),
+        _ => PeerRule::None,
+    };
     let host_relay = relay.open(
         session_id,
-        crate::llm_proxy::ListenerSpec {
+        ListenerSpec {
             alias: std::net::SocketAddr::from(([10, 0, 2, 2], 0)),
-            peer: crate::llm_proxy::peer::PeerRule::None,
+            peer,
         },
     )?;
     Ok((engine.box_relay(style, host_relay), Some(host_relay), None))
@@ -2449,7 +2531,7 @@ async fn start_launch(
     // gets a relay listener of its own, bound to this launch's session: its
     // programs' outbound requests carry no credential, so the port is what
     // tells the relay whose they are.
-    let (box_relay, host_proxy, _box_identity) = match relay_addresses(
+    let (box_relay, host_proxy, box_identity) = match relay_addresses(
         state.engine.as_ref(),
         style,
         input.proxy_address,
@@ -2754,48 +2836,64 @@ async fn start_launch(
         return fail(&launch_dir, format!("record the launch pid: {error}"));
     }
 
-    // AC 3, fail-closed: with ssh hosts configured, ANY ssh setup
-    // failure (SID read, pipe create) stops and fails the launch — the box
-    // env already names the pipe, so a launch must not run pointed at a name
-    // the daemon does not own. The pipe is created after spawn because the
-    // box's per-launch AppContainer SID can only be read from the running
-    // box. The `fail` closure revokes the session, which also closes the
-    // legs bound above (D7).
-    if let Some(ssh) = &git_ssh
-        && style == plan::PathStyle::Windows
-        && let Err(error) = ssh::pipe::start_agent_pipe_server(
-            &launch_id,
-            child.pid(),
-            child.start_time(),
-            state.daemon_sid.as_deref(),
-            ssh::AgentPolicy::from_config_keys(&ssh.keys),
-            state.sessions.clone(),
-            session_id.clone(),
-            session_clock(&host),
-        )
-        .await
-    {
-        // A box that already died is reported like any early exit, with the
-        // executor's log tail, rather than as a missing box process.
-        let exited = child.try_wait().ok().flatten();
-        // In same-terminal mode a program that has already finished
-        // (`claude --version`) needs no pipe: its exit is its own result,
-        // handled by the early-exit watch below.
-        let program_result =
-            exited.is_some() && early_exit_is_program_result(&launch_plan.console, &launch_dir);
-        if !program_result {
-            let message = match exited {
-                Some(code) => format!(
-                    "{} exited with code {code} within {}s: {}",
-                    style.executor_name(),
-                    EARLY_EXIT_WATCH.as_secs(),
-                    log_tail(&log_path)
-                ),
-                None => format!("ssh agent proxy setup: {error:#}"),
-            };
-            stop_executor(child.as_mut(), &launch_id);
-            integrity_check.verify_and_log(&launch_id).await;
-            return fail(&launch_dir, message);
+    // The box's AppContainer SID can only be read from the running box. It
+    // scopes the ssh agent pipe and, under `gateway`, tells the launch
+    // listener which connections are the box's. One scan serves both.
+    // Fail-closed: with ssh hosts configured, ANY ssh setup failure (SID
+    // read, pipe create) stops and fails the launch — the box env already
+    // names the pipe, so a launch must not run pointed at a name the daemon
+    // does not own. The `fail` closure revokes the session, which also
+    // closes the legs and the listener bound above.
+    let windows_ssh = git_ssh
+        .as_ref()
+        .filter(|_| style == plan::PathStyle::Windows);
+    if windows_ssh.is_some() || box_identity.is_some() {
+        let (executor_pid, executor_start_time) = (child.pid(), child.start_time());
+        let setup = async {
+            let box_sid =
+                wait_for_box_sid(&host, &launch_id, executor_pid, executor_start_time).await?;
+            if let Some(identity) = &box_identity {
+                identity.set_sid(box_sid.clone());
+            }
+            if let Some(ssh) = windows_ssh {
+                ssh::pipe::start_agent_pipe_server(
+                    &launch_id,
+                    box_sid,
+                    state.daemon_sid.as_deref(),
+                    ssh::AgentPolicy::from_config_keys(&ssh.keys),
+                    state.sessions.clone(),
+                    session_id.clone(),
+                    session_clock(&host),
+                )
+                .await
+                .context("ssh agent proxy setup")?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(error) = setup {
+            // A box that already died is reported like any early exit, with
+            // the executor's log tail, rather than as a missing box process.
+            let exited = child.try_wait().ok().flatten();
+            // In same-terminal mode a program that has already finished
+            // (`claude --version`) needs no pipe and no listener: its exit is
+            // its own result, handled by the early-exit watch below.
+            let program_result =
+                exited.is_some() && early_exit_is_program_result(&launch_plan.console, &launch_dir);
+            if !program_result {
+                let message = match exited {
+                    Some(code) => format!(
+                        "{} exited with code {code} within {}s: {}",
+                        style.executor_name(),
+                        EARLY_EXIT_WATCH.as_secs(),
+                        log_tail(&log_path)
+                    ),
+                    None => format!("{error:#}"),
+                };
+                stop_executor(child.as_mut(), &launch_id);
+                integrity_check.verify_and_log(&launch_id).await;
+                return fail(&launch_dir, message);
+            }
         }
     }
 
@@ -2907,6 +3005,39 @@ async fn start_launch(
         integrity_check,
     ));
     Ok((StatusCode::CREATED, Json(launch)))
+}
+
+/// How often the launch re-scans for the box process under the executor.
+const BOX_SID_SCAN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The running box's AppContainer SID: the first AppContainer descendant of
+/// the executor, scanned for within the early-exit watch.
+async fn wait_for_box_sid(
+    host: &Arc<dyn LaunchHost>,
+    launch_id: &str,
+    executor_pid: u32,
+    executor_start_time: u64,
+) -> anyhow::Result<String> {
+    let deadline = tokio::time::Instant::now() + EARLY_EXIT_WATCH;
+    loop {
+        let scan = host.clone();
+        match tokio::task::spawn_blocking(move || scan.box_sid(executor_pid, executor_start_time))
+            .await
+            .context("join the box process scan")?
+        {
+            Ok(Some(sid)) => return Ok(sid),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(launch_id, error = %format!("{error:#}"), "box process scan failed; retrying");
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "no AppContainer box process found under the executor (pid {executor_pid})"
+            );
+        }
+        tokio::time::sleep(BOX_SID_SCAN_INTERVAL).await;
+    }
 }
 
 /// The launch host's clock, for the ssh accept loops' session checks.

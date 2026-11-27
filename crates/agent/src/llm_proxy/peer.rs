@@ -3,8 +3,8 @@
 //! connection's owning process, the TCP table rows).
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// What a launch listener demands of the connections it accepts, besides the
 /// requests' own pairing.
@@ -39,7 +39,8 @@ pub(crate) struct BoxIdentity {
     pub(crate) lookup: Arc<dyn PeerLookup>,
     /// How long after the listener opened a connection waits for the SID.
     pub(crate) watch: Duration,
-    sid: Mutex<Option<String>>,
+    opened: Instant,
+    sid: tokio::sync::watch::Sender<Option<String>>,
 }
 
 impl BoxIdentity {
@@ -48,24 +49,43 @@ impl BoxIdentity {
         Self {
             lookup,
             watch,
-            sid: Mutex::new(None),
+            opened: Instant::now(),
+            sid: tokio::sync::watch::Sender::new(None),
         }
     }
 
     /// Records the box's AppContainer SID.
     pub(crate) fn set_sid(&self, sid: String) {
-        *self
-            .sid
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sid);
+        self.sid.send_replace(Some(sid));
     }
 
     /// The box's SID, when it is known.
     pub(crate) fn sid(&self) -> Option<String> {
-        self.sid
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.sid.borrow().clone()
+    }
+
+    /// The box's SID, once it is known; `None` when the watch time has
+    /// passed without it.
+    pub(crate) async fn wait_for_sid(&self) -> Option<String> {
+        let mut sid = self.sid.subscribe();
+        let deadline = tokio::time::Instant::from_std(self.opened + self.watch);
+        tokio::time::timeout_at(deadline, sid.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()?
             .clone()
+    }
+
+    /// Whether the connection from `peer` to the listener at `local` is
+    /// owned by a process of this box. Blocking: it reads the TCP table and
+    /// a process token.
+    pub(crate) fn owns(&self, sid: &str, peer: SocketAddr, local: SocketAddr) -> bool {
+        // Pid 0 owns the rows of closed connections (`TIME_WAIT`).
+        self.lookup
+            .owner_pid(peer, local)
+            .filter(|pid| *pid != 0)
+            .and_then(|pid| self.lookup.app_container_sid(pid))
+            .is_some_and(|found| found == sid)
     }
 }
 
@@ -82,6 +102,7 @@ impl std::fmt::Debug for BoxIdentity {
 /// addresses are the network-order bytes read as the machine's `u32`, the
 /// ports carry their network-order bytes in the low 16 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct TcpRow {
     pub local_addr: u32,
     pub local_port: u32,
@@ -92,8 +113,57 @@ pub(crate) struct TcpRow {
 
 /// The owning pid of the row whose local endpoint is `peer` and whose remote
 /// endpoint is `local`.
-// STUB (PR 11 tests first)
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn tcp_owner_pid(rows: &[TcpRow], peer: SocketAddr, local: SocketAddr) -> Option<u32> {
-    let _ = (rows, peer, local);
-    None
+    let (SocketAddr::V4(peer), SocketAddr::V4(local)) = (peer, local) else {
+        return None;
+    };
+    let address = |ip: std::net::Ipv4Addr| u32::from_ne_bytes(ip.octets());
+    let port = |port: u16| u32::from(port.to_be());
+    rows.iter()
+        .find(|row| {
+            row.local_addr == address(*peer.ip())
+                && row.local_port & 0xffff == port(peer.port())
+                && row.remote_addr == address(*local.ip())
+                && row.remote_port & 0xffff == port(local.port())
+        })
+        .map(|row| row.owning_pid)
+}
+
+/// The lookup of this system: the TCP table and process tokens on Windows.
+/// Elsewhere there is no such box, and it finds no owner.
+pub(crate) fn system_lookup() -> Arc<dyn PeerLookup> {
+    Arc::new(SystemLookup)
+}
+
+struct SystemLookup;
+
+impl PeerLookup for SystemLookup {
+    #[cfg(windows)]
+    fn owner_pid(&self, peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+        match crate::launch::host::windows::tcp_table() {
+            Ok(rows) => tcp_owner_pid(&rows, peer, local),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "reading the TCP table failed");
+                None
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn owner_pid(&self, _peer: SocketAddr, _local: SocketAddr) -> Option<u32> {
+        None
+    }
+
+    #[cfg(windows)]
+    fn app_container_sid(&self, pid: u32) -> Option<String> {
+        crate::launch::host::windows::app_container_sid(pid)
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(not(windows))]
+    fn app_container_sid(&self, _pid: u32) -> Option<String> {
+        None
+    }
 }

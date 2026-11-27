@@ -109,8 +109,18 @@ impl MxcEngine {
                     host_loopback: "allow".into(),
                 },
             },
-            // STUB (PR 11 tests first): no proxy yet under `gateway`.
-            runtime_config: None,
+            // Under `gateway` the launch's listener is the box's one way
+            // out: the executor admits that one loopback address and port
+            // and nothing else, and sets the box's proxy variables to it.
+            // The address must be the literal `127.0.0.1`.
+            runtime_config: match (plan.egress, plan.host_proxy) {
+                (agentdesktop_core::config::ContainmentEgress::Gateway, Some(relay)) => {
+                    Some(MxcRuntimeConfig {
+                        network_proxy: format!("http://{relay}"),
+                    })
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -198,30 +208,43 @@ impl MxcEngine {
 /// it gives one (a missing `slirp4netns`, or user namespaces the host refuses).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn bubblewrap_ready(available_backends: &[u8]) -> Result<(), String> {
+    backend_enforces_proxy(available_backends, "bubblewrap", "proxyEnforcement")
+}
+
+/// Reads the executor's `--available-backends` answer: `Ok` when `backend`
+/// is there and reports `capability`; otherwise the reason, the backend's
+/// own warnings when it gives some.
+pub(crate) fn backend_enforces_proxy(
+    available_backends: &[u8],
+    backend: &str,
+    capability: &str,
+) -> Result<(), String> {
     let backends: serde_json::Value = serde_json::from_slice(available_backends)
         .map_err(|error| format!("the executor's backend report is not JSON: {error}"))?;
-    let Some(bubblewrap) = backends
+    let Some(found) = backends
         .as_array()
         .into_iter()
         .flatten()
-        .find(|backend| backend["backend"] == "bubblewrap")
+        .find(|entry| entry["backend"] == backend)
     else {
-        return Err("the executor reports no bubblewrap backend on this host".to_owned());
+        return Err(format!(
+            "the executor reports no {backend} backend on this host"
+        ));
     };
-    let enforces = bubblewrap["capabilities"]
+    let enforces = found["capabilities"]
         .as_array()
-        .is_some_and(|capabilities| capabilities.iter().any(|c| c == "proxyEnforcement"));
+        .is_some_and(|capabilities| capabilities.iter().any(|c| c == capability));
     if enforces {
         return Ok(());
     }
-    let warnings: Vec<&str> = bubblewrap["warnings"]
+    let warnings: Vec<&str> = found["warnings"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
         .collect();
     Err(if warnings.is_empty() {
-        "the bubblewrap backend cannot confine a box to the relay on this host".to_owned()
+        format!("the {backend} backend cannot confine a box to the relay on this host")
     } else {
         warnings.join("; ")
     })
