@@ -814,8 +814,13 @@ one; set the key explicitly if a rollback is possible.
 **Launches in WSL.** With `daemon.containment.wsl.executor` set on the
 Windows daemon, a harness started in a WSL2 distro runs in the Linux box
 there, with this daemon holding the session, the relay and the credential.
-See [docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md) for what the
-distro needs and what is not provided yet.
+The box reaches the relay through a forwarder in the distro and one channel
+over the Windows client's stdio and a per-launch named pipe, in NAT and
+mirrored networking alike; no port is opened on Windows. The Linux build in
+the distro and the Windows installation are updated together: until both
+speak the channel, WSL launches are refused with a message naming the side to
+update. See [docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md) for
+what the distro needs and what is not provided yet.
 
 **Egress through a gateway.** With `daemon.containment.egress: gateway`
 and `egressProxy.url` the box still has no direct outbound network. A boxed
@@ -900,7 +905,8 @@ On Windows, `gateway` changes the box's network for native launches:
 - Under `deny` and `allow` nothing changes: the box uses the daemon listener
   and reaches every loopback listener of the machine.
 
-WSL launches under `gateway` go through a forwarder in the helper, see
+WSL launches reach the relay through a forwarder in the helper and the
+launch's channel, under every policy, see
 [docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md).
 
 Under `deny` the box reaches the model through the local LLM proxy and git

@@ -10,35 +10,47 @@ credential.
 
 ```
 WSL distro (your shell)                      Windows
----------------------------------------      ---------------------------------------
+-----------------------------------------    ----------------------------------------
 launcher `claude` -> helper                  agentdesktop daemon (user mode)
                      agentdesktop wsl-run      session, pairing, policy, credential
-                       |  through interop      relay listener for this launch
-                       +-> agentdesktop.exe -> on 127.0.0.1
-                       |   wsl-launch
+                       |                       relay for this launch (no port)
+                       | channel on the          ^
+                       | client's stdio          | \\.\pipe\agentdesktop-wsl-<launchId>
+                       | (interop)               |
+                       +---------------------> agentdesktop.exe wsl-launch
                        +-> lxc-exec (MXC bubblewrap) on your terminal
-                           box -> relay only
+                           box -> 10.0.2.2:<port> -> the helper's forwarder
 ```
 
 1. The launcher (`claude`, `opencode`, `copilot`) starts the helper,
    `agentdesktop wsl-run`, which is the Linux build of agentdesktop. It runs
    for this one launch, as you, on your terminal.
-2. The helper starts the Windows agentdesktop client through WSL interop. The
-   client asks the daemon for the launch. The daemon checks the policy,
-   obtains the gateway credential (signing you in on Windows if needed),
-   registers a session, opens a relay listener for this launch on Windows
-   loopback, and answers with the session pairing and the relay address.
-3. The helper builds the box in the distro, exactly as a Linux daemon would,
-   and runs the MXC executor on your terminal. The box reaches the relay and
-   nothing else.
-4. The Windows client stays for as long as the launch runs and holds a
-   request open to the daemon. If the daemon stops, the client exits and the
-   helper stops the box. If the helper or the client dies, the daemon ends the
+2. The helper binds its forwarder on the distro's `127.0.0.1` and starts the
+   Windows agentdesktop client through WSL interop
+   (`wsl-launch --box-port <port> --channel 1`). The client asks the daemon
+   for the launch. The daemon checks the policy, obtains the gateway
+   credential (signing you in on Windows if needed), registers a session,
+   opens the launch's relay and creates a named pipe for this launch, then
+   answers with the session pairing.
+3. The client opens the launch's pipe and only then prints the grant to the
+   helper. From then on it passes bytes between its stdin and stdout and the
+   pipe, and nothing else. On these bytes the helper and the daemon speak one
+   channel: the box's connections, the launch's reports (start and end), and
+   the daemon's word when it ends the launch.
+4. The helper waits for the daemon to answer on the channel (at most 5
+   seconds), builds the box in the distro, exactly as a Linux daemon would,
+   and runs the MXC executor on your terminal. The box reaches the forwarder
+   and nothing else; each of its connections goes over the channel to the
+   relay.
+5. When the program ends, the helper reports the end and closes the channel.
+   If the daemon stops or the session ends, the channel ends and the helper
+   stops the box. If the helper or the client dies, the daemon ends the
    launch and revokes its session.
 
 A launch in a distro ends with its session. When the session is revoked, or
 expires after its idle time without a request (8 hours by default), the
-daemon ends the launch and the helper stops the box. A signal to the helper
+daemon ends the channel and the helper stops the box, saying "the launch's
+session was revoked on Windows". A signal to the helper
 (the terminal closing, `kill`) asks the program to end and stops the box 5
 seconds later.
 
@@ -67,15 +79,8 @@ On Windows:
 
   `wsl.executor` is the path of `lxc-exec` inside the distros; it is one path
   for every distro on the machine.
-- WSL2 with mirrored networking, in `%USERPROFILE%\.wslconfig`:
-
-  ```ini
-  [wsl2]
-  networkingMode=mirrored
-  ```
-
-  The box reaches the relay on Windows loopback; in the default NAT mode it
-  cannot, and a launch fails when the program first asks for the model.
+- WSL2, in either networking mode (NAT, the default, or mirrored): the box
+  does not reach Windows over the network, so the mode does not matter.
 
 In each distro:
 
@@ -90,6 +95,8 @@ In each distro:
   on its default endpoint; for a daemon that listens elsewhere, the helper
   takes `--windows-socket <endpoint>` next to `--windows-client`.
 - The harness itself, installed in the distro.
+- The launcher runs as your user in the distro. The helper refuses to run as
+  root ("run the launcher as your distro user, not as root").
 
 Which program a launch runs:
 
@@ -114,40 +121,70 @@ caller of the helper names. What the policy does guarantee is on the Windows
 side: no credential in the distro, and nothing through the relay that the
 session does not give.
 
-Update the Linux build in the distro together with the Windows installation.
-A launcher from this version needs a helper that knows `--launcher` and
+Update the Linux build in the distro together with the Windows installation
+(and restart the daemon after it). The helper, the client and the daemon
+speak channel 1; until all three do, WSL launches are refused before any box
+is built, and native launches are not affected:
+
+- An older helper (no `--channel`): the daemon answers `409 this launch needs
+  agentdesktop with channel 1 in the distro and on Windows; update
+  agentdesktop in the distro`, and the helper prints it.
+- An older Windows installation: its client rejects `--channel` and exits;
+  the helper prints "the Windows agentdesktop is older than this helper;
+  update agentdesktop on Windows".
+- A daemon that was not restarted after the update: it grants without a
+  channel, and the client prints "the Windows agentdesktop daemon is older
+  than this client; restart it after the update" without opening a pipe.
+
+A launcher from this version also needs a helper that knows `--launcher` and
 `--executable`; an older helper ignores `managedOnly` and searches `PATH`.
 
-## Outbound requests through a gateway
+## The channel
 
-With `daemon.containment.egress: gateway` on the Windows daemon (and its
-`egressProxy`, see the README), a WSL box's outbound requests go through the
-agentgateway egress listener, as on Linux:
+- The daemon creates `\\.\pipe\agentdesktop-wsl-<launchId>` before it
+  answers the launch: the first and only instance of that name, for local
+  clients, owned by your user with access for your user and SYSTEM. If the
+  name exists already the launch is refused (`500 the launch's channel pipe
+  exists already`) and its session revoked. It admits only the client
+  process the grant went to (by process id); any other process that
+  connects is disconnected and logged, and the pipe waits for the client
+  again. A client that does not connect within 10 seconds ends the launch.
+  The pipe goes when the launch ends.
+- The client tries a busy pipe again for up to 5 seconds; a pipe that does
+  not exist or is not accessible fails at once. If it cannot open the pipe it
+  prints an error instead of the grant and nothing is built.
+- Every connection of the box is one stream of the channel, with its own
+  flow control (128 KiB in flight each way), so a stream whose reader stops
+  holds up only itself. The daemon admits at most 192 streams per launch;
+  the relay's limits on tunnels apply as for other launches.
+- The helper reports the start and the end of the launch on the channel. The
+  end carries the exit code, the integrity result and as many of the changed
+  paths as fit one frame (16 KiB), with their total.
+- A broken rule of the channel (a malformed frame, data past its flow
+  control) ends the channel; the daemon logs the rule, the helper stops the
+  box and says "the channel to the Windows agentdesktop daemon failed".
+
+## The forwarder and outbound requests
+
+The box's proxy, base URL and gitconfig name the forwarder, under `deny`
+and `gateway` alike:
 
 ```
 box -> 10.0.2.2:<forwarder port> -> distro 127.0.0.1:<forwarder port> (helper)
-    -> Windows 127.0.0.1:<relay port> -> egress listener -> destination
+    -> channel stream -> the launch's relay on Windows -> model, git, egress
 ```
 
-- Before it asks for the launch, the helper binds a forwarder on the distro's
-  `127.0.0.1` and passes its port to the Windows client
-  (`wsl-launch --box-port <port>`), which passes it to the daemon. The box's
-  proxy, base URL and gitconfig name the forwarder, not the Windows port.
 - The forwarder takes connections only from sockets of the helper's uid (read
-  from `/proc/net/tcp`); others are closed. For each one it dials the
-  Windows relay port and sends `AGENTDESKTOP-WSL/1 <pairing>` as the first
-  line. The relay port checks that line against the launch's session (it
-  closes a connection without it, with a wrong pairing, or without it within
-  5 seconds), answers `OK`, and only then does the forwarder pass the box's
-  bytes on. It holds at most 160 connections. After a refused dial it dials
-  no more: the daemon is gone and the port may be someone else's.
-- The forwarder runs for as long as the helper; its connections end when the
-  Windows side closes them, which it does when the session ends.
-- Under `deny` the forwarder is not used and nothing changes.
-- An older helper does not send the port: the daemon refuses the launch under
-  `gateway` with `409 egress: gateway needs the WSL helper of this version`.
-  A helper of this version with an older Windows client fails with the
-  client's "unexpected argument" error before any box starts.
+  from `/proc/net/tcp`); others are closed before anything is sent on. A
+  connection from Windows to the forwarder's port, which reaches it in both
+  networking modes, has no such socket (mirrored) or one of uid 0 (NAT), and
+  is closed. It holds at most 160 connections.
+- Each admitted connection opens a stream on the channel; bytes pass both
+  ways, and a half-close passes as such. When the stream or the channel ends,
+  the connection is closed.
+- With `daemon.containment.egress: gateway` on the Windows daemon (and its
+  `egressProxy`, see the README), the relay sends a WSL box's outbound
+  requests to the agentgateway egress listener, as on Linux.
 
 Limits:
 
@@ -157,8 +194,8 @@ Limits:
   attribution, not the gateway credential, and the distro has direct network
   outside the box anyway. Whether other distros share the network namespace
   of this one, and so reach the forwarder as the same uid, is not verified.
-- The pairing crosses Windows loopback in clear, as every model request's
-  pairing does.
+- The uid check depends on how WSL presents a connection from Windows in NAT
+  mode (a socket of uid 0); this was observed on WSL 3.0.5.0.
 - Programs in the box that ignore `HTTP_PROXY` and `HTTPS_PROXY` (Node.js
   `fetch` without `NODE_USE_ENV_PROXY=1`) cannot reach the network.
 
@@ -175,14 +212,16 @@ Limits:
 
 ## Limits
 
-- The relay listener of a launch is on Windows loopback and can be reached
-  from Windows and from every WSL distro of the machine. Under `deny` every
-  request it serves needs the session pairing; under `gateway` every
-  connection does. The pairing exists in the launch's own files (owner-only)
+- A launch opens no port on Windows. Its relay is reached only through the
+  channel, which only the launch's client process can open. Under `deny`
+  every request the relay serves needs the session pairing; under `gateway`
+  a `CONNECT` without it is sent to the egress listener, as the box's own
+  requests are. The pairing exists in the launch's own files (owner-only)
   and in the box.
 - The helper runs as you and reports the exit code, the integrity result and
   the managed-settings state of the launch to the daemon itself. Someone who
   replaces the helper in their own distro gets a session, not a credential.
   This is the same position a user-mode Linux daemon is in.
-- A box that is running when the daemon stops is stopped; it is not picked up
+- A box that is running when the daemon stops is stopped (the helper says
+  "the Windows agentdesktop daemon ended the launch"); it is not picked up
   again by the next daemon.
