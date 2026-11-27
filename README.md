@@ -871,7 +871,7 @@ On Windows, `gateway` changes the box's network for native launches:
   Windows TCP table) carries this launch's AppContainer SID, which the daemon
   reads from the running box. Other processes, other users and other boxes
   are closed without a response. A connection that arrives before the SID is
-  known waits for it, up to 3 seconds after the port opened. A launch whose
+  known waits for it, up to 3 seconds after the box started. A launch whose
   box process does not appear within 3 seconds fails.
 - Limits: a same-user process that injects into the box, or starts a process
   with the box's SID, acts as the box (it gains attribution, not reach). An

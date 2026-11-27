@@ -37,9 +37,10 @@ pub(crate) trait PeerLookup: Send + Sync {
 /// SID is set once the box runs, the lookup answers for each connection.
 pub(crate) struct BoxIdentity {
     pub(crate) lookup: Arc<dyn PeerLookup>,
-    /// How long after the listener opened a connection waits for the SID.
+    /// How long after the listener opened (or the box started) a connection
+    /// waits for the SID.
     pub(crate) watch: Duration,
-    opened: Instant,
+    opened: std::sync::Mutex<Instant>,
     sid: tokio::sync::watch::Sender<Option<String>>,
 }
 
@@ -49,9 +50,18 @@ impl BoxIdentity {
         Self {
             lookup,
             watch,
-            opened: Instant::now(),
+            opened: std::sync::Mutex::new(Instant::now()),
             sid: tokio::sync::watch::Sender::new(None),
         }
+    }
+
+    /// Restarts the watch: the box has just been started, and the launch
+    /// scans for its SID from now on.
+    pub(crate) fn box_started(&self) {
+        *self
+            .opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
     }
 
     /// Records the box's AppContainer SID.
@@ -68,7 +78,11 @@ impl BoxIdentity {
     /// passed without it.
     pub(crate) async fn wait_for_sid(&self) -> Option<String> {
         let mut sid = self.sid.subscribe();
-        let deadline = tokio::time::Instant::from_std(self.opened + self.watch);
+        let opened = *self
+            .opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = tokio::time::Instant::from_std(opened + self.watch);
         tokio::time::timeout_at(deadline, sid.wait_for(Option::is_some))
             .await
             .ok()?

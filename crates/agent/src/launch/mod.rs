@@ -2825,6 +2825,11 @@ async fn start_launch(
         }
     };
     let started_at = host.now();
+    // Connections that come before the box's SID is known wait for the scan
+    // below, which runs from now; preparing the launch does not count.
+    if let Some(identity) = &box_identity {
+        identity.box_started();
+    }
     // The pid file is the sweep's only way to tell a live box from a stale
     // directory; without it the launch is not started.
     if let Err(error) = std::fs::write(
