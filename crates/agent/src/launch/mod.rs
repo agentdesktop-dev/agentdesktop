@@ -1180,15 +1180,21 @@ struct IntegrityCheck {
 /// more: something appeared at a denied path that did not exist at launch,
 /// and it is an empty directory or an empty file. Anything with content at
 /// such a path is a change.
-fn is_placeholder(placeholders: &[PathBuf], path: &Path, change: &integrity::Change) -> bool {
+fn is_placeholder(
+    fs: &dyn integrity::IntegrityFs,
+    placeholders: &[PathBuf],
+    path: &Path,
+    change: &integrity::Change,
+) -> bool {
     if change.kind != integrity::ChangeKind::Appeared || !placeholders.iter().any(|p| p == path) {
         return false;
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path)
-            .map(|mut entries| entries.next().is_none())
+    match fs.metadata(path) {
+        Ok(integrity::EntryKind::Folder) => fs
+            .read_dir_names(path)
+            .map(|names| names.is_empty())
             .unwrap_or(false),
-        Ok(metadata) if metadata.is_file() => metadata.len() == 0,
+        Ok(integrity::EntryKind::File { len }) => len == 0,
         _ => false,
     }
 }
@@ -1213,7 +1219,7 @@ impl IntegrityCheck {
         };
         let mut any = false;
         for (path, change) in result.changed {
-            if is_placeholder(&self.placeholders, &path, &change) {
+            if is_placeholder(self.fs.as_ref(), &self.placeholders, &path, &change) {
                 continue;
             }
             any = true;
@@ -2271,8 +2277,9 @@ async fn start_launch(
         let registry = state.registry.clone();
         let launch_id_clone = launch_id.clone();
         let placeholders = integrity_check.placeholders.clone();
+        let placeholder_fs = integrity_check.fs.clone();
         let on_drift = Arc::new(move |path: PathBuf, change: integrity::Change| {
-            if is_placeholder(&placeholders, &path, &change) {
+            if is_placeholder(placeholder_fs.as_ref(), &placeholders, &path, &change) {
                 return;
             }
             let before_sha256 = format_sha256(&change.before);

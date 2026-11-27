@@ -688,11 +688,13 @@ fn an_empty_placeholder_at_a_recorded_path_is_not_a_change() {
     ];
 
     assert!(is_placeholder(
+        &integrity::RealIntegrityFs,
         &recorded,
         &empty_dir,
         &appeared(ChangeKind::Appeared)
     ));
     assert!(is_placeholder(
+        &integrity::RealIntegrityFs,
         &recorded,
         &empty_file,
         &appeared(ChangeKind::Appeared)
@@ -700,26 +702,31 @@ fn an_empty_placeholder_at_a_recorded_path_is_not_a_change() {
     // Content at a recorded path, a path that was not recorded, and any
     // other kind of change are changes.
     assert!(!is_placeholder(
+        &integrity::RealIntegrityFs,
         &recorded,
         &full_dir,
         &appeared(ChangeKind::Appeared)
     ));
     assert!(!is_placeholder(
+        &integrity::RealIntegrityFs,
         &recorded,
         &written,
         &appeared(ChangeKind::Appeared)
     ));
     assert!(!is_placeholder(
+        &integrity::RealIntegrityFs,
         &recorded,
         &unrecorded,
         &appeared(ChangeKind::Appeared)
     ));
     assert!(!is_placeholder(
+        &integrity::RealIntegrityFs,
         &recorded,
         &empty_dir,
         &appeared(ChangeKind::Modified)
     ));
     assert!(!is_placeholder(
+        &integrity::RealIntegrityFs,
         &[],
         &empty_dir,
         &appeared(ChangeKind::Appeared)
