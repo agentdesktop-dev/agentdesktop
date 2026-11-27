@@ -113,6 +113,9 @@ pub(crate) struct HelperEnv {
     /// The launcher's own path (`--launcher`), so that a `PATH` search
     /// does not find the launcher again.
     pub launcher: Option<PathBuf>,
+    /// The effective uid. A launch as root is refused: in NAT mode a
+    /// connection from Windows has a socket of uid 0.
+    pub euid: u32,
 }
 
 #[cfg(target_os = "linux")]
@@ -151,8 +154,76 @@ impl HelperEnv {
             home,
             launcher_executable: None,
             launcher: None,
+            // SAFETY: geteuid has no preconditions.
+            euid: unsafe { libc::geteuid() },
         })
     }
+}
+
+/// How long the helper waits for the daemon's `HELLO` before it gives up
+/// without building a box.
+#[cfg(target_os = "linux")]
+pub(crate) const DAEMON_HELLO_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(5)
+};
+
+/// The `REPORT` of the end of a launch, cut to one frame: as many of the
+/// changed paths (each cut to 1024 bytes) as fit, and `driftPathsTotal`.
+// STUB (tests first): all paths, no total, no cut.
+#[cfg(target_os = "linux")]
+pub(crate) fn ended_report(exit_code: Option<i32>, drift: &[String]) -> serde_json::Value {
+    serde_json::json!({"ended": {
+        "exitCode": exit_code,
+        "integrityDrift": !drift.is_empty(),
+        "driftPaths": drift,
+    }})
+}
+
+/// What the helper prints when the client ends without a grant: the client's
+/// exit status tells an old client (its argument parser rejects `--channel`
+/// and it exits 2) from one that failed.
+// STUB (tests first)
+#[cfg(target_os = "linux")]
+pub(crate) fn no_grant_message(_client_exit: Option<i32>) -> String {
+    "the Windows agentdesktop client did not answer with a launch".to_owned()
+}
+
+/// The one line the helper prints on stderr when the channel ended the
+/// launch instead of the box.
+// STUB (tests first)
+#[cfg(target_os = "linux")]
+pub(crate) fn channel_end_line(_ending: &crate::channel::Ending) -> String {
+    String::new()
+}
+
+/// What the forwarder in the helper needs to serve a launch's box over the
+/// channel.
+#[cfg(target_os = "linux")]
+pub(crate) struct ChannelForwarderSpec {
+    /// The uid whose connections are forwarded: the helper's own.
+    pub uid: u32,
+    /// As [`ForwarderSpec::peer_uid`].
+    #[allow(clippy::type_complexity)]
+    pub peer_uid: std::sync::Arc<
+        dyn Fn(std::net::SocketAddr, std::net::SocketAddr) -> Option<u32> + Send + Sync,
+    >,
+    /// The channel to the daemon.
+    pub mux: std::sync::Arc<crate::channel::Mux>,
+}
+
+/// Serves the box's connections on `listener` over the channel: each one
+/// opens a `relay` stream, bytes pass both ways with half-close, no preface.
+/// A peer of another uid, or without a row, is closed; at most
+/// [`FORWARDER_MAX_CONNECTIONS`] are held. Runs until it is dropped.
+// STUB (tests first): serves nothing.
+#[cfg(target_os = "linux")]
+pub(crate) async fn forward_channel(
+    _listener: tokio::net::TcpListener,
+    _spec: ChannelForwarderSpec,
+) {
+    std::future::pending::<()>().await;
 }
 
 /// The most connections the forwarder holds: 128 tunnels plus model and git
@@ -288,8 +359,14 @@ fn start_forwarding(
     grant: &WslLaunchGrant,
 ) -> (Option<std::net::SocketAddr>, Option<AbortOnDrop>) {
     let address = forwarder.local_addr();
-    match (grant.relay.parse(), address) {
-        (Ok(windows), Ok(address))
+    match (
+        grant
+            .relay
+            .as_deref()
+            .and_then(|relay| relay.parse::<std::net::SocketAddr>().ok()),
+        address,
+    ) {
+        (Some(windows), Ok(address))
             if grant.egress == agentdesktop_core::config::ContainmentEgress::Gateway =>
         {
             let forwarding = AbortOnDrop(tokio::spawn(forward(
@@ -846,8 +923,9 @@ fn prepare_box(
         Some(forwarder) => forwarder,
         None => grant
             .relay
-            .parse()
-            .map_err(|_| "the launch names no relay address".to_owned())?,
+            .as_deref()
+            .and_then(|relay| relay.parse().ok())
+            .ok_or_else(|| "the launch names no relay address".to_owned())?,
     };
     let engine = super::engine::mxc::MxcEngine;
     let box_relay = engine.box_relay(PathStyle::Posix, relay);
@@ -981,7 +1059,7 @@ mod tests {
         assert_eq!(grant.launch_id, "0123456789abcdef");
         assert_eq!(grant.session_id, "fedcba9876543210");
         assert_eq!(grant.pairing, "pairing-secret");
-        assert_eq!(grant.relay, "127.0.0.1:45123");
+        assert_eq!(grant.relay.as_deref(), Some("127.0.0.1:45123"));
         assert_eq!(grant.egress, ContainmentEgress::Deny);
         assert_eq!(grant.git_allow, vec!["https://git.example.com/team/"]);
         assert_eq!(grant.model.as_deref(), Some("claude-sonnet"));
@@ -1174,6 +1252,7 @@ mod run_tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(changes.as_object().unwrap().clone());
+            std::fs::write(lab.path("grant.json"), grant.to_string()).unwrap();
             lab.script(
                 "client",
                 &format!(
@@ -1207,6 +1286,7 @@ mod run_tests {
                 path_dirs: vec![self.path("bin")],
                 launcher_executable: None,
                 launcher: None,
+                euid: 1000,
             }
         }
 
@@ -1569,6 +1649,546 @@ mod run_tests {
             "http://127.0.0.1:9"
         );
         assert!(read("box_env").contains("http://10.0.2.2:9/sandbox"));
+    }
+
+    // --- Over the channel.
+
+    use crate::channel::wire::{self, Got};
+    use std::io::{Read, Write as _};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// The daemon's end of a launch, played by the test: the client
+    /// stand-in connects its stdio to two fifos, the test reads and writes
+    /// frames on the other ends.
+    struct FakeDaemon {
+        to_helper: Option<std::fs::File>,
+        from_helper: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        pending: Vec<u8>,
+    }
+
+    fn mkfifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    impl Lab {
+        /// A lab whose client stand-in prints `first` (a grant line, and
+        /// maybe more) and then joins its stdio to the fifos of the
+        /// returned daemon. `changes` replace fields of the grant.
+        fn channel(box_script: &str, changes: serde_json::Value) -> (Arc<Lab>, FakeDaemon) {
+            Self::channel_with(box_script, changes, None)
+        }
+
+        /// `channel`, with bytes the client prints right after the grant
+        /// line in the same write.
+        fn channel_with(
+            box_script: &str,
+            changes: serde_json::Value,
+            after_grant: Option<Vec<u8>>,
+        ) -> (Arc<Lab>, FakeDaemon) {
+            let mut changes = changes.as_object().cloned().unwrap_or_default();
+            changes.insert("channel".into(), 1.into());
+            changes.insert("relay".into(), serde_json::Value::Null);
+            let lab = Self::with_grant(box_script, "", serde_json::Value::Object(changes));
+            let (to, from) = (lab.path("to-helper"), lab.path("from-helper"));
+            mkfifo(&to);
+            mkfifo(&from);
+            let grant = std::fs::read_to_string(lab.path("grant.json")).unwrap();
+            let first = lab.path("first.bin");
+            let mut bytes = format!("{grant}\n").into_bytes();
+            bytes.extend(after_grant.unwrap_or_default());
+            std::fs::write(&first, bytes).unwrap();
+            lab.script(
+                "client",
+                &format!(
+                    "touch '{started}'\nprintf '%s\\n' \"$@\" > '{args}'\ncat '{first}'\nexec 3<&0\n( cat <&3 > '{from}'; touch '{closed}' ) &\ninput=$!\ncat '{to}' &\noutput=$!\nwhile kill -0 $input 2>/dev/null && kill -0 $output 2>/dev/null; do sleep 0.05; done\nkill $input $output 2>/dev/null\nexit 0",
+                    started = lab.path("client-started").display(),
+                    args = lab.path("client-args").display(),
+                    first = first.display(),
+                    from = from.display(),
+                    to = to.display(),
+                    closed = lab.path("stdin-closed").display(),
+                ),
+            );
+            let open = |path: &std::path::Path| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+            };
+            let to_helper = open(&to);
+            let mut reading = open(&from);
+            let (tx, from_helper) = tokio::sync::mpsc::unbounded_channel();
+            std::thread::spawn(move || {
+                let mut buffer = vec![0u8; 65536];
+                while let Ok(n) = reading.read(&mut buffer) {
+                    if n == 0 || tx.send(buffer[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            (
+                Arc::new(lab),
+                FakeDaemon {
+                    to_helper: Some(to_helper),
+                    from_helper,
+                    pending: Vec::new(),
+                },
+            )
+        }
+    }
+
+    impl FakeDaemon {
+        fn send(&mut self, bytes: &[u8]) {
+            let file = self.to_helper.as_mut().expect("the daemon's end is open");
+            file.write_all(bytes).unwrap();
+            file.flush().unwrap();
+        }
+
+        /// Closes the daemon's end: the client's stdout ends.
+        fn close(&mut self) {
+            self.to_helper = None;
+        }
+
+        /// The next frame the helper sent.
+        async fn frame(&mut self, within: Duration) -> Option<Got> {
+            let end = tokio::time::Instant::now() + within;
+            loop {
+                if self.pending.len() >= 10 {
+                    let length = u32::from_be_bytes(self.pending[..4].try_into().unwrap()) as usize;
+                    if self.pending.len() >= 10 + length {
+                        let frame: Vec<u8> = self.pending.drain(..10 + length).collect();
+                        return Some(Got {
+                            frame_type: frame[4],
+                            stream: u32::from_be_bytes(frame[6..10].try_into().unwrap()),
+                            payload: frame[10..].to_vec(),
+                        });
+                    }
+                }
+                let left = end.saturating_duration_since(tokio::time::Instant::now());
+                let chunk = tokio::time::timeout(left, self.from_helper.recv())
+                    .await
+                    .ok()??;
+                self.pending.extend(chunk);
+            }
+        }
+
+        /// Frames until `wanted`, which is included.
+        async fn until(
+            &mut self,
+            within: Duration,
+            mut wanted: impl FnMut(&Got) -> bool,
+        ) -> Option<Vec<Got>> {
+            let end = tokio::time::Instant::now() + within;
+            let mut seen = Vec::new();
+            loop {
+                let left = end.saturating_duration_since(tokio::time::Instant::now());
+                let got = self.frame(left).await?;
+                let done = wanted(&got);
+                seen.push(got);
+                if done {
+                    return Some(seen);
+                }
+            }
+        }
+
+        /// The daemon's `HELLO`, and the helper's read back.
+        async fn handshake(&mut self) -> Got {
+            self.send(&wire::hello_daemon());
+            self.frame(5 * SECOND).await.expect("the helper's HELLO")
+        }
+
+        /// Everything up to the report that has `key`.
+        async fn report(&mut self, key: &str) -> Vec<Got> {
+            self.until(10 * SECOND, |got| {
+                got.frame_type == 6 && got.json().get(key).is_some()
+            })
+            .await
+            .unwrap_or_else(|| panic!("no {key} report"))
+        }
+    }
+
+    fn running(lab: &Arc<Lab>) -> tokio::task::JoinHandle<i32> {
+        let lab = lab.clone();
+        tokio::spawn(async move { lab.run("").await })
+    }
+
+    async fn finished(task: tokio::task::JoinHandle<i32>, seconds: u64) -> i32 {
+        tokio::time::timeout(Duration::from_secs(seconds), task)
+            .await
+            .expect("the helper did not end")
+            .unwrap()
+    }
+
+    /// The test support itself: what the helper writes to the client's
+    /// stdin comes out at the daemon's end, and the reverse.
+    #[tokio::test]
+    async fn the_client_stand_in_joins_the_helpers_stdio_to_the_daemons_end() {
+        use std::process::{Command, Stdio};
+        let (lab, mut daemon) = Lab::channel("exit 0", serde_json::json!({}));
+        let mut client = Command::new(lab.path("client"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = client.stdout.take().unwrap();
+        let mut stdin = client.stdin.take().unwrap();
+
+        stdin.write_all(&wire::hello_helper()).unwrap();
+        stdin.flush().unwrap();
+        let hello = daemon
+            .frame(5 * SECOND)
+            .await
+            .expect("a frame at the daemon");
+        assert_eq!(hello.frame_type, 0);
+
+        daemon.send(&wire::hello_daemon());
+        let grant_line_and_hello = tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0u8; 4096];
+            let mut got = Vec::new();
+            let wanted = b"{\"version\":1}".len();
+            while !got.ends_with(b"{\"version\":1}") || got.len() < wanted {
+                let n = stdout.read(&mut bytes).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&bytes[..n]);
+            }
+            got
+        })
+        .await
+        .unwrap();
+        assert!(
+            grant_line_and_hello.starts_with(b"{"),
+            "the grant line first"
+        );
+        assert!(grant_line_and_hello.ends_with(b"{\"version\":1}"));
+
+        drop(stdin);
+        daemon.close();
+        let _ = client.wait();
+    }
+
+    #[tokio::test]
+    async fn the_client_is_started_with_the_channel_version() {
+        let (lab, mut daemon) = Lab::channel("exit 0", serde_json::json!({}));
+        let task = running(&lab);
+        daemon.handshake().await;
+        daemon.report("ended").await;
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
+        let args = std::fs::read_to_string(lab.path("client-args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let at = args
+            .iter()
+            .position(|arg| *arg == "--channel")
+            .unwrap_or_else(|| panic!("no --channel in {args:?}"));
+        assert_eq!(args[at + 1], "1");
+    }
+
+    #[tokio::test]
+    async fn the_helper_says_hello_with_its_launch_id_and_reports_started_and_ended_as_frames() {
+        let (lab, mut daemon) = Lab::channel("exit 7", serde_json::json!({}));
+        let task = running(&lab);
+        let hello = daemon.handshake().await;
+        assert_eq!(hello.frame_type, 0);
+        assert_eq!(
+            hello.json(),
+            serde_json::json!({"version": 1, "launchId": "0123456789abcdef"})
+        );
+        // `started` is not answered by this daemon: the helper does not wait.
+        let seen = daemon.report("ended").await;
+        let started = seen
+            .iter()
+            .find(|got| got.frame_type == 6 && got.json().get("started").is_some())
+            .expect("a started report");
+        assert_eq!(
+            started.json()["started"]["cwd"],
+            lab.path("home/ws").to_string_lossy().as_ref()
+        );
+        let ended = seen.last().unwrap().json();
+        assert_eq!(ended["ended"]["exitCode"], 7);
+        assert_eq!(ended["ended"]["integrityDrift"], false);
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 7);
+        assert!(lab.launch_dirs().is_empty(), "{:?}", lab.launch_dirs());
+    }
+
+    #[tokio::test]
+    async fn after_ended_the_helper_waits_for_the_ack_before_it_closes_the_clients_stdin() {
+        let (lab, mut daemon) = Lab::channel("exit 0", serde_json::json!({}));
+        let task = running(&lab);
+        daemon.handshake().await;
+        daemon.report("ended").await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!task.is_finished(), "the helper ended without the ACK");
+        assert!(
+            !lab.path("stdin-closed").exists(),
+            "the client's stdin was closed before the ACK"
+        );
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !lab.path("stdin-closed").exists() && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            lab.path("stdin-closed").exists(),
+            "stdin was not closed after the ACK"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_grant_line_and_the_daemons_hello_in_one_read_are_both_handled() {
+        let (lab, mut daemon) =
+            Lab::channel_with("exit 0", serde_json::json!({}), Some(wire::hello_daemon()));
+        let task = running(&lab);
+        // No HELLO is sent from here: it came with the grant line.
+        let hello = daemon.frame(5 * SECOND).await.expect("the helper's HELLO");
+        assert_eq!(hello.frame_type, 0);
+        daemon.report("ended").await;
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_stdout_that_ends_kills_the_box_and_the_helper_exits_3() {
+        let (lab, mut daemon) = Lab::channel("sleep 60", serde_json::json!({}));
+        let task = running(&lab);
+        daemon.handshake().await;
+        daemon.report("started").await;
+        daemon.close();
+        assert_eq!(finished(task, 20).await, DAEMON_GONE_EXIT);
+        assert!(lab.launch_dirs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn goaway_and_a_broken_channel_end_the_launch_with_exit_3() {
+        for ending in [
+            wire::goaway("revoked"),
+            wire::goaway("stopping"),
+            // A frame of a type that does not exist.
+            wire::raw(9, 0, 0, b""),
+        ] {
+            let (lab, mut daemon) = Lab::channel("sleep 60", serde_json::json!({}));
+            let task = running(&lab);
+            daemon.handshake().await;
+            daemon.report("started").await;
+            daemon.send(&ending);
+            assert_eq!(finished(task, 20).await, DAEMON_GONE_EXIT, "{ending:?}");
+            assert!(lab.launch_dirs().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_daemons_hello_in_time_the_helper_exits_1_and_builds_no_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("box-ran");
+        let (lab, mut daemon) = Lab::channel(
+            &format!("touch '{}'", marker.display()),
+            serde_json::json!({}),
+        );
+        let task = running(&lab);
+        // The helper says hello; the daemon never does.
+        let hello = daemon.frame(5 * SECOND).await.expect("the helper's HELLO");
+        assert_eq!(hello.frame_type, 0);
+        assert_eq!(finished(task, 20).await, 1);
+        assert!(!marker.exists(), "the box ran");
+        assert!(lab.launch_dirs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_helper_running_as_root_is_refused_before_the_client_starts() {
+        let lab = Lab::new("exit 0", "");
+        let mut env = lab.env("");
+        env.euid = 0;
+        let code = run(env, &lab.path("client"), None, "claude", Vec::new()).await;
+        assert_eq!(code, 1);
+        assert!(
+            !lab.path("client-started").exists(),
+            "the client was started"
+        );
+        assert!(lab.launch_dirs().is_empty());
+        // The positive control: the same lab runs as an ordinary user.
+        assert_eq!(lab.run("").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_ends_with_exit_2_and_no_grant_is_an_old_windows_install() {
+        let lab = Lab::new("exit 0", "");
+        lab.script("client", "exit 2");
+        assert_eq!(lab.run("").await, 1);
+        assert!(lab.launch_dirs().is_empty());
+        assert!(
+            super::super::wsl_helper::no_grant_message(Some(2))
+                .contains("older than this helper; update agentdesktop on Windows"),
+            "{}",
+            super::super::wsl_helper::no_grant_message(Some(2))
+        );
+        for other in [None, Some(0), Some(1)] {
+            assert!(
+                !super::super::wsl_helper::no_grant_message(other).contains("older"),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_the_channel_ended_says_which_side_ended_it() {
+        use crate::channel::{Ending, GoawayReason, Rule};
+        let line = super::super::wsl_helper::channel_end_line;
+        assert_eq!(
+            line(&Ending::GoAway(GoawayReason::Revoked)),
+            "the launch's session was revoked on Windows"
+        );
+        assert_eq!(
+            line(&Ending::GoAway(GoawayReason::Stopping)),
+            "the Windows agentdesktop daemon ended the launch"
+        );
+        assert_eq!(
+            line(&Ending::Eof),
+            "the Windows agentdesktop daemon ended the launch"
+        );
+        assert_eq!(
+            line(&Ending::Protocol(Rule::Credit)),
+            "the channel to the Windows agentdesktop daemon failed"
+        );
+    }
+
+    // --- The forwarder under each policy, through the whole helper.
+
+    #[tokio::test]
+    async fn under_deny_the_forwarder_serves_and_a_box_connection_opens_a_relay_stream_without_a_preface()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let go = tempfile::tempdir().unwrap();
+        let go_file = go.path().join("go");
+        let (lab, mut daemon) = Lab::channel(
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.05; done",
+                go_file.display()
+            ),
+            serde_json::json!({"egress": "deny"}),
+        );
+        let task = running(&lab);
+        daemon.handshake().await;
+        daemon.report("started").await;
+        let port = box_port_of(&lab);
+
+        // The box's own connection: same uid, loopback.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("the forwarder listens under deny too");
+        client
+            .write_all(b"GET /sandbox HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let seen = daemon
+            .until(5 * SECOND, |got| got.frame_type == 2)
+            .await
+            .expect("no DATA from the box connection");
+        let open = &seen[seen.len() - 2];
+        assert_eq!(
+            (open.frame_type, open.stream, open.payload.clone()),
+            (1, 1, vec![1])
+        );
+        assert_eq!(
+            seen.last().unwrap().payload,
+            b"GET /sandbox HTTP/1.1\r\n\r\n",
+            "the box's bytes and nothing before them"
+        );
+        daemon.send(&wire::data(1, b"HTTP/1.1 200 OK\r\n\r\n"));
+        daemon.send(&wire::fin(1));
+        let mut response = Vec::new();
+        tokio::time::timeout(5 * SECOND, client.read_to_end(&mut response))
+            .await
+            .expect("the response did not end")
+            .unwrap();
+        assert_eq!(response, b"HTTP/1.1 200 OK\r\n\r\n");
+
+        std::fs::write(&go_file, b"").unwrap();
+        daemon.report("ended").await;
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
+    }
+
+    #[tokio::test]
+    async fn with_a_channel_the_proxy_the_base_url_and_the_gitconfig_name_the_forwarder_port_under_each_policy()
+     {
+        for egress in ["deny", "gateway"] {
+            let (captured, script) = capturing_box();
+            let (lab, mut daemon) = Lab::channel(&script, serde_json::json!({ "egress": egress }));
+            let task = running(&lab);
+            daemon.handshake().await;
+            daemon.report("ended").await;
+            daemon.send(&wire::ack_ok());
+            assert_eq!(finished(task, 20).await, 0, "{egress}");
+
+            let port = box_port_of(&lab);
+            let read = |name: &str| std::fs::read_to_string(captured.path().join(name)).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&read("request.json")).unwrap();
+            assert_eq!(
+                request["runtimeConfig"]["networkProxy"],
+                format!("http://127.0.0.1:{port}"),
+                "{egress}"
+            );
+            let box_env = read("box_env");
+            assert!(
+                box_env.contains(&format!("http://10.0.2.2:{port}/sandbox")),
+                "{egress}: {box_env}"
+            );
+            let git_config = read("git_config");
+            assert!(
+                git_config.contains(&format!("10.0.2.2:{port}")),
+                "{egress}: {git_config}"
+            );
+        }
+    }
+
+    // --- The report of the end.
+
+    #[test]
+    fn an_ended_report_with_100_paths_of_1024_bytes_fits_one_frame_and_counts_them_all() {
+        let drift: Vec<String> = (0..100)
+            .map(|n| format!("{n:04}{}", "p".repeat(2000)))
+            .collect();
+        let report = super::super::wsl_helper::ended_report(Some(0), &drift);
+        let text = report.to_string();
+        assert!(
+            text.len() <= crate::channel::MAX_PAYLOAD,
+            "{} bytes",
+            text.len()
+        );
+        let ended = &report["ended"];
+        assert_eq!(ended["driftPathsTotal"], 100);
+        assert_eq!(ended["integrityDrift"], true);
+        assert_eq!(ended["exitCode"], 0);
+        let paths = ended["driftPaths"].as_array().unwrap();
+        assert!(!paths.is_empty() && paths.len() < 100, "{}", paths.len());
+        assert!(paths.iter().all(|p| p.as_str().unwrap().len() <= 1024));
+        // The ones kept are the first ones, in order.
+        assert!(paths[0].as_str().unwrap().starts_with("0000"));
+    }
+
+    #[test]
+    fn an_ended_report_with_a_few_short_paths_lists_them_all() {
+        let drift = vec![
+            "/home/dev/.claude/settings.json".to_owned(),
+            "/etc/x".to_owned(),
+        ];
+        let report = super::super::wsl_helper::ended_report(Some(3), &drift);
+        let ended = &report["ended"];
+        assert_eq!(ended["driftPaths"], serde_json::json!(drift));
+        assert_eq!(ended["driftPathsTotal"], 2);
+        let none = super::super::wsl_helper::ended_report(None, &[]);
+        assert_eq!(none["ended"]["integrityDrift"], false);
+        assert_eq!(none["ended"]["driftPathsTotal"], 0);
     }
 }
 
@@ -1938,5 +2558,250 @@ mod forwarder_tests {
             "the forwarder dialled again"
         );
         task.abort();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod channel_forwarder_tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{ChannelForwarderSpec, FORWARDER_MAX_CONNECTIONS, forward_channel};
+    use crate::channel::wire::{self, LAUNCH, Raw};
+    use crate::channel::{Mux, Role};
+
+    const UID: u32 = 1000;
+    const SECOND: Duration = Duration::from_secs(1);
+
+    struct Forwarding {
+        address: SocketAddr,
+        raw: Raw,
+        task: tokio::task::JoinHandle<()>,
+        _mux: Arc<Mux>,
+    }
+
+    impl Drop for Forwarding {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start(
+        peer_uid: impl Fn(SocketAddr, SocketAddr) -> Option<u32> + Send + Sync + 'static,
+    ) -> Forwarding {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let mux = Arc::new(Mux::start(ours, Role::Helper, LAUNCH));
+        let mut raw = Raw { io: theirs };
+        raw.send(&wire::hello_daemon()).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(forward_channel(
+            listener,
+            ChannelForwarderSpec {
+                uid: UID,
+                peer_uid: Arc::new(peer_uid),
+                mux: mux.clone(),
+            },
+        ));
+        Forwarding {
+            address,
+            raw,
+            task,
+            _mux: mux,
+        }
+    }
+
+    fn own(_: SocketAddr, _: SocketAddr) -> Option<u32> {
+        Some(UID)
+    }
+
+    async fn ends_within(stream: &mut TcpStream, within: Duration) -> bool {
+        let mut buffer = [0u8; 64];
+        matches!(
+            tokio::time::timeout(within, stream.read(&mut buffer)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn bytes_pass_both_ways_on_a_relay_stream_and_no_preface_goes_first() {
+        let mut f = start(own).await;
+        let mut client = TcpStream::connect(f.address).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let seen = f
+            .raw
+            .until(5 * SECOND, |got| got.frame_type == 2)
+            .await
+            .expect("no DATA");
+        let open = &seen[seen.len() - 2];
+        assert_eq!(
+            (open.frame_type, open.stream, open.payload.clone()),
+            (1, 1, vec![1])
+        );
+        assert_eq!(seen.last().unwrap().payload, b"ping");
+
+        f.raw.send(&wire::data(1, b"pong")).await;
+        let mut back = [0u8; 4];
+        tokio::time::timeout(5 * SECOND, client.read_exact(&mut back))
+            .await
+            .expect("no answer")
+            .unwrap();
+        assert_eq!(&back, b"pong");
+        client.write_all(b"again").await.unwrap();
+        let more = f
+            .raw
+            .until(5 * SECOND, |got| got.frame_type == 2)
+            .await
+            .expect("no second DATA")
+            .pop()
+            .unwrap();
+        assert_eq!((more.stream, more.payload), (1, b"again".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_half_close_from_the_box_still_delivers_the_whole_response() {
+        let mut f = start(own).await;
+        let mut client = TcpStream::connect(f.address).await.unwrap();
+        client.write_all(b"request").await.unwrap();
+        client.shutdown().await.unwrap();
+        // DATA, then FIN, in that order.
+        let seen = f
+            .raw
+            .until(5 * SECOND, |got| got.frame_type == 4)
+            .await
+            .expect("no FIN");
+        let kinds: Vec<u8> = seen.iter().map(|got| got.frame_type).collect();
+        assert!(kinds.ends_with(&[2, 4]), "{kinds:?}");
+
+        let response = vec![7u8; 40_000];
+        for chunk in response.chunks(16384) {
+            f.raw.send(&wire::data(1, chunk)).await;
+        }
+        f.raw.send(&wire::fin(1)).await;
+        let mut got = Vec::new();
+        tokio::time::timeout(5 * SECOND, client.read_to_end(&mut got))
+            .await
+            .expect("the response did not end")
+            .unwrap();
+        assert_eq!(got, response);
+    }
+
+    #[tokio::test]
+    async fn a_peer_of_another_uid_or_without_a_row_is_closed_and_no_stream_is_opened() {
+        // The positive control: a peer of the helper's uid opens a stream.
+        let mut served = start(own).await;
+        let mut client = TcpStream::connect(served.address).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        assert!(
+            served
+                .raw
+                .until(5 * SECOND, |got| got.frame_type == 1)
+                .await
+                .is_some()
+        );
+        drop(served);
+
+        type PeerTable = fn(SocketAddr, SocketAddr) -> Option<u32>;
+        let rows: [(&str, PeerTable); 3] = [
+            ("another uid", |_, _| Some(UID + 1)),
+            ("root", |_, _| Some(0)),
+            ("no row", |_, _| None),
+        ];
+        for (what, peer_uid) in rows {
+            let mut f = start(peer_uid).await;
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            let _ = client.write_all(b"x").await;
+            assert!(
+                ends_within(&mut client, 2 * SECOND).await,
+                "{what}: stays open"
+            );
+            let frames = f.raw.until(SECOND, |got| got.frame_type == 1).await;
+            assert!(frames.is_none(), "{what}: a stream was opened");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_connection_past_the_limit_is_closed_and_opens_no_stream() {
+        let mut f = start(own).await;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counted = opens.clone();
+        // Drain the frames of the daemon's end and count the streams.
+        let mut raw = Raw {
+            io: std::mem::replace(&mut f.raw.io, tokio::io::duplex(1).0),
+        };
+        let draining = tokio::spawn(async move {
+            while let Some(got) = raw.frame(Duration::from_secs(60)).await {
+                if got.frame_type == 1 {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let mut clients = Vec::new();
+        for _ in 0..FORWARDER_MAX_CONNECTIONS {
+            let mut client = TcpStream::connect(f.address).await.unwrap();
+            client.write_all(b"x").await.unwrap();
+            clients.push(client);
+        }
+        let through = async {
+            while opens.load(Ordering::SeqCst) < FORWARDER_MAX_CONNECTIONS {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(10 * SECOND, through)
+            .await
+            .expect("the connections up to the limit were not all opened as streams");
+
+        let mut over = TcpStream::connect(f.address).await.unwrap();
+        let _ = over.write_all(b"x").await;
+        assert!(
+            ends_within(&mut over, 2 * SECOND).await,
+            "connection {} stays open",
+            FORWARDER_MAX_CONNECTIONS + 1
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), FORWARDER_MAX_CONNECTIONS);
+        draining.abort();
+    }
+
+    #[tokio::test]
+    async fn when_the_daemon_ends_the_stream_the_box_connection_ends_within_a_second() {
+        let mut f = start(own).await;
+        let mut client = TcpStream::connect(f.address).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        f.raw
+            .until(5 * SECOND, |got| got.frame_type == 2)
+            .await
+            .unwrap();
+        f.raw.send(&wire::rst(1, 3)).await;
+        assert!(
+            ends_within(&mut client, SECOND).await,
+            "the box connection stays open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fin_from_the_daemon_ends_the_box_connections_read_and_leaves_its_write_open() {
+        let mut f = start(own).await;
+        let mut client = TcpStream::connect(f.address).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        f.raw
+            .until(5 * SECOND, |got| got.frame_type == 2)
+            .await
+            .unwrap();
+        f.raw.send(&wire::fin(1)).await;
+        assert!(ends_within(&mut client, SECOND).await, "no end of file");
+        client.write_all(b"after").await.unwrap();
+        let more = f
+            .raw
+            .until(5 * SECOND, |got| got.frame_type == 2)
+            .await
+            .expect("the box's write did not go through after the FIN")
+            .pop()
+            .unwrap();
+        assert_eq!(more.payload, b"after");
     }
 }

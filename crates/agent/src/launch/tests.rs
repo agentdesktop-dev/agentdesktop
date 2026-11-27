@@ -2458,6 +2458,8 @@ pub(super) struct FakeRelay {
     pub(super) opened: Mutex<Vec<String>>,
     /// The alias and peer rule asked for, one entry per `open`.
     pub(super) specs: Mutex<Vec<crate::llm_proxy::ListenerSpec>>,
+    /// The session and spec asked for, one entry per `open_entry`.
+    pub(super) entries: Mutex<Vec<(String, crate::llm_proxy::ListenerSpec)>>,
 }
 
 impl FakeRelay {
@@ -2466,6 +2468,7 @@ impl FakeRelay {
             answer,
             opened: Mutex::new(Vec::new()),
             specs: Mutex::new(Vec::new()),
+            entries: Mutex::new(Vec::new()),
         }
     }
 }
@@ -2480,6 +2483,26 @@ impl crate::llm_proxy::LaunchRelay for FakeRelay {
         self.specs.lock().unwrap().push(spec);
         self.answer.map_err(std::io::Error::other)
     }
+
+    fn open_entry(
+        &self,
+        session_id: &str,
+        spec: crate::llm_proxy::ListenerSpec,
+    ) -> std::io::Result<std::sync::Arc<dyn crate::launch::wsl_channel::StreamServer>> {
+        self.entries
+            .lock()
+            .unwrap()
+            .push((session_id.to_owned(), spec));
+        self.answer.map_err(std::io::Error::other)?;
+        Ok(std::sync::Arc::new(NoStreams))
+    }
+}
+
+/// An entry that serves nothing.
+struct NoStreams;
+
+impl crate::launch::wsl_channel::StreamServer for NoStreams {
+    fn serve(&self, _kind: crate::channel::StreamKind, _stream: crate::channel::Stream) {}
 }
 
 struct Harness {

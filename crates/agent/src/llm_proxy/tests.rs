@@ -8530,3 +8530,237 @@ fn launch_listeners_are_bound_exclusively() {
     assert_eq!(result, 0, "getsockopt failed");
     assert_eq!(value, 1, "SO_EXCLUSIVEADDRUSE is not set");
 }
+
+// --- The relay entry of a launch served through its channel.
+
+/// The port the helper's forwarder has in the box's view.
+const ENTRY_BOX_PORT: u16 = 41999;
+
+fn entry_spec() -> ListenerSpec {
+    ListenerSpec {
+        alias: SocketAddr::from(([10, 0, 2, 2], ENTRY_BOX_PORT)),
+        peer: PeerRule::Channel,
+        ssh_legs: None,
+    }
+}
+
+/// Serves every connection accepted on `listener` as a stream of `entry`.
+fn serve_entry_on(
+    listener: TcpListener,
+    entry: Arc<RelayEntry>,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let entry = entry.clone();
+            connections.spawn(async move { entry.serve_connection(stream).await });
+        }
+    })
+}
+
+/// An entry for a new `claude-code` session, with a TCP front the tests
+/// reach it by; `gateway` is the stand-in for `egress: gateway`.
+async fn entry_relay(upstream: SocketAddr, gateway: Option<SocketAddr>) -> Relay {
+    let (mut listeners, session, dir) = listeners_for(upstream).await;
+    listeners.config.egress = gateway.map(|address| EgressGateway {
+        proxy: url::Url::parse(&format!("http://{address}/")).unwrap(),
+    });
+    let entry = listeners.relay_entry(&session.id, entry_spec()).unwrap();
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = front.local_addr().unwrap();
+    let task = serve_entry_on(front, entry);
+    Relay {
+        proxy,
+        alias: format!("10.0.2.2:{ENTRY_BOX_PORT}"),
+        session,
+        sessions: listeners.config.sessions.clone(),
+        cache: listeners.cache.clone(),
+        task,
+        _dir: dir,
+    }
+}
+
+fn entry_model_request(pairing: Option<&str>, host: &str) -> String {
+    let header = pairing
+        .map(|pairing| format!("{PAIRING_HEADER}: {pairing}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "POST /sandbox/v1/messages HTTP/1.1\r\nHost: {host}\r\n{header}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+}
+
+#[tokio::test]
+async fn an_entry_under_deny_serves_a_model_request_with_the_pairing_and_refuses_it_without() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        let relay = entry_relay(upstream, None).await;
+
+        let (status, text) = raw_http(
+            relay.proxy,
+            entry_model_request(Some(&relay.session.pairing), &relay.alias),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let (status, text) = raw_http(relay.proxy, entry_model_request(None, &relay.alias)).await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "pairing_invalid");
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing was forwarded");
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_entry_refuses_connect_under_deny_with_egress_not_supported() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, _seen, upstream_task) = recording_upstream().await;
+        let relay = entry_relay(upstream, None).await;
+        let auth =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:", relay.session.pairing));
+        let (status, code, _) = exchange(
+            relay.proxy,
+            &connect_request(
+                "github.com:443",
+                &format!("Proxy-Authorization: Basic {auth}\r\n"),
+            ),
+        )
+        .await
+        .error()
+        .await;
+        assert_eq!((status, code.as_str()), (403, "egress_not_supported"));
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_entry_refuses_a_host_that_is_not_its_alias() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        let relay = entry_relay(upstream, None).await;
+        // The positive control: the alias is served.
+        let (status, text) = raw_http(
+            relay.proxy,
+            entry_model_request(Some(&relay.session.pairing), &relay.alias),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        for host in [
+            format!("127.0.0.1:{}", relay.proxy.port()),
+            format!("10.0.2.2:{}", ENTRY_BOX_PORT + 1),
+            "example.com".to_owned(),
+        ] {
+            let (status, text) = raw_http(
+                relay.proxy,
+                entry_model_request(Some(&relay.session.pairing), &host),
+            )
+            .await;
+            assert_eq!(status, 403, "{host}: {text}");
+            assert_eq!(raw_error_code(&text), "host_not_allowed", "{host}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing else was forwarded");
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_entry_under_gateway_chains_connect_without_pairing_and_refuses_loopback_targets() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = entry_relay(MODEL_GATEWAY.parse().unwrap(), Some(stub.address)).await;
+
+        let mut reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        echo_through(&mut reply.stream, b"through the entry").await;
+        assert_eq!(stub.requests(), 1, "the CONNECT reached the stand-in");
+
+        for target in [
+            "localhost:8443",
+            "127.0.0.1:15000",
+            "[::1]:443",
+            "169.254.169.254:80",
+        ] {
+            let (status, code, _) = exchange(relay.proxy, &connect_request(target, ""))
+                .await
+                .error()
+                .await;
+            assert_eq!((status, code.as_str()), (403, "egress_refused"), "{target}");
+        }
+        assert_eq!(
+            stub.requests(),
+            1,
+            "a loopback target never reached the stand-in"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_entry_counts_its_tunnels_on_its_own_and_refuses_the_one_past_the_bound() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = entry_relay(MODEL_GATEWAY.parse().unwrap(), Some(stub.address)).await;
+        let mut open = Vec::new();
+        for n in 0..MAX_EGRESS_TUNNELS {
+            let mut reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+            assert_eq!(reply.status, 200, "tunnel {n}: {}", reply.head);
+            echo_through(&mut reply.stream, b"x").await;
+            open.push(reply);
+        }
+        let reply = exchange(relay.proxy, &connect_request("example.com:443", "")).await;
+        let (status, code, _) = reply.error().await;
+        assert_eq!((status, code.as_str()), (429, "egress_tunnels_exhausted"));
+        assert_eq!(
+            stub.requests(),
+            MAX_EGRESS_TUNNELS,
+            "the refused CONNECT sent nothing"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_second_entry_has_tunnels_of_its_own() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let (mut listeners, first_session, dir) =
+            listeners_for(MODEL_GATEWAY.parse().unwrap()).await;
+        listeners.config.egress = Some(EgressGateway {
+            proxy: url::Url::parse(&format!("http://{}/", stub.address)).unwrap(),
+        });
+        let second_session = new_session(&listeners.config.sessions, "claude-code");
+        let mut fronts = Vec::new();
+        for session in [&first_session, &second_session] {
+            let entry = listeners.relay_entry(&session.id, entry_spec()).unwrap();
+            let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = front.local_addr().unwrap();
+            fronts.push((proxy, serve_entry_on(front, entry)));
+        }
+        let mut open = Vec::new();
+        for n in 0..MAX_EGRESS_TUNNELS {
+            let reply = exchange(fronts[0].0, &connect_request("example.com:443", "")).await;
+            assert_eq!(reply.status, 200, "tunnel {n}: {}", reply.head);
+            open.push(reply);
+        }
+        let (status, code, _) = exchange(fronts[0].0, &connect_request("example.com:443", ""))
+            .await
+            .error()
+            .await;
+        assert_eq!((status, code.as_str()), (429, "egress_tunnels_exhausted"));
+        // The other launch is not held up by the first one's tunnels.
+        let reply = exchange(fronts[1].0, &connect_request("example.com:443", "")).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+        drop(dir);
+    })
+    .await
+    .unwrap();
+}

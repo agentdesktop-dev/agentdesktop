@@ -74,6 +74,10 @@ pub enum ClientCommand {
         /// daemon. Needed under `egress: gateway`.
         #[arg(long)]
         box_port: Option<u16>,
+        /// The channel version the helper speaks; the daemon refuses a
+        /// launch without it.
+        #[arg(long)]
+        channel: Option<u32>,
     },
     /// Internal: the box side of a launch in a WSL distro, started by the
     /// launcher in the distro. Arguments after `--` go to the program.
@@ -419,8 +423,11 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
             distro,
             program,
             box_port,
+            channel,
         } => {
-            std::process::exit(wsl_launch_client(&socket, distro, program, box_port).await);
+            std::process::exit(
+                wsl_launch_client(&socket, distro, program, box_port, channel).await,
+            );
         }
         ClientCommand::ConsoleAttach {
             client_pid,
@@ -548,11 +555,14 @@ fn wsl_launch_request(
     distro: String,
     program: String,
     box_port: Option<u16>,
+    _channel: Option<u32>,
 ) -> agentdesktop_core::model::WslLaunchRequest {
+    // STUB (tests first): the channel is not passed on.
     agentdesktop_core::model::WslLaunchRequest {
         distro,
         program,
         box_port,
+        channel: None,
     }
 }
 
@@ -570,10 +580,11 @@ async fn wsl_launch_client(
     distro: String,
     program: String,
     box_port: Option<u16>,
+    channel: Option<u32>,
 ) -> i32 {
     // The terminal's Ctrl+C belongs to the helper and its box.
     crate::launch::console::ignore_ctrl_c();
-    let request = wsl_launch_request(distro, program, box_port);
+    let request = wsl_launch_request(distro, program, box_port, channel);
     let grant: agentdesktop_core::model::WslLaunchGrant =
         match client::post_json_response(socket, "/v1/launch/wsl", &request).await {
             Ok(grant) => grant,
@@ -882,6 +893,7 @@ mod tests {
             distro,
             program,
             box_port,
+            ..
         } = parse(&[
             "wsl-launch",
             "--distro",
@@ -896,12 +908,71 @@ mod tests {
             panic!("expected wsl-launch");
         };
         assert_eq!(box_port, Some(41234));
-        let request = wsl_launch_request(distro, program, box_port);
+        let request = wsl_launch_request(distro, program, box_port, None);
         assert_eq!(request.box_port, Some(41234));
         assert_eq!(request.distro, "Ubuntu-24.04");
         assert_eq!(
             serde_json::to_value(&request).unwrap()["boxPort"],
             serde_json::json!(41234)
+        );
+    }
+
+    #[test]
+    fn wsl_launch_takes_the_channel_version_of_the_helper_and_passes_it_on() {
+        let ClientCommand::WslLaunch {
+            distro,
+            program,
+            box_port,
+            channel,
+        } = parse(&[
+            "wsl-launch",
+            "--distro",
+            "Ubuntu-24.04",
+            "--program",
+            "claude-code",
+            "--box-port",
+            "41234",
+            "--channel",
+            "1",
+        ])
+        .command
+        else {
+            panic!("expected wsl-launch");
+        };
+        assert_eq!(channel, Some(1));
+        let request = wsl_launch_request(distro, program, box_port, channel);
+        assert_eq!(request.channel, Some(1));
+        assert_eq!(request.box_port, Some(41234));
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["channel"],
+            serde_json::json!(1)
+        );
+    }
+
+    #[test]
+    fn wsl_launch_from_an_older_helper_sends_no_channel() {
+        let ClientCommand::WslLaunch { channel, .. } = parse(&[
+            "wsl-launch",
+            "--distro",
+            "Ubuntu-24.04",
+            "--program",
+            "claude-code",
+            "--box-port",
+            "41234",
+        ])
+        .command
+        else {
+            panic!("expected wsl-launch");
+        };
+        assert_eq!(channel, None);
+        let request = wsl_launch_request("d".into(), "claude-code".into(), Some(41234), None);
+        assert_eq!(request.channel, None);
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("channel")
+                .is_none(),
+            "an absent channel is not sent"
         );
     }
 
@@ -920,7 +991,7 @@ mod tests {
         };
         assert_eq!(box_port, None);
         assert_eq!(
-            wsl_launch_request("d".into(), "claude-code".into(), None).box_port,
+            wsl_launch_request("d".into(), "claude-code".into(), None, None).box_port,
             None
         );
         // A port that is not one is refused when parsing.

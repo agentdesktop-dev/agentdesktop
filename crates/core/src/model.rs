@@ -308,6 +308,10 @@ pub struct WslLaunchRequest {
     /// `egress: gateway`; absent from an older helper and ignored under `deny`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_port: Option<u16>,
+    /// The version of the channel the helper speaks over its pipes. The
+    /// daemon refuses a request without it, or with another version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u32>,
 }
 
 /// The daemon's answer to `POST /v1/launch/wsl`: everything the helper in
@@ -319,9 +323,15 @@ pub struct WslLaunchGrant {
     pub session_id: String,
     /// Session pairing secret; never printed by `Debug`.
     pub pairing: String,
-    /// `127.0.0.1:<port>`: the launch's relay listener on Windows. Under
-    /// `egress: gateway` the box reaches it through the helper's forwarder.
-    pub relay: String,
+    /// `127.0.0.1:<port>`: the launch's relay listener on Windows, in the
+    /// grant of a daemon that predates the channel; absent from a grant of
+    /// this version, whose launch has no Windows address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    /// The channel version the launch runs on; absent from an older
+    /// daemon's grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u32>,
     pub egress: crate::config::ContainmentEgress,
     /// URL prefixes the box may fetch from through the relay.
     #[serde(default)]
@@ -350,6 +360,7 @@ impl std::fmt::Debug for WslLaunchGrant {
             .field("session_id", &self.session_id)
             .field("pairing", &"<redacted>")
             .field("relay", &self.relay)
+            .field("channel", &self.channel)
             .field("egress", &self.egress)
             .field("git_allow", &self.git_allow)
             .field("model", &self.model)
@@ -388,6 +399,10 @@ pub struct WslLaunchEnded {
     pub drift_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// How many paths changed in all, when `drift_paths` holds fewer of
+    /// them than that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_paths_total: Option<u32>,
 }
 
 /// State of the daemon's receiver for gateway usage.
@@ -1219,7 +1234,8 @@ mod tests {
             launch_id: "0123456789abcdef".into(),
             session_id: "fedcba9876543210".into(),
             pairing: "pairing-secret-1234567890".into(),
-            relay: "127.0.0.1:45123".into(),
+            relay: Some("127.0.0.1:45123".into()),
+            channel: None,
             egress: crate::config::ContainmentEgress::Deny,
             git_allow: vec!["https://git.example.com/team/".into()],
             model: Some("claude-sonnet".into()),
@@ -1236,6 +1252,7 @@ mod tests {
             distro: "Ubuntu-24.04".into(),
             program: "claude-code".into(),
             box_port: None,
+            channel: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -1254,6 +1271,7 @@ mod tests {
             distro: "Ubuntu-24.04".into(),
             program: "claude-code".into(),
             box_port: Some(41234),
+            channel: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -1311,6 +1329,79 @@ mod tests {
     }
 
     #[test]
+    fn wsl_launch_request_carries_the_channel_version_as_camel_case() {
+        let request = super::WslLaunchRequest {
+            distro: "Ubuntu-24.04".into(),
+            program: "claude-code".into(),
+            box_port: Some(41234),
+            channel: Some(1),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "distro": "Ubuntu-24.04", "program": "claude-code", "boxPort": 41234, "channel": 1 })
+        );
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchRequest>(json).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn a_wsl_launch_request_from_an_older_client_has_no_channel() {
+        let request: super::WslLaunchRequest = serde_json::from_value(
+            serde_json::json!({ "distro": "Ubuntu-24.04", "program": "claude-code", "boxPort": 41234 }),
+        )
+        .unwrap();
+        assert_eq!(request.channel, None);
+    }
+
+    #[test]
+    fn a_grant_with_a_channel_has_no_relay_and_says_so_in_json() {
+        let with_channel = super::WslLaunchGrant {
+            relay: None,
+            channel: Some(1),
+            ..grant()
+        };
+        let json = serde_json::to_value(&with_channel).unwrap();
+        assert_eq!(json["channel"], 1, "{json}");
+        assert!(json.get("relay").is_none(), "{json}");
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchGrant>(json).unwrap(),
+            with_channel
+        );
+    }
+
+    #[test]
+    fn a_grant_of_an_older_daemon_still_parses_with_its_relay_and_no_channel() {
+        let mut json = serde_json::to_value(grant()).unwrap();
+        json.as_object_mut().unwrap().remove("channel");
+        let parsed: super::WslLaunchGrant = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.relay.as_deref(), Some("127.0.0.1:45123"));
+        assert_eq!(parsed.channel, None);
+    }
+
+    #[test]
+    fn the_ended_report_carries_the_total_of_the_changed_paths() {
+        let ended = super::WslLaunchEnded {
+            exit_code: Some(0),
+            integrity_drift: true,
+            drift_paths: vec!["/a".into()],
+            message: None,
+            drift_paths_total: Some(100),
+        };
+        let json = serde_json::to_value(&ended).unwrap();
+        assert_eq!(json["driftPathsTotal"], 100, "{json}");
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchEnded>(json).unwrap(),
+            ended
+        );
+        let older: super::WslLaunchEnded =
+            serde_json::from_str(r#"{"integrityDrift":false}"#).unwrap();
+        assert_eq!(older.drift_paths_total, None);
+    }
+
+    #[test]
     fn the_debug_output_of_a_wsl_launch_grant_does_not_contain_the_pairing() {
         let text = format!("{:?}", grant());
         assert!(!text.contains("pairing-secret-1234567890"), "{text}");
@@ -1348,6 +1439,7 @@ mod tests {
             integrity_drift: true,
             drift_paths: Vec::new(),
             message: None,
+            drift_paths_total: None,
         };
         let json = serde_json::to_value(&ended).unwrap();
         assert_eq!(

@@ -1,5 +1,6 @@
 pub use subscription_oauth::anthropic as anthropic_oauth;
 pub mod api;
+mod channel;
 pub mod cli;
 pub mod daemon;
 pub mod enrollment;
@@ -24,6 +25,7 @@ pub mod secure_fs;
 pub mod subscription;
 mod subscription_oauth;
 mod tick;
+mod wsl_client;
 
 #[cfg(windows)]
 mod windows_security;

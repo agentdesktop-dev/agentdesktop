@@ -304,6 +304,38 @@ pub(crate) trait LaunchRelay: Send + Sync {
     /// alias and the peer rule of `spec`, and returns its address. It closes
     /// when the session is no longer live.
     fn open(&self, session_id: &str, spec: ListenerSpec) -> std::io::Result<SocketAddr>;
+
+    /// Opens the relay of a launch that reaches it through a channel: no
+    /// port, the streams the helper opens are served by the returned entry,
+    /// under the alias and the session of `spec` and `session_id`. The entry
+    /// ends with the session.
+    fn open_entry(
+        &self,
+        session_id: &str,
+        spec: ListenerSpec,
+    ) -> std::io::Result<Arc<dyn crate::launch::wsl_channel::StreamServer>>;
+}
+
+/// The relay of one launch served through its channel: each `relay` stream
+/// is one connection, served as a connection of a launch listener, with
+/// tunnels counted per entry.
+pub(crate) struct RelayEntry {}
+
+impl RelayEntry {
+    /// Serves one connection until it ends: the HTTP exchange of a launch
+    /// listener's connection, minus the peer rule (the pipe admitted the
+    /// stream) and the peer address in logs.
+    // STUB (tests first): the connection is dropped.
+    pub(crate) async fn serve_connection<S>(&self, _io: S)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+    }
+}
+
+impl crate::launch::wsl_channel::StreamServer for RelayEntry {
+    // STUB (tests first)
+    fn serve(&self, _kind: crate::channel::StreamKind, _stream: crate::channel::Stream) {}
 }
 
 /// How a launch listener is reached and who may use it.
@@ -336,7 +368,27 @@ pub(crate) struct LaunchListeners {
     pub cache: Arc<CredentialCache>,
 }
 
+impl LaunchListeners {
+    /// [`LaunchRelay::open_entry`] with the entry's own type.
+    // STUB (tests first)
+    pub(crate) fn relay_entry(
+        &self,
+        _session_id: &str,
+        _spec: ListenerSpec,
+    ) -> std::io::Result<Arc<RelayEntry>> {
+        Ok(Arc::new(RelayEntry {}))
+    }
+}
+
 impl LaunchRelay for LaunchListeners {
+    fn open_entry(
+        &self,
+        session_id: &str,
+        spec: ListenerSpec,
+    ) -> std::io::Result<Arc<dyn crate::launch::wsl_channel::StreamServer>> {
+        Ok(self.relay_entry(session_id, spec)?)
+    }
+
     fn open(&self, session_id: &str, spec: ListenerSpec) -> std::io::Result<SocketAddr> {
         let listener = bind_launch_listener(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         listener.set_nonblocking(true)?;
@@ -620,6 +672,8 @@ async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Opt
     };
     match &bound.peer {
         peer::PeerRule::None => Some(Rewind::new(stream, Vec::new())),
+        // STUB (tests first): streams do not pass here.
+        peer::PeerRule::Channel => Some(Rewind::new(stream, Vec::new())),
         // A launch listener that sends requests on takes its box's
         // connections only: they come from the daemon user's own network
         // helper. Outbound requests on it carry no credential, so another

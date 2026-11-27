@@ -20,6 +20,9 @@ pub(crate) enum PeerRule {
     /// The first bytes of the connection are the pairing preface of the
     /// WSL helper's forwarder.
     Preface,
+    /// The stream came through a launch's channel: the per-launch pipe
+    /// admitted its client, so there is no peer to check.
+    Channel,
 }
 
 /// What the owner of a connection can be asked, on Windows by the TCP table

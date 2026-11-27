@@ -52,6 +52,7 @@ pub(crate) mod wrap;
 mod wrap_tests;
 #[cfg(test)]
 mod writer_tests;
+pub(crate) mod wsl_channel;
 #[cfg(target_os = "linux")]
 pub(crate) mod wsl_helper;
 
@@ -1988,7 +1989,8 @@ fn grant_wsl_launch(
         launch_id,
         session_id: session.id.clone(),
         pairing: session.pairing.to_string(),
-        relay: relay.to_string(),
+        relay: Some(relay.to_string()),
+        channel: None,
         egress: state.egress,
         git_allow: state
             .git
