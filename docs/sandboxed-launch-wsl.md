@@ -215,8 +215,20 @@ once by that call and stops again on its own.
 In each running distro the daemon runs `agentdesktop wsl-scan` as root, at
 the path in `daemon.containment.wsl.agentdesktop` (default
 `/usr/bin/agentdesktop`). The list of watched paths goes on standard input,
-not on the command line. A call that takes longer than 15 seconds is
-stopped. The scanner makes no network call and writes nothing.
+not on the command line. The daemon stops `wsl.exe` when a call takes longer
+than 15 seconds, and the scanner ends itself after 10 seconds. The scanner
+makes no network call and writes nothing.
+
+Install the Linux build at a root-owned path in each distro: the default
+`/usr/bin/agentdesktop`, or the path set in `wsl.agentdesktop`. The scanner
+runs as root, so it refuses to run when its own binary is not owned by root
+or can be written by group or others; the scan then shows `failed` with that
+reason. A copy in a home directory (such as `~/.local/bin/agentdesktop`)
+is not found at the configured path and shows as `missing`. It is not
+supported for the scan.
+
+A watched path that is a link, or that has `..` in it, also matches the
+file it resolves to.
 
 The paths watched for a program in a distro come from three places:
 
@@ -248,9 +260,15 @@ What the scan does not do:
 - It relies on the distro's own agentdesktop, run as root in the distro. The
   user controls the distro and can change or remove that binary. A missing
   or failing scanner shows as `missing` or `failed`, not as zero violations.
+  A scanner that cannot read the process list or its own user namespace
+  shows as `failed`. When it can, but some processes could not be read, the
+  result is `ok` and its `error` names the first of them.
 - A user in the distro can hide a run: copy or rename the program to another
   path, run it under another name, or stop the scanner. The scan finds the
   default path and the accidental run, not someone who wants to hide.
+- A process counts as boxed when it is in another user namespace than the
+  scanner. Any other user namespace counts: a rootless container (podman,
+  distrobox, toolbox) or `unshare -U` also hides a run from the scan.
 - A distro cannot report a violation in another distro. Its answer only
   changes its own result.
 - The control stays the credential: outside a granted session a program has
