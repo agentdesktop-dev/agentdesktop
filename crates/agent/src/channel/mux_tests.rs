@@ -1001,3 +1001,140 @@ async fn a_stream_that_is_never_read_does_not_hold_the_others_and_stays_within_i
         daemon.buffered_bytes()
     );
 }
+
+// --- Throughput (run by hand: `cargo test --release -- --ignored throughput`).
+
+/// Bytes one stream carries in the throughput runs.
+const BULK: usize = 256 << 20;
+
+/// Pushes [`BULK`] bytes from the daemon to the helper on one stream (the
+/// direction of a download), the helper reading at full speed with `read`
+/// bytes at a time, and returns MiB/s.
+async fn bulk_rate<IO1, IO2>(helper_io: IO1, daemon_io: IO2, read: usize) -> f64
+where
+    IO1: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    IO2: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let helper = Mux::start(helper_io, Role::Helper, LAUNCH);
+    let daemon = Mux::start(daemon_io, Role::Daemon, LAUNCH);
+    helper.ready().await.expect("HELLO");
+    let mut ours = helper.open(StreamKind::Relay).expect("open");
+    ours.write_all(b"go").await.unwrap();
+    let (_, mut theirs) = daemon.accept().await.expect("accepted");
+    let mut go = [0u8; 2];
+    theirs.read_exact(&mut go).await.unwrap();
+    let started = std::time::Instant::now();
+    let sending = tokio::spawn(async move {
+        let chunk = vec![7u8; 64 * 1024];
+        let mut sent = 0;
+        while sent < BULK {
+            theirs.write_all(&chunk).await.unwrap();
+            sent += chunk.len();
+        }
+        theirs.shutdown().await.unwrap();
+        theirs
+    });
+    let mut buffer = vec![0u8; read];
+    let mut got = 0;
+    loop {
+        let n = ours.read(&mut buffer).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(got, BULK);
+    drop(sending.await.unwrap());
+    (BULK as f64 / f64::from(1 << 20)) / elapsed.as_secs_f64()
+}
+
+/// A pipe pair of the operating system, one per direction, as one duplex.
+#[cfg(unix)]
+fn os_pipes() -> (
+    impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+) {
+    use tokio::net::unix::pipe;
+    let (a_tx, b_rx) = pipe::pipe().expect("pipe");
+    let (b_tx, a_rx) = pipe::pipe().expect("pipe");
+    (tokio::io::join(a_rx, a_tx), tokio::io::join(b_rx, b_tx))
+}
+
+/// One direction of a pipe with a delay: what is read from `from` is
+/// written to `to` `delay` later. The delay is kept on a thread of its own:
+/// the runtime's timer only has millisecond steps.
+async fn delay_line<R, W>(mut from: R, mut to: W, delay: Duration, piece: usize)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<(std::time::Instant, Vec<u8>)>();
+    let runtime = tokio::runtime::Handle::current();
+    let writing = std::thread::spawn(move || {
+        while let Ok((due, bytes)) = rx.recv() {
+            let now = std::time::Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+            if runtime.block_on(to.write_all(&bytes)).is_err() {
+                return;
+            }
+        }
+        let _ = runtime.block_on(to.shutdown());
+    });
+    let mut buffer = vec![0u8; piece];
+    loop {
+        match from.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let due = std::time::Instant::now() + delay;
+                if tx.send((due, buffer[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(tx);
+    let _ = tokio::task::spawn_blocking(move || writing.join()).await;
+}
+
+/// Two ends joined by pipes of `capacity` bytes with `round_trip` between
+/// them. The delay lines read at most `capacity` at once, so what is in
+/// flight is bounded by the credit, not by them.
+fn delayed_pair(
+    round_trip: Duration,
+    capacity: usize,
+) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+    let (a, a_far) = tokio::io::duplex(capacity);
+    let (b, b_far) = tokio::io::duplex(capacity);
+    let (a_read, a_write) = tokio::io::split(a_far);
+    let (b_read, b_write) = tokio::io::split(b_far);
+    tokio::spawn(delay_line(a_read, b_write, round_trip / 2, capacity));
+    tokio::spawn(delay_line(b_read, a_write, round_trip / 2, capacity));
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a benchmark: prints MiB/s"]
+async fn throughput_of_one_stream() {
+    for round_trip_ms in [1.2f64, 2.3, 5.0] {
+        let (a, b) = delayed_pair(Duration::from_secs_f64(round_trip_ms / 1000.0), 64 * 1024);
+        let rate = bulk_rate(a, b, 8 * 1024).await;
+        println!("round trip of {round_trip_ms} ms, reads of 8 KiB: {rate:.1} MiB/s");
+    }
+    for read in [8 * 1024, 64 * 1024] {
+        let (a, b) = tokio::io::duplex(300_000);
+        let rate = bulk_rate(a, b, read).await;
+        println!(
+            "duplex of 300 KB, reads of {} KiB: {rate:.1} MiB/s",
+            read / 1024
+        );
+        #[cfg(unix)]
+        {
+            let (a, b) = os_pipes();
+            let rate = bulk_rate(a, b, read).await;
+            println!("OS pipes, reads of {} KiB: {rate:.1} MiB/s", read / 1024);
+        }
+    }
+}

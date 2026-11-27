@@ -544,3 +544,95 @@ async fn a_pipe_that_stays_not_found_fails_after_five_seconds() {
         "{waited:?}"
     );
 }
+
+// --- Throughput of the pump (run by hand with `--ignored`).
+
+/// A pipe end whose reads return at most 4 KiB, as an overlapped named
+/// pipe read does.
+struct SmallReads(DuplexStream);
+
+impl tokio::io::AsyncRead for SmallReads {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut small = [0u8; 4096];
+        let mut piece = tokio::io::ReadBuf::new(&mut small[..buf.remaining().min(4096)]);
+        let polled = std::pin::Pin::new(&mut self.0).poll_read(cx, &mut piece);
+        if let std::task::Poll::Ready(Ok(())) = polled {
+            buf.put_slice(piece.filled());
+        }
+        polled
+    }
+}
+
+impl tokio::io::AsyncWrite for SmallReads {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// A stdout where every write call costs a fixed time, as a write into a
+/// pipe with a small buffer waits for its reader once per call.
+struct CostlyStdout {
+    per_call: Duration,
+    bytes: Arc<Mutex<usize>>,
+}
+
+impl Write for CostlyStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::thread::sleep(self.per_call);
+        *self.bytes.lock().unwrap() += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a benchmark: prints MiB/s"]
+async fn throughput_of_the_pump_from_pipe_to_stdout() {
+    const TOTAL: usize = 64 << 20;
+    let (_tx, input) = stdin();
+    let (client, mut daemon) = pipe();
+    let bytes = Arc::new(Mutex::new(0));
+    let out = CostlyStdout {
+        per_call: Duration::from_micros(100),
+        bytes: bytes.clone(),
+    };
+    let pumping = tokio::spawn(pump(input, out, SmallReads(client)));
+    let started = Instant::now();
+    let chunk = vec![1u8; 64 * 1024];
+    let mut sent = 0;
+    while sent < TOTAL {
+        daemon.write_all(&chunk).await.unwrap();
+        sent += chunk.len();
+    }
+    while *bytes.lock().unwrap() < TOTAL {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let rate = (TOTAL as f64 / f64::from(1 << 20)) / started.elapsed().as_secs_f64();
+    println!("pipe to stdout, 4 KiB reads, 100 us per stdout write: {rate:.1} MiB/s");
+    pumping.abort();
+}

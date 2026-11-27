@@ -30,7 +30,8 @@ const CHANNEL_VERSION: u32 = 1;
 /// The size of one read on either side.
 const CHUNK: usize = 64 * 1024;
 /// Chunks in flight per direction: with the chunk size, what the client
-/// holds is bounded at 2 x 4 x 64 KiB.
+/// holds is bounded at 2 x 4 x 64 KiB, plus per direction the chunk being
+/// filled and one being written (at most twice the chunk size when joined).
 const CHUNKS_IN_FLIGHT: usize = 4;
 /// How long the other direction may still finish once one side ended:
 /// stdout after the pipe ended, the pipe after stdin ended.
@@ -138,6 +139,8 @@ where
 
     let mut upstream = tokio::spawn(async move {
         while let Some(chunk) = from_stdin.recv().await {
+            // Chunks that wait already go out in one write.
+            let chunk = coalesce(chunk, || from_stdin.try_recv().ok());
             if pipe_out.write_all(&chunk).await.is_err() {
                 return false;
             }
@@ -148,15 +151,38 @@ where
         true
     });
     let mut downstream = tokio::spawn(async move {
+        // A read of the pipe returns a few KiB at a time; while the stdout
+        // thread is busy, reads go on filling one chunk, so what it gets
+        // next is one write instead of many.
+        // At the pipe's end, what is left goes back with the sender, so the
+        // pump bounds its last write by the grace.
         let mut buffer = vec![0u8; CHUNK];
+        let mut filled = 0;
         loop {
-            match pipe_in.read(&mut buffer).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => {
-                    if to_stdout.send(buffer[..n].to_vec()).await.is_err() {
-                        return;
-                    }
+            if filled == 0 {
+                match pipe_in.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return (to_stdout, Vec::new()),
+                    Ok(n) => filled = n,
                 }
+                continue;
+            }
+            let read = tokio::select! {
+                biased;
+                permit = to_stdout.reserve() => match permit {
+                    Ok(permit) => {
+                        permit.send(buffer[..filled].to_vec());
+                        filled = 0;
+                        continue;
+                    }
+                    Err(_) => None,
+                },
+                read = pipe_in.read(&mut buffer[filled..]), if filled < CHUNK => Some(read),
+            };
+            match read {
+                Some(Ok(n)) if n > 0 => filled += n,
+                // The stdout thread is gone: nothing more can be written.
+                None => return (to_stdout, Vec::new()),
+                Some(_) => return (to_stdout, buffer[..filled].to_vec()),
             }
         }
     });
@@ -178,10 +204,18 @@ where
                 _ => 0,
             }
         }
-        _ = &mut downstream => {
-            // The sender went with the task: the stdout thread ends once it
-            // has written what it holds.
-            let _ = tokio::time::timeout(CLOSE_GRACE, stdout_drained).await;
+        end = &mut downstream => {
+            // Once the sender is dropped, the stdout thread ends when it has
+            // written what it holds.
+            let _ = tokio::time::timeout(CLOSE_GRACE, async {
+                if let Ok((to_stdout, rest)) = end
+                    && !rest.is_empty()
+                {
+                    let _ = to_stdout.send(rest).await;
+                }
+                let _ = stdout_drained.await;
+            })
+            .await;
             3
         }
     };
@@ -208,8 +242,21 @@ fn read_stdin<I: Read>(mut stdin: I, to_pipe: mpsc::Sender<Vec<u8>>) {
     }
 }
 
+/// `first` with the chunks `next` has ready appended, up to [`CHUNK`]
+/// bytes in all (one chunk over that may be taken).
+fn coalesce(first: Vec<u8>, mut next: impl FnMut() -> Option<Vec<u8>>) -> Vec<u8> {
+    let mut joined = first;
+    while joined.len() < CHUNK {
+        let Some(more) = next() else { break };
+        joined.extend_from_slice(&more);
+    }
+    joined
+}
+
 fn write_stdout<O: Write>(mut stdout: O, mut from_pipe: mpsc::Receiver<Vec<u8>>) {
     while let Some(chunk) = from_pipe.blocking_recv() {
+        // Chunks that wait already go out in one write.
+        let chunk = coalesce(chunk, || from_pipe.try_recv().ok());
         if stdout.write_all(&chunk).is_err() || stdout.flush().is_err() {
             return;
         }
