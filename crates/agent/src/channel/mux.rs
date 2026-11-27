@@ -43,6 +43,8 @@ pub(crate) enum Ending {
     Protocol(Rule),
     /// The pipe failed.
     Io(std::io::ErrorKind),
+    /// This side closed it.
+    Closed,
 }
 
 /// What one stream holds right now: the counters the bound is checked on.
@@ -950,6 +952,13 @@ impl Mux {
             Ending::GoAway(GoawayReason::Revoked),
             Some(GoawayReason::Revoked),
         );
+    }
+
+    /// Ends the channel from this side without a word: what the writer owes
+    /// goes out, then both halves are dropped (for the helper, the client's
+    /// stdin closes).
+    pub(crate) fn close(&self) {
+        self.shared.end(Ending::Closed, None);
     }
 
     /// Resolves when the channel has ended and its pipe halves are closed,

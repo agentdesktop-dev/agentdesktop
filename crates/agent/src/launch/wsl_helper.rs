@@ -169,33 +169,71 @@ pub(crate) const DAEMON_HELLO_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(5)
 };
 
+/// The longest changed path an end report carries, in bytes.
+#[cfg(target_os = "linux")]
+const REPORTED_PATH_BYTES: usize = 1024;
+
 /// The `REPORT` of the end of a launch, cut to one frame: as many of the
 /// changed paths (each cut to 1024 bytes) as fit, and `driftPathsTotal`.
-// STUB (tests first): all paths, no total, no cut.
 #[cfg(target_os = "linux")]
 pub(crate) fn ended_report(exit_code: Option<i32>, drift: &[String]) -> serde_json::Value {
-    serde_json::json!({"ended": {
-        "exitCode": exit_code,
-        "integrityDrift": !drift.is_empty(),
-        "driftPaths": drift,
-    }})
+    let report = |paths: &[&str]| {
+        serde_json::json!({"ended": {
+            "exitCode": exit_code,
+            "integrityDrift": !drift.is_empty(),
+            "driftPaths": paths,
+            "driftPathsTotal": drift.len(),
+        }})
+    };
+    let mut size = report(&[]).to_string().len();
+    let mut kept: Vec<&str> = Vec::new();
+    for path in drift {
+        let mut end = path.len().min(REPORTED_PATH_BYTES);
+        while !path.is_char_boundary(end) {
+            end -= 1;
+        }
+        let path = &path[..end];
+        // Its JSON form, and the comma before it.
+        let added = serde_json::Value::from(path).to_string().len() + usize::from(!kept.is_empty());
+        if size + added > crate::channel::MAX_PAYLOAD {
+            break;
+        }
+        size += added;
+        kept.push(path);
+    }
+    report(&kept)
 }
 
 /// What the helper prints when the client ends without a grant: the client's
 /// exit status tells an old client (its argument parser rejects `--channel`
 /// and it exits 2) from one that failed.
-// STUB (tests first)
 #[cfg(target_os = "linux")]
-pub(crate) fn no_grant_message(_client_exit: Option<i32>) -> String {
-    "the Windows agentdesktop client did not answer with a launch".to_owned()
+pub(crate) fn no_grant_message(client_exit: Option<i32>) -> String {
+    match client_exit {
+        Some(2) => {
+            "the Windows agentdesktop is older than this helper; update agentdesktop on Windows"
+                .to_owned()
+        }
+        _ => "the Windows agentdesktop client did not answer with a launch".to_owned(),
+    }
 }
 
 /// The one line the helper prints on stderr when the channel ended the
 /// launch instead of the box.
-// STUB (tests first)
 #[cfg(target_os = "linux")]
-pub(crate) fn channel_end_line(_ending: &crate::channel::Ending) -> String {
-    String::new()
+pub(crate) fn channel_end_line(ending: &crate::channel::Ending) -> String {
+    use crate::channel::{Ending, GoawayReason};
+    match ending {
+        Ending::GoAway(GoawayReason::Revoked) => "the launch's session was revoked on Windows",
+        Ending::GoAway(GoawayReason::Protocol) | Ending::Protocol(_) => {
+            "the channel to the Windows agentdesktop daemon failed"
+        }
+        Ending::GoAway(GoawayReason::Ended | GoawayReason::Stopping)
+        | Ending::Eof
+        | Ending::Io(_)
+        | Ending::Closed => "the Windows agentdesktop daemon ended the launch",
+    }
+    .to_owned()
 }
 
 /// What the forwarder in the helper needs to serve a launch's box over the
@@ -204,7 +242,10 @@ pub(crate) fn channel_end_line(_ending: &crate::channel::Ending) -> String {
 pub(crate) struct ChannelForwarderSpec {
     /// The uid whose connections are forwarded: the helper's own.
     pub uid: u32,
-    /// As [`ForwarderSpec::peer_uid`].
+    /// The uid owning the socket whose local address is the first argument
+    /// and whose remote address is the second (the accepted socket's own),
+    /// `None` when no row names that connection. In the helper it reads
+    /// `/proc/net/tcp` and `/proc/net/tcp6`; a test supplies a table.
     #[allow(clippy::type_complexity)]
     pub peer_uid: std::sync::Arc<
         dyn Fn(std::net::SocketAddr, std::net::SocketAddr) -> Option<u32> + Send + Sync,
@@ -217,13 +258,64 @@ pub(crate) struct ChannelForwarderSpec {
 /// opens a `relay` stream, bytes pass both ways with half-close, no preface.
 /// A peer of another uid, or without a row, is closed; at most
 /// [`FORWARDER_MAX_CONNECTIONS`] are held. Runs until it is dropped.
-// STUB (tests first): serves nothing.
 #[cfg(target_os = "linux")]
-pub(crate) async fn forward_channel(
-    _listener: tokio::net::TcpListener,
-    _spec: ChannelForwarderSpec,
+pub(crate) async fn forward_channel(listener: tokio::net::TcpListener, spec: ChannelForwarderSpec) {
+    use std::sync::Arc;
+
+    let spec = Arc::new(spec);
+    let room = Arc::new(tokio::sync::Semaphore::new(FORWARDER_MAX_CONNECTIONS));
+    // Dropping the forwarder ends its connections.
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let Ok(slot) = room.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let spec = spec.clone();
+                connections.spawn(async move {
+                    let _slot = slot;
+                    forward_over_channel(stream, peer, &spec).await;
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+/// One box connection: the peer check, a `relay` stream, then bytes both
+/// ways until both directions are closed or the stream is reset.
+#[cfg(target_os = "linux")]
+async fn forward_over_channel(
+    mut stream: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    spec: &ChannelForwarderSpec,
 ) {
-    std::future::pending::<()>().await;
+    // Only the helper's uid: the box runs as it. A connection from Windows
+    // (no row in mirrored mode, uid 0 through the NAT relay) or of another
+    // user of the distro must not reach the launch's relay.
+    let Ok(local) = stream.local_addr() else {
+        return;
+    };
+    let lookup = spec.peer_uid.clone();
+    let owner = tokio::task::spawn_blocking(move || lookup(peer, local))
+        .await
+        .ok()
+        .flatten();
+    if owner != Some(spec.uid) {
+        return;
+    }
+    let Ok(mut channel) = spec.mux.open(crate::channel::StreamKind::Relay) else {
+        return;
+    };
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel).await;
 }
 
 /// The most connections the forwarder holds: 128 tunnels plus model and git
@@ -438,21 +530,18 @@ const CLIENT_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10)
 const BOX_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Waits for the Windows client to exit, at most `limit`; then ends it. The
-/// user's command returns whether or not the client does.
+/// user's command returns whether or not the client does. Returns the
+/// client's exit code when it exited on its own.
 #[cfg(target_os = "linux")]
-fn finish_client(client: &mut std::process::Child, limit: std::time::Duration) {
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        match client.try_wait() {
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = client.kill();
-                let _ = client.wait();
-                return;
-            }
-            _ => return,
+async fn finish_client(
+    client: &mut tokio::process::Child,
+    limit: std::time::Duration,
+) -> Option<i32> {
+    match tokio::time::timeout(limit, client.wait()).await {
+        Ok(status) => status.ok().and_then(|status| status.code()),
+        Err(_) => {
+            let _ = client.kill().await;
+            None
         }
     }
 }
@@ -541,7 +630,6 @@ async fn run_launch(
     program: &str,
     args: Vec<String>,
 ) -> Result<i32, String> {
-    use std::io::{BufRead, Write};
     use std::os::unix::process::CommandExt;
 
     let Some(distro) = env.distro.clone() else {
@@ -549,6 +637,11 @@ async fn run_launch(
     };
     if env.in_box {
         return Err("refusing to start a launch from inside an agentdesktop box".to_owned());
+    }
+    // In NAT mode a connection from Windows reaches the forwarder as a
+    // socket of uid 0: a helper running as root would let it through.
+    if env.euid == 0 {
+        return Err("run the launcher as your distro user, not as root".to_owned());
     }
     // The launcher's name for Claude Code is the command's, as for `run`.
     let program = if program == "claude" {
@@ -570,18 +663,19 @@ async fn run_launch(
     // order instead of ending this process.
     let signal =
         |kind| tokio::signal::unix::signal(kind).map_err(|error| format!("watch signals: {error}"));
-    let mut interrupt = signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut hangup = signal(tokio::signal::unix::SignalKind::hangup())?;
-    let mut quit = signal(tokio::signal::unix::SignalKind::quit())?;
+    let mut signals = [
+        signal(tokio::signal::unix::SignalKind::interrupt())?,
+        signal(tokio::signal::unix::SignalKind::terminate())?,
+        signal(tokio::signal::unix::SignalKind::hangup())?,
+        signal(tokio::signal::unix::SignalKind::quit())?,
+    ];
     let launches = env.state_dir.join("wsl-launches");
     crate::secure_fs::ensure_private_dir(&launches)
         .map_err(|error| format!("prepare {}: {error:#}", launches.display()))?;
     sweep_dead(&launches);
 
     // The forwarder's port is bound before the launch is asked for: the
-    // daemon names it to the box under `egress: gateway`. The policy is not
-    // known before the grant, so the port is always passed on.
+    // daemon names it to the box as its relay.
     let forwarder = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|error| format!("bind the relay forwarder: {error}"))?;
@@ -592,7 +686,7 @@ async fn run_launch(
 
     // The Windows client: in a process group of its own, so the terminal's
     // signals stay with this process and the box.
-    let mut command = std::process::Command::new(windows_client);
+    let mut command = tokio::process::Command::new(windows_client);
     if let Some(socket) = windows_socket {
         command.arg("--socket").arg(socket);
     }
@@ -605,94 +699,118 @@ async fn run_launch(
             profile.program,
             "--box-port",
             &box_port,
+            "--channel",
+            CHANNEL_VERSION,
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|error| format!("start {}: {error}", windows_client.display()))?;
-    let mut to_client = client.stdin.take().ok_or("the client has no input")?;
+    let to_client = client.stdin.take().ok_or("the client has no input")?;
+    // The reader that reads the grant line is the channel's: bytes it holds
+    // after the line are the daemon's first frames.
     let mut from_client =
-        std::io::BufReader::new(client.stdout.take().ok_or("the client has no output")?);
-    // The client's output is read on a thread of its own: the wait for the
-    // grant can be as long as a sign-in on Windows, and a signal ends it.
-    // After the grant the output only ends: when it does, the daemon or the
-    // launch is gone.
-    let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
-    let (gone_tx, mut gone_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        let grant = from_client
-            .read_line(&mut line)
-            .map_err(|error| format!("read from the Windows agentdesktop client: {error}"))
-            .and_then(|_| parse_grant_line(&line));
-        let granted = grant.is_ok();
-        if grant_tx.send(grant).is_err() || !granted {
-            return;
-        }
-        let mut rest = String::new();
-        while matches!(from_client.read_line(&mut rest), Ok(read) if read > 0) {
-            rest.clear();
-        }
-        let _ = gone_tx.send(());
-    });
-    let stop = async {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-            _ = hangup.recv() => {}
-            _ = quit.recv() => {}
-        }
-    };
-    let grant = match grant_or_stop(grant_rx, stop).await {
-        Some(Ok(grant)) => grant,
-        Some(Err(message)) => {
-            finish_client(&mut client, CLIENT_EXIT_WAIT);
-            return Err(message);
-        }
-        // Stopped before there was a launch: the client goes, and with it
-        // whatever the daemon had begun for it.
-        None => {
-            let _ = client.kill();
-            let _ = client.wait();
+        tokio::io::BufReader::new(client.stdout.take().ok_or("the client has no output")?);
+    // The wait for the grant can be as long as a sign-in on Windows; a
+    // signal ends it.
+    let mut line = String::new();
+    let read = tokio::select! {
+        read = read_grant_line(&mut from_client, &mut line) => read,
+        () = any_signal(&mut signals) => {
+            // Stopped before there was a launch: the client goes, and with
+            // it whatever the daemon had begun for it.
+            let _ = client.kill().await;
             return Ok(STOPPED_EXIT);
         }
     };
-    let report = |to_client: &mut std::process::ChildStdin, value: serde_json::Value| {
-        let _ = writeln!(to_client, "{value}");
-        let _ = to_client.flush();
+    let grant = match read {
+        Ok(0) => {
+            drop(to_client);
+            let code = finish_client(&mut client, CLIENT_EXIT_WAIT).await;
+            return Err(no_grant_message(code));
+        }
+        Ok(_) => parse_grant_line(&line),
+        Err(error) => Err(format!(
+            "read from the Windows agentdesktop client: {error}"
+        )),
+    };
+    let grant = match grant {
+        Ok(grant) if grant.channel == Some(1) => grant,
+        other => {
+            // A grant without the channel comes from a client that does not
+            // speak it.
+            let message = other.map_or_else(|message| message, |_| no_grant_message(Some(2)));
+            drop(to_client);
+            finish_client(&mut client, CLIENT_EXIT_WAIT).await;
+            return Err(message);
+        }
     };
 
-    // Under `gateway` the box's requests that carry no pairing reach the
-    // Windows listener through the forwarder. It ends with this function.
-    let (box_proxy, _forwarding) = start_forwarding(forwarder, &grant);
-
     let launch_id = grant.launch_id.clone();
+    let mux = std::sync::Arc::new(crate::channel::Mux::start(
+        tokio::io::join(from_client, to_client),
+        crate::channel::Role::Helper,
+        &launch_id,
+    ));
+    // The box is built only once the daemon has answered on the channel.
+    let ready = tokio::select! {
+        ready = tokio::time::timeout(DAEMON_HELLO_WAIT, mux.ready()) => ready,
+        () = any_signal(&mut signals) => {
+            mux.close();
+            let _ = client.kill().await;
+            return Ok(STOPPED_EXIT);
+        }
+    };
+    if !matches!(ready, Ok(Ok(()))) {
+        mux.close();
+        finish_client(&mut client, CLIENT_EXIT_WAIT).await;
+        return Err("no channel to the Windows agentdesktop daemon".to_owned());
+    }
+
+    // The box's connections reach the relay through the forwarder and the
+    // channel, under every policy. It ends with this function.
+    let _forwarding = AbortOnDrop(tokio::spawn(forward_channel(
+        forwarder,
+        ChannelForwarderSpec {
+            // SAFETY: geteuid has no preconditions.
+            uid: unsafe { libc::geteuid() },
+            peer_uid: std::sync::Arc::new(|peer, local| {
+                let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+                crate::llm_proxy::tcp_peer_uid(
+                    &read("/proc/net/tcp"),
+                    &read("/proc/net/tcp6"),
+                    peer,
+                    local,
+                )
+            }),
+            mux: mux.clone(),
+        },
+    )));
+
     let launch_dir = launches.join(&launch_id);
-    let prepared = prepare_box(&env, &grant, profile, args, &launch_dir, box_proxy);
+    let prepared = prepare_box(&env, &grant, profile, args, &launch_dir, forwarder_address);
     let (executor, request_path, integrity_check, posture, cwd) = match prepared {
         Ok(prepared) => prepared,
         Err(message) => {
             super::remove_denied_stubs(&launch_dir);
             let _ = std::fs::remove_dir_all(&launch_dir);
-            report(
-                &mut to_client,
+            end_launch(
+                &mux,
+                &mut client,
                 serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
-            );
-            drop(to_client);
-            finish_client(&mut client, CLIENT_EXIT_WAIT);
+            )
+            .await;
             return Err(message);
         }
     };
-    report(
-        &mut to_client,
-        serde_json::json!({"started": {
-            "cwd": cwd,
-            "managedSettingsSource": posture.source,
-            "managedHooksLocked": posture.hooks_locked,
-            "managedMcpLocked": posture.mcp_locked,
-        }}),
-    );
+    // Not waited for: the box starts whatever the daemon answers.
+    let _ = mux.report(serde_json::json!({"started": {
+        "cwd": cwd,
+        "managedSettingsSource": posture.source,
+        "managedHooksLocked": posture.hooks_locked,
+        "managedMcpLocked": posture.mcp_locked,
+    }}));
 
     // The box, on this terminal. It dies with this process.
     let terminal = super::console::save_terminal();
@@ -716,12 +834,12 @@ async fn run_launch(
             let message = format!("start {}: {error}", executor.display());
             super::remove_denied_stubs(&launch_dir);
             let _ = std::fs::remove_dir_all(&launch_dir);
-            report(
-                &mut to_client,
+            end_launch(
+                &mux,
+                &mut client,
                 serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
-            );
-            drop(to_client);
-            finish_client(&mut client, CLIENT_EXIT_WAIT);
+            )
+            .await;
             return Err(message);
         }
     };
@@ -747,9 +865,11 @@ async fn run_launch(
         std::time::Duration::from_secs(60),
     );
     let mut drift = std::collections::BTreeSet::new();
-    let mut daemon_gone = false;
-    // A signal asks the box to end and kills it after the grace period; a
-    // launch the daemon no longer holds is killed at once.
+    // How the channel ended, when it ended before the box: the daemon no
+    // longer holds the launch, and the box is killed at once.
+    let mut channel_ended: Option<crate::channel::Ending> = None;
+    let mut closed = std::pin::pin!(mux.closed());
+    // A signal asks the box to end and kills it after the grace period.
     let mut kill_at: Option<tokio::time::Instant> = None;
     let exit_code = loop {
         let grace_over = async {
@@ -760,12 +880,9 @@ async fn run_launch(
         };
         let asked = tokio::select! {
             code = exit_rx.recv() => break code.flatten(),
-            _ = interrupt.recv() => true,
-            _ = terminate.recv() => true,
-            _ = hangup.recv() => true,
-            _ = quit.recv() => true,
-            _ = gone_rx.recv(), if !daemon_gone => {
-                daemon_gone = true;
+            () = any_signal(&mut signals) => true,
+            ending = &mut closed, if channel_ended.is_none() => {
+                channel_ended = Some(ending);
                 super::console::signal_tree(box_pid, libc::SIGKILL);
                 false
             }
@@ -788,24 +905,70 @@ async fn run_launch(
     super::remove_denied_stubs(&launch_dir);
     let _ = std::fs::remove_dir_all(&launch_dir);
     super::console::restore_terminal(terminal);
-    if !daemon_gone {
-        report(
-            &mut to_client,
-            serde_json::json!({"ended": {
-                "exitCode": exit_code,
-                "integrityDrift": !drift.is_empty(),
-                "driftPaths": drift.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
-            }}),
-        );
+    if let Some(ending) = channel_ended {
+        mux.close();
+        finish_client(&mut client, CLIENT_EXIT_WAIT).await;
+        eprintln!("agentdesktop: {}", channel_end_line(&ending));
+        return Ok(DAEMON_GONE_EXIT);
     }
-    drop(to_client);
-    finish_client(&mut client, CLIENT_EXIT_WAIT);
-    Ok(if daemon_gone {
-        eprintln!("agentdesktop: the Windows agentdesktop daemon ended the launch");
-        DAEMON_GONE_EXIT
-    } else {
-        exit_code.unwrap_or(1)
-    })
+    let drift: Vec<String> = drift
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    end_launch(&mux, &mut client, ended_report(exit_code, &drift)).await;
+    Ok(exit_code.unwrap_or(1))
+}
+
+/// Resolves on the first of the signals that end a launch in order.
+#[cfg(target_os = "linux")]
+async fn any_signal(signals: &mut [tokio::signal::unix::Signal; 4]) {
+    let [interrupt, terminate, hangup, quit] = signals;
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+        _ = hangup.recv() => {}
+        _ = quit.recv() => {}
+    }
+}
+
+/// The channel version the helper speaks, as passed to the client.
+#[cfg(target_os = "linux")]
+const CHANNEL_VERSION: &str = "1";
+
+/// How long the helper waits for the daemon's answer to `ended`.
+#[cfg(target_os = "linux")]
+const ENDED_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The longest first line the helper reads from the client; a grant is far
+/// shorter.
+#[cfg(target_os = "linux")]
+const GRANT_LINE_LIMIT: u64 = 64 * 1024;
+
+/// Reads the client's first line, at most [`GRANT_LINE_LIMIT`] bytes; what
+/// follows it stays in the reader, for the channel.
+#[cfg(target_os = "linux")]
+async fn read_grant_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut String,
+) -> std::io::Result<usize> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    reader.take(GRANT_LINE_LIMIT).read_line(line).await
+}
+
+/// Reports the end, waits for the daemon's answer (at most
+/// [`ENDED_ACK_WAIT`]), closes the channel, which closes the client's stdin,
+/// and lets the client exit.
+#[cfg(target_os = "linux")]
+async fn end_launch(
+    mux: &crate::channel::Mux,
+    client: &mut tokio::process::Child,
+    report: serde_json::Value,
+) {
+    if mux.report(report).is_ok() {
+        let _ = tokio::time::timeout(ENDED_ACK_WAIT, mux.next_ack()).await;
+    }
+    mux.close();
+    finish_client(client, CLIENT_EXIT_WAIT).await;
 }
 
 /// The program a launch runs. The policy's path comes first, then the one
@@ -877,7 +1040,7 @@ fn prepare_box(
     profile: &'static super::profile::ProgramProfile,
     args: Vec<String>,
     launch_dir: &Path,
-    box_proxy: Option<std::net::SocketAddr>,
+    relay: std::net::SocketAddr,
 ) -> Result<
     (
         PathBuf,
@@ -917,16 +1080,8 @@ fn prepare_box(
     }
     let executor = PathBuf::from(&grant.executor);
     super::host::bubblewrap_ready(&executor)?;
-    // The relay as the box's proxy: the forwarder under `gateway`, the
-    // Windows listener otherwise.
-    let relay: std::net::SocketAddr = match box_proxy {
-        Some(forwarder) => forwarder,
-        None => grant
-            .relay
-            .as_deref()
-            .and_then(|relay| relay.parse().ok())
-            .ok_or_else(|| "the launch names no relay address".to_owned())?,
-    };
+    // The relay as the box's proxy: the forwarder, which carries the box's
+    // connections over the channel.
     let engine = super::engine::mxc::MxcEngine;
     let box_relay = engine.box_relay(PathStyle::Posix, relay);
     let prepare = |error: anyhow::Error| format!("prepare launch: {error:#}");
@@ -1506,18 +1661,34 @@ mod run_tests {
         // The stand-in box leaves a marker at an absolute path when it runs.
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("box-ran");
-        let lab = Lab::new(&format!("touch '{}'", marker.display()), "cat > /dev/null");
+        let (lab, mut daemon) = Lab::channel(
+            &format!("touch '{}'", marker.display()),
+            serde_json::json!({}),
+        );
         std::fs::create_dir_all(lab.path("win/claude")).unwrap();
         std::os::unix::fs::symlink(lab.path("win/claude"), lab.path("home/.claude")).unwrap();
         let mountinfo = format!(
             "20 1 8:1 / / rw - ext4 /dev/sda rw\n90 20 0:50 / {} rw - 9p drvfs rw\n",
             lab.path("win").display()
         );
-        assert_eq!(lab.run(&mountinfo).await, 1);
+        let run_with = |mountinfo: String| {
+            let lab = lab.clone();
+            tokio::spawn(async move { lab.run(&mountinfo).await })
+        };
+        let task = run_with(mountinfo);
+        daemon.handshake().await;
+        let ended = daemon.report("ended").await.pop().unwrap();
+        assert!(ended.json()["ended"]["message"].is_string(), "{ended:?}");
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 1);
         assert!(!marker.exists(), "the box ran");
         assert!(lab.launch_dirs().is_empty());
         // The same launch without the Windows mount runs the box.
-        assert_eq!(lab.run("20 1 8:1 / / rw - ext4 /dev/sda rw\n").await, 0);
+        let task = run_with("20 1 8:1 / / rw - ext4 /dev/sda rw\n".to_owned());
+        daemon.handshake().await;
+        daemon.report("ended").await;
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
         assert!(marker.exists(), "the stand-in box did not run");
     }
 
@@ -2005,7 +2176,7 @@ mod run_tests {
 
     #[tokio::test]
     async fn a_helper_running_as_root_is_refused_before_the_client_starts() {
-        let lab = Lab::new("exit 0", "");
+        let (lab, mut daemon) = Lab::channel("exit 0", serde_json::json!({}));
         let mut env = lab.env("");
         env.euid = 0;
         let code = run(env, &lab.path("client"), None, "claude", Vec::new()).await;
@@ -2016,7 +2187,11 @@ mod run_tests {
         );
         assert!(lab.launch_dirs().is_empty());
         // The positive control: the same lab runs as an ordinary user.
-        assert_eq!(lab.run("").await, 0);
+        let task = running(&lab);
+        daemon.handshake().await;
+        daemon.report("ended").await;
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
     }
 
     #[tokio::test]
