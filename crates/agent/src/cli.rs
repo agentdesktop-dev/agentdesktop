@@ -668,29 +668,48 @@ pub(crate) async fn run_and_wait(
     if launch.console == LaunchConsole::Attached {
         crate::launch::console::ignore_ctrl_c();
     }
+    let mut unreachable = 0;
     loop {
         tokio::time::sleep(poll).await;
         let launches: Vec<Launch> = match client::get(socket, "/v1/launches").await {
             Ok(launches) => launches,
-            Err(error) => return (1, Some(one_line(&run_error_message(&error)))),
+            // The daemon answered: its refusal is the result.
+            Err(error) if error.is::<agentdesktop_client::StatusError>() => {
+                return (1, Some(one_line(&run_error_message(&error))));
+            }
+            // No answer. A launch ends with its daemon, so once the daemon
+            // stays away the session is over.
+            Err(_) => {
+                unreachable += 1;
+                if unreachable < DAEMON_GONE_POLLS {
+                    continue;
+                }
+                return (DAEMON_GONE_EXIT, Some(DAEMON_GONE_LINE.to_owned()));
+            }
         };
+        unreachable = 0;
         match launches.iter().find(|l| l.launch_id == launch.launch_id) {
             Some(found) if found.status == LaunchStatus::Exited => {
                 return (found.exit_code.unwrap_or(1), None);
             }
             Some(_) => {}
-            None => {
-                return (
-                    1,
-                    Some(format!(
-                        "launch {} is no longer known to the daemon",
-                        launch.launch_id
-                    )),
-                );
-            }
+            // A daemon that does not know the launch is a new one: the one
+            // that started it is gone, and the launch with it.
+            None => return (DAEMON_GONE_EXIT, Some(DAEMON_GONE_LINE.to_owned())),
         }
     }
 }
+
+/// `run --wait`'s exit code when the daemon went away during the launch (the
+/// code of the WSL helper for the same case).
+pub(crate) const DAEMON_GONE_EXIT: i32 = 3;
+
+/// How many polls in a row must go unanswered before the daemon counts as
+/// gone.
+const DAEMON_GONE_POLLS: u32 = 3;
+
+const DAEMON_GONE_LINE: &str =
+    "the agentdesktop daemon stopped or was restarted; this session was ended. Start it again.";
 
 /// Joins the lines of an error message into one, for `--wait`'s single
 /// stderr line.
@@ -1155,7 +1174,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn an_id_that_vanishes_mid_wait_is_reported_and_exits_1() {
+        async fn an_id_that_vanishes_mid_wait_is_a_session_the_daemon_ended() {
             let running = launch_json(LaunchStatus::Running, None);
             let daemon = fake_daemon(
                 "evicted",
@@ -1164,17 +1183,15 @@ mod tests {
             );
             let (code, line) =
                 run_and_wait(&daemon.socket, &request(), Duration::from_millis(1)).await;
-            assert_eq!(code, 1);
-            assert_eq!(
-                line,
-                Some("launch 0123456789abcdef is no longer known to the daemon".to_owned())
-            );
+            assert_eq!(code, 3);
+            let line = line.unwrap();
+            assert!(line.contains("this session was ended"), "{line}");
         }
 
         /// Serves exactly the POST `/v1/launch`, then stops: the socket file
         /// is removed, so the first poll's connect fails (unreachable mid-wait).
         #[tokio::test]
-        async fn an_unreachable_daemon_while_waiting_exits_1_with_one_line() {
+        async fn an_unreachable_daemon_while_waiting_exits_3_and_says_the_session_ended() {
             let running = launch_json(LaunchStatus::Running, None);
             let socket = std::env::temp_dir().join(format!(
                 "agentdesktop-cli-test-{}-midwait.sock",
@@ -1209,9 +1226,10 @@ mod tests {
             });
             let (code, line) = run_and_wait(&socket, &request(), Duration::from_millis(1)).await;
             task.abort();
-            assert_eq!(code, 1);
+            assert_eq!(code, 3);
             let line = line.unwrap();
             assert_eq!(line.lines().count(), 1, "{line}");
+            assert!(line.contains("daemon stopped or was restarted"), "{line}");
         }
     }
 

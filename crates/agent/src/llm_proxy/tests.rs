@@ -4604,10 +4604,10 @@ fn gitconfig_file_lifecycle() {
             0o600
         );
     }
-    // The sweep removes it secrets-first even while the box still runs
+    // The sweep removes it secrets-first even when the box does not end
     // (the launch directory itself is kept for a live pid).
     std::fs::write(launch_dir.join("pid"), "1 2").unwrap();
-    crate::launch::sweep(state_dir.path(), &|_, _| true).unwrap();
+    crate::launch::sweep(state_dir.path(), &|_, _| true, &|_, _| {}).unwrap();
     assert!(launch_dir.is_dir());
     assert!(
         !path.exists(),

@@ -1769,10 +1769,20 @@ fn make_launch_dir(state: &Path, id: &str, pid_file: Option<&str>) -> PathBuf {
     dir
 }
 
+/// The sweep's `end`, for a launch that must not be ended.
+fn never_ended(pid: u32, _start: u64) {
+    panic!("process {pid} is not a launch to end");
+}
+
 #[test]
 fn sweep_of_a_state_directory_without_launches_succeeds() {
     let temp = tempfile::tempdir().unwrap();
-    sweep(temp.path(), &|_, _| panic!("no launches, nothing to ask")).unwrap();
+    sweep(
+        temp.path(),
+        &|_, _| panic!("no launches, nothing to ask"),
+        &never_ended,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1781,10 +1791,14 @@ fn sweep_removes_the_whole_directory_of_a_launch_whose_process_is_gone() {
     let dir = make_launch_dir(temp.path(), "dead", Some("4242 133700000000000000"));
     let asked = RefCell::new(Vec::new());
 
-    sweep(temp.path(), &|pid, start| {
-        asked.borrow_mut().push((pid, start));
-        false
-    })
+    sweep(
+        temp.path(),
+        &|pid, start| {
+            asked.borrow_mut().push((pid, start));
+            false
+        },
+        &never_ended,
+    )
     .unwrap();
 
     assert!(!dir.exists());
@@ -1792,15 +1806,34 @@ fn sweep_removes_the_whole_directory_of_a_launch_whose_process_is_gone() {
 }
 
 #[test]
-fn sweep_removes_only_the_secrets_of_a_launch_that_is_still_running() {
+fn sweep_ends_a_launch_that_is_still_running_and_removes_its_directory() {
     let temp = tempfile::tempdir().unwrap();
     let dir = make_launch_dir(temp.path(), "alive", Some("4242 133700000000000000"));
+    let ended = RefCell::new(Vec::new());
 
-    sweep(temp.path(), &|pid, start| {
-        pid == 4242 && start == 133_700_000_000_000_000
+    sweep(
+        temp.path(),
+        &|pid, start| pid == 4242 && start == 133_700_000_000_000_000 && ended.borrow().is_empty(),
+        &|pid, start| ended.borrow_mut().push((pid, start)),
+    )
+    .unwrap();
+
+    assert_eq!(&*ended.borrow(), &[(4242, 133_700_000_000_000_000)]);
+    assert!(!dir.exists(), "nothing of an ended launch is kept");
+}
+
+#[test]
+fn sweep_keeps_the_directory_but_not_the_secrets_of_a_launch_that_does_not_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = make_launch_dir(temp.path(), "alive", Some("4242 133700000000000000"));
+    let asked_to_end = RefCell::new(0);
+
+    sweep(temp.path(), &|pid, _| pid == 4242, &|_, _| {
+        *asked_to_end.borrow_mut() += 1
     })
     .unwrap();
 
+    assert_eq!(*asked_to_end.borrow(), 1);
     assert!(
         !dir.join("credential").exists(),
         "the credential is no longer refreshed"
@@ -1816,20 +1849,33 @@ fn sweep_handles_live_and_dead_launches_side_by_side() {
     let temp = tempfile::tempdir().unwrap();
     let alive = make_launch_dir(temp.path(), "alive", Some("100 1"));
     let dead = make_launch_dir(temp.path(), "dead", Some("200 2"));
+    let ended = RefCell::new(Vec::new());
 
-    sweep(temp.path(), &|pid, _| pid == 100).unwrap();
+    sweep(
+        temp.path(),
+        &|pid, _| pid == 100 && ended.borrow().is_empty(),
+        &|pid, _| ended.borrow_mut().push(pid),
+    )
+    .unwrap();
 
-    assert!(alive.is_dir() && !alive.join("credential").exists());
+    assert_eq!(&*ended.borrow(), &[100], "only the live launch is ended");
+    assert!(!alive.exists());
     assert!(!dead.exists());
 }
 
 #[test]
 fn sweep_does_not_treat_a_reused_pid_as_the_launch() {
-    // The start time is part of the identity: same pid, different creation time.
+    // The start time is part of the identity: same pid, different creation
+    // time. The process that now has the pid is not ended.
     let temp = tempfile::tempdir().unwrap();
     let dir = make_launch_dir(temp.path(), "reused", Some("4242 1"));
 
-    sweep(temp.path(), &|pid, start| pid == 4242 && start == 2).unwrap();
+    sweep(
+        temp.path(),
+        &|pid, start| pid == 4242 && start == 2,
+        &never_ended,
+    )
+    .unwrap();
 
     assert!(!dir.exists());
 }

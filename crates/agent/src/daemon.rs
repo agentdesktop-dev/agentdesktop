@@ -628,7 +628,11 @@ where
         // runs only after bind succeeds, so a duplicate daemon mutates nothing.
         let state_dir = args.state_dir.clone();
         Some(bind_then_sweep(&socket, &sddl, || {
-            if let Err(error) = launch::sweep(&state_dir, &launch::host::process_alive) {
+            if let Err(error) = launch::sweep(
+                &state_dir,
+                &launch::host::process_alive,
+                &launch::host::end_process_tree,
+            ) {
                 tracing::warn!(error = %format!("{error:#}"), "sweep of previous sandboxed launches failed");
             }
         })?)
@@ -646,7 +650,11 @@ where
                 socket = %socket.display(),
                 "another daemon answers on the socket; previous launches are left as they are"
             );
-        } else if let Err(error) = launch::sweep(&args.state_dir, &launch::host::process_alive) {
+        } else if let Err(error) = launch::sweep(
+            &args.state_dir,
+            &launch::host::process_alive,
+            &launch::host::end_process_tree,
+        ) {
             tracing::warn!(error = %format!("{error:#}"), "sweep of previous sandboxed launches failed");
         }
     }

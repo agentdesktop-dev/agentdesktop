@@ -302,8 +302,10 @@ the box opens in its own console window. Notes:
 - **Failures** produce exactly one stderr line and exit code 1: daemon not
   running or unreachable (fail-closed, nothing native is started; no launcher
   contains the vendor binary's path, so no failure mode can fall back to a
-  native run), a refused launch request, or a launch evicted or lost to a
-  daemon restart while waiting.
+  native run) or a refused launch request.
+- **The daemon stops during a session** (an upgrade, a restart, a crash): the
+  box ends with it. The launcher prints one line saying that the session was
+  ended and exits with code 3.
 - **Ctrl+C**: in the same-terminal case it reaches the boxed program (which
   handles it as when run directly) and the launcher keeps waiting. In the
   windowed fallback it stops the waiting launcher only; the boxed program

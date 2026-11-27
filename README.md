@@ -1050,9 +1050,12 @@ stops the executor first), or when the executor exits within three seconds
 (its last log lines are in the message). If the daemon can no longer watch a
 running sandboxed session, it stops it. Launches are listed by
 `GET /v1/launches` (running ones plus the last 32 that exited; each carries
-its `sessionId`, and `integrityDrift: true` once a change was detected). A daemon restart keeps running boxes alive but revokes
-their relay sessions: at startup the daemon removes the request files of
-every earlier launch, and the directory of a launch whose box has exited. Residual risk: on Windows a read-only file inside
+its `sessionId`, and `integrityDrift: true` once a change was detected). A sandboxed session
+ends with its daemon: when the daemon stops or is restarted, for whatever
+reason, the operating system ends the boxes it started (a job object on
+Windows, the parent-death signal on Linux), and a waiting `run --wait` prints
+that the session was ended and exits with code 3. At startup the daemon
+removes what earlier launches left behind and ends a box it still finds. Residual risk: on Windows a read-only file inside
 a read-write folder can be replaced from the box (write a temp file, rename over
 it; Claude Code's own atomic save does this). That covers every read-only entry
 above that sits inside a writable folder: `~\.claude\settings.json` (hooks,
@@ -1082,8 +1085,8 @@ file), and the launch shows `integrityDrift: true` in
 `GET /v1/launches`. Changes are not undone. A change is not proof that the box made it:
 the daemon's own reconcile when its configuration changes, Claude Code saving settings
 (inside or outside the box), git writing `.git\config`, and other boxes in the same
-workspace all register. A daemon restart drops the recorded state of running boxes
-without a check. The daemon's own
+workspace all register. A daemon stop ends the running boxes
+without a last check. The daemon's own
 directory (and the launched program's directory) is granted read-only recursively,
 so running a portable `agentdesktop.exe` or `claude.exe` from inside the profile
 widens that grant to everything under it except the denied entries (install under
@@ -1410,9 +1413,8 @@ request that presents the session's pairing, whether the proxy then forwards
 or refuses it, so a session in use never expires on its own). Revoking a
 session refuses its next request; a response already streaming completes. A daemon
 holds at most 64 unexpired sessions (`429`); expired ones are dropped every
-60 seconds. A daemon restart drops all sessions: the sandboxed program then
-gets `403 pairing_invalid` on its next request and has to be started again
-with a new session. Each request on `/sandbox` leaves one line in the daemon
+60 seconds. A daemon restart drops all sessions and ends the sandboxed
+programs that ran on them; they have to be started again. Each request on `/sandbox` leaves one line in the daemon
 log, `LLM proxy sandbox request`, with the session id, client id, method, path
 (prefix stripped, no query), status, refusal code, request and response bytes,
 duration and outcome. A completed or refused request has `outcome=complete`;

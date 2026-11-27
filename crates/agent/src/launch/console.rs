@@ -799,6 +799,7 @@ mod imp {
             // from a process without a console, and CREATE_NO_WINDOW would
             // allocate a windowless one (lab AC-2, first run).
             .creation_flags(DETACHED_PROCESS);
-        command.spawn()
+        // In the daemon's job, so the helper and its box end with the daemon.
+        crate::launch::host::windows::spawn_tied(command, DETACHED_PROCESS)
     }
 }

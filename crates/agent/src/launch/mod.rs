@@ -3170,11 +3170,20 @@ fn copy_log_lines(launch_id: &str, log_path: &Path, offset: u64) -> u64 {
     offset + complete as u64 + 1
 }
 
+/// How long the sweep waits for a launch it ended to be gone.
+const SWEEP_END_WAIT: Duration = Duration::from_secs(2);
+
 /// Removes what a previous daemon left behind in `<state_dir>\launches`:
-/// `credential\`, `request.json` and `git_config` of every launch, and the whole launch
-/// directory when `<launch_dir>\pid` (`"<pid> <start_time>"`) no longer names a
-/// live process according to `alive(pid, start_time)`.
-pub fn sweep(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> anyhow::Result<()> {
+/// the secrets of every launch first, then the whole launch directory. A
+/// launch whose `<launch_dir>\pid` (`"<pid> <start_time>"`) still names a
+/// live process according to `alive(pid, start_time)` is ended with
+/// `end(pid, start_time)`: a launch belongs to the daemon that started it
+/// and does not outlive it. Its directory stays only if it does not end.
+pub fn sweep(
+    state_dir: &Path,
+    alive: &dyn Fn(u32, u64) -> bool,
+    end: &dyn Fn(u32, u64),
+) -> anyhow::Result<()> {
     let launches = state_dir.join("launches");
     let entries = match std::fs::read_dir(&launches) {
         Ok(entries) => entries,
@@ -3196,10 +3205,10 @@ pub fn sweep(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> anyhow::Resu
             continue;
         }
         let launch_id = entry.file_name().to_string_lossy().into_owned();
-        let live = std::fs::read_to_string(dir.join("pid"))
+        let process = std::fs::read_to_string(dir.join("pid"))
             .ok()
             .and_then(|text| parse_pid_file(&text))
-            .is_some_and(|(pid, start_time)| alive(pid, start_time));
+            .filter(|(pid, start_time)| alive(*pid, *start_time));
         // Secrets go first either way, so a directory that cannot be removed
         // as a whole never keeps a token behind. The generated gitconfig and
         // the box's environment file are among them: they carry the launch's
@@ -3221,16 +3230,29 @@ pub fn sweep(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> anyhow::Resu
                 tracing::warn!(launch_id, %error, path = %secret.display(), "failed to remove a launch secret");
             }
         }
-        if live {
+        if let Some((pid, start_time)) = process {
+            end(pid, start_time);
+            let deadline = std::time::Instant::now() + SWEEP_END_WAIT;
+            while alive(pid, start_time) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive(pid, start_time) {
+                tracing::warn!(
+                    launch_id,
+                    pid,
+                    "a launch of the previous daemon could not be ended; its relay session is gone"
+                );
+                continue;
+            }
             tracing::info!(
                 launch_id,
-                "launch {launch_id} still running; the restart revoked its relay session"
+                pid,
+                "ended a launch the previous daemon left running"
             );
-        } else {
-            remove_denied_stubs(&dir);
-            if let Err(error) = std::fs::remove_dir_all(&dir) {
-                tracing::warn!(launch_id, %error, "failed to remove a stale launch directory");
-            }
+        }
+        remove_denied_stubs(&dir);
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            tracing::warn!(launch_id, %error, "failed to remove a stale launch directory");
         }
     }
     Ok(())

@@ -311,14 +311,15 @@ impl Executor for ProcessExecutor {
                 .ok_or_else(|| io::Error::other("the terminal client is gone"))?;
             // Kept by the resize watcher; `None` when output is no terminal.
             let terminal = streams.stdout.try_clone().ok();
-            let mut child = Command::new(executor)
+            let mut command = Command::new(executor);
+            command
                 .arg("--log-file")
                 .arg(log)
                 .arg(request)
                 .stdin(streams.stdin)
                 .stdout(streams.stdout)
-                .stderr(streams.stderr)
-                .spawn()?;
+                .stderr(streams.stderr);
+            let mut child = spawn_tied(command)?;
             // From here an early exit is the program's own result.
             if let Some(launch_dir) = request.parent() {
                 let _ = std::fs::write(launch_dir.join(super::console::ATTACH_STARTED_MARKER), b"");
@@ -346,8 +347,7 @@ impl Executor for ProcessExecutor {
         #[cfg(all(not(windows), not(target_os = "linux")))]
         let _ = console;
         // The daemon opens the log file itself (it inherits the launch
-        // directory's private DACL); the executor only inherits the handle, so
-        // a daemon stop later never breaks the box's output.
+        // directory's private DACL); the executor only inherits the handle.
         let stdout = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -360,16 +360,16 @@ impl Executor for ProcessExecutor {
             .stdout(stdout)
             .stderr(stderr);
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
+        let mut child = {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
             // The child gets its own stdio; the daemon's own standard handles
             // (a log redirect under a scheduled task) must not travel with it
             // into the box (lab F4: the box kept the daemon log open).
             windows::stop_inheriting_standard_handles();
-        }
-        let mut child = command.spawn()?;
+            windows::spawn_tied(command, CREATE_NO_WINDOW)?
+        };
+        #[cfg(not(windows))]
+        let mut child = spawn_tied(command)?;
         let pid = child.id();
         // Without its creation time the sweep could not tell this box from a
         // reused pid later; better not to start it at all.
@@ -391,6 +391,77 @@ impl Executor for ProcessExecutor {
         }))
     }
 }
+
+/// Starts a launch's process so that it ends when the daemon does: the
+/// kernel signals it when the thread that started it ends, so all of them are
+/// started from one thread that lives as long as this process. A child that
+/// finds the daemon already gone does not start.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_tied(mut command: Command) -> io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::{OnceLock, mpsc};
+
+    type Job = (Command, mpsc::Sender<io::Result<Child>>);
+    static SPAWNER: OnceLock<std::sync::Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+
+    // SAFETY: getpid is a plain system call.
+    let daemon = unsafe { libc::getpid() };
+    // SAFETY: prctl, getppid and the error path are async-signal-safe and
+    // touch only the child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != daemon {
+                return Err(io::Error::other("the daemon is gone"));
+            }
+            Ok(())
+        });
+    }
+    let spawner = SPAWNER.get_or_init(|| {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("launch-spawner".to_owned())
+            .spawn(move || {
+                for (mut command, reply) in queue {
+                    let _ = reply.send(command.spawn());
+                }
+            })
+            .expect("start the launch spawner thread");
+        std::sync::Mutex::new(jobs)
+    });
+    let (reply, answer) = mpsc::channel();
+    spawner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .send((command, reply))
+        .map_err(|_| io::Error::other("the launch spawner thread is gone"))?;
+    answer
+        .recv()
+        .map_err(|_| io::Error::other("the launch spawner thread is gone"))?
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub(crate) fn spawn_tied(mut command: Command) -> io::Result<Child> {
+    command.spawn()
+}
+
+/// Ends a process a previous daemon left behind, with everything below it.
+#[cfg(target_os = "linux")]
+pub fn end_process_tree(pid: u32, start_time: u64) {
+    if process_alive(pid, start_time) {
+        super::console::signal_tree(pid, libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+pub fn end_process_tree(pid: u32, start_time: u64) {
+    windows::end_process_tree(pid, start_time);
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn end_process_tree(_pid: u32, _start_time: u64) {}
 
 #[cfg(windows)]
 fn process_start_time(child: &Child) -> anyhow::Result<u64> {
@@ -679,6 +750,189 @@ pub(crate) mod windows {
                     tracing::debug!("SetHandleInformation failed for handle {which:?}");
                 }
             }
+        }
+    }
+
+    /// The job every launch of this daemon is put into. Its only handle is
+    /// this process's and is never closed, so Windows ends every process in
+    /// the job when the daemon process ends, however it ends.
+    fn daemon_job() -> std::io::Result<HANDLE> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        static JOB: std::sync::OnceLock<Result<usize, i32>> = std::sync::OnceLock::new();
+        let job = JOB.get_or_init(|| {
+            // SAFETY: no attributes and no name.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+            // SAFETY: plain data, zero is a valid value for every field.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: the info struct is valid for the documented size.
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if configured == 0 {
+                let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // SAFETY: the handle was just created and is closed once.
+                unsafe { CloseHandle(job) };
+                return Err(error);
+            }
+            Ok(job as usize)
+        });
+        match job {
+            Ok(job) => Ok(*job as HANDLE),
+            Err(code) => Err(std::io::Error::from_raw_os_error(*code)),
+        }
+    }
+
+    /// Starts a launch's process so that it ends when the daemon does: it is
+    /// created suspended, put into [`daemon_job`] and only then let run, so
+    /// nothing it starts can be outside the job. A process that cannot be put
+    /// into the job is not started.
+    pub(crate) fn spawn_tied(
+        mut command: std::process::Command,
+        creation_flags: u32,
+    ) -> std::io::Result<std::process::Child> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+        let job = daemon_job()?;
+        command.creation_flags(creation_flags | CREATE_SUSPENDED);
+        let mut child = command.spawn()?;
+        // SAFETY: both handles are open.
+        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
+        let started = if assigned == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            resume_process(child.id())
+        };
+        if let Err(error) = started {
+            let _ = child.kill();
+            return Err(std::io::Error::other(format!(
+                "tie the launch to the daemon: {error}"
+            )));
+        }
+        Ok(child)
+    }
+
+    /// Lets a process that was created suspended run: resumes its threads.
+    fn resume_process(pid: u32) -> std::io::Result<()> {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+        // SAFETY: plain system call.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let snapshot = Handle(snapshot);
+        // SAFETY: THREADENTRY32 is plain data; dwSize is set as documented.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = 0;
+        // SAFETY: valid snapshot handle and entry buffer.
+        if unsafe { Thread32First(snapshot.0, &mut entry) } != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    // SAFETY: plain system call with a thread id from the snapshot.
+                    let thread =
+                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                    if !thread.is_null() {
+                        let thread = Handle(thread);
+                        // SAFETY: the handle is open with the right to resume.
+                        if unsafe { ResumeThread(thread.0) } != u32::MAX {
+                            resumed += 1;
+                        }
+                    }
+                }
+                // SAFETY: valid snapshot handle and entry buffer.
+                if unsafe { Thread32Next(snapshot.0, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        if resumed == 0 {
+            return Err(std::io::Error::other(format!(
+                "no thread of process {pid} could be resumed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Every process as `(pid, parent pid)`.
+    fn process_list() -> anyhow::Result<Vec<(u32, u32)>> {
+        // SAFETY: plain system call.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).context("snapshot the process list");
+        }
+        let snapshot = Handle(snapshot);
+        // SAFETY: PROCESSENTRY32W is plain data; dwSize is set as documented.
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut processes: Vec<(u32, u32)> = Vec::new();
+        // SAFETY: valid snapshot handle and entry buffer.
+        if unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0 {
+            loop {
+                processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                // SAFETY: valid snapshot handle and entry buffer.
+                if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(processes)
+    }
+
+    /// Ends the process `pid` that started at `start_time`, and every
+    /// process below it that was created after it (a parent pid is not
+    /// updated when a parent exits, so an older process can name a reused
+    /// pid). The tree is ended from the root down, so nothing restarts a
+    /// child that was just ended.
+    pub(super) fn end_process_tree(pid: u32, start_time: u64) {
+        if !process_alive(pid, start_time) {
+            return;
+        }
+        let processes = process_list().unwrap_or_default();
+        let mut tree = vec![pid];
+        let mut next = 0;
+        while next < tree.len() {
+            let parent = tree[next];
+            next += 1;
+            for (child, parent_pid) in &processes {
+                if *parent_pid != parent || tree.contains(child) {
+                    continue;
+                }
+                let created = open_process(*child).and_then(|process| creation_time(process.0));
+                if created.is_ok_and(|created| created >= start_time) {
+                    tree.push(*child);
+                }
+            }
+        }
+        for pid in tree {
+            // SAFETY: plain system call with valid arguments.
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if handle.is_null() {
+                continue;
+            }
+            let handle = Handle(handle);
+            // SAFETY: the handle is open with the right to terminate.
+            unsafe { TerminateProcess(handle.0, 1) };
         }
     }
 
