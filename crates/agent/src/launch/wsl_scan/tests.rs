@@ -1843,7 +1843,14 @@ fn the_runner_starts_the_program_with_the_arguments_and_environment_as_given() {
             "wsl-scan"
         ]
     );
-    assert_eq!(command.get_envs().count(), 0);
+    let envs: Vec<_> = command.get_envs().collect();
+    assert_eq!(
+        envs,
+        [(
+            std::ffi::OsStr::new("WSL_UTF8"),
+            Some(std::ffi::OsStr::new("1"))
+        )]
+    );
     let list = build_command(Path::new("wsl.exe"), &list_command());
     let envs: Vec<_> = list.get_envs().collect();
     assert_eq!(
@@ -1949,4 +1956,156 @@ mod os_runner {
             }
         }
     }
+}
+
+// --- What the scanner could not read, the log volume, links, and text.
+
+#[tokio::test(start_paused = true)]
+async fn the_scan_call_asks_wsl_for_utf8_messages_too() {
+    let mut rig = Rig::one(answer(vec![]));
+    rig.tick(T0).await;
+    let call = rig.runner.scan_calls("Ubuntu").remove(0);
+    assert!(
+        call.env.contains(&("WSL_UTF8".to_owned(), "1".to_owned())),
+        "{:?}",
+        call.env
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_errors_is_ok_and_names_the_first_error() {
+    let text = serde_json::json!({
+        "version": 1,
+        "agentdesktopVersion": "0.9.0",
+        "processes": [],
+        "errors": ["pid 7: read its user namespace: Permission denied", "second"],
+    })
+    .to_string();
+    let mut rig = Rig::one(text);
+    rig.tick(T0).await;
+    let result = rig.distro("Ubuntu");
+    assert_eq!(result.scanner, WslScannerState::Ok);
+    let error = result.error.unwrap();
+    assert!(error.contains("pid 7"), "{error}");
+    assert!(!error.contains("second"), "{error}");
+}
+
+#[test]
+fn a_scanner_that_cannot_see_the_processes_is_failed_with_its_reason() {
+    let stderr = format!(
+        "{} : read the scanner's own user namespace: Permission denied\n",
+        crate::launch::wsl_scanner::BLIND_REFUSAL
+    );
+    let (state, error) = failed_call(Some(1), stderr.as_bytes());
+    assert_eq!(state, WslScannerState::Failed);
+    assert!(error.unwrap().contains("own user namespace"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_new_violations_of_one_scan_get_sixteen_log_lines_and_one_for_the_rest() {
+    let (logs, _guard) = crate::launch::tests::capture_logs();
+    let processes = (0..20u32)
+        .map(|pid| proc_json(9000 + pid, 1, CLAUDE, 1000, false))
+        .collect();
+    let mut rig = Rig::one(answer(processes));
+    rig.tick(T0).await;
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 20);
+    let text = logs.text();
+    let single = text
+        .lines()
+        .filter(|line| line.contains("runs outside a box in a WSL distro") && line.contains("pid"))
+        .count();
+    assert_eq!(single, 16, "{text}");
+    let rest: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("than are logged one by one"))
+        .collect();
+    assert_eq!(rest.len(), 1, "{text}");
+    assert!(rest[0].contains('4'), "{}", rest[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_process_matched_through_a_link_counts_for_the_linked_program() {
+    let link = "/usr/local/bin/claude-code";
+    let mut process = proc_json(10, 100, CLAUDE, 1000, false);
+    process["matched"] = link.into();
+    let mut rig = Rig::one(answer(vec![process]));
+    let programs = [WrapProgram {
+        program: "claude-code",
+        linux_executable: Some(link.to_owned()),
+    }];
+    rig.scan.tick(&programs, T0).await;
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 1);
+    // A match the distro names for a path nobody watches counts nothing.
+    let mut other = proc_json(11, 110, "/opt/x", 1000, false);
+    other["matched"] = "/opt/unwatched".into();
+    rig.runner
+        .scanner("Ubuntu", Scanner::Stdout(answer(vec![other])));
+    rig.scan.tick(&programs, T0 + 60).await;
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_process_that_is_reported_boxed_for_a_while_is_not_counted_again() {
+    let mut rig = Rig::one(answer(vec![proc_json(10, 100, CLAUDE, 1000, false)]));
+    rig.tick(T0).await;
+    // Its namespace could not be read on this tick: boxed, still running.
+    rig.runner.scanner(
+        "Ubuntu",
+        Scanner::Stdout(answer(vec![proc_json(10, 100, CLAUDE, 1000, true)])),
+    );
+    rig.tick(T0 + 60).await;
+    rig.runner.scanner(
+        "Ubuntu",
+        Scanner::Stdout(answer(vec![proc_json(10, 100, CLAUDE, 1000, false)])),
+    );
+    rig.tick(T0 + 120).await;
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 1);
+    // Once the scanner no longer sees it, the same key is a new process.
+    rig.runner
+        .scanner("Ubuntu", Scanner::Stdout(answer(vec![])));
+    rig.tick(T0 + 180).await;
+    rig.runner.scanner(
+        "Ubuntu",
+        Scanner::Stdout(answer(vec![proc_json(10, 100, CLAUDE, 1000, false)])),
+    );
+    rig.tick(T0 + 240).await;
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 2);
+}
+
+#[test]
+fn text_from_a_scanner_loses_invisible_and_direction_changing_characters() {
+    for hidden in [
+        '\u{202e}', '\u{202a}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200d}', '\u{200f}',
+        '\u{2028}', '\u{2029}', '\u{feff}', '\u{00ad}', '\u{061c}', '\u{2060}',
+    ] {
+        let text = reported(&format!("ab{hidden}cd"));
+        assert!(!text.contains(hidden), "{hidden:?} in {text:?}");
+        assert_eq!(text, "ab cd");
+    }
+    assert_eq!(reported("1.0.0-\u{fc}"), "1.0.0-\u{fc}");
+}
+
+#[test]
+fn the_unknown_subcommand_rule_matches_what_the_command_line_parser_prints() {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        command: crate::cli::ClientCommand,
+    }
+    let error = <Cli as clap::Parser>::try_parse_from(["agentdesktop", "no-such-command"])
+        .err()
+        .expect("an unknown subcommand is refused");
+    let stderr = error.render().to_string();
+    assert!(
+        UNKNOWN_SUBCOMMAND.matches(Some(error.exit_code()), &stderr),
+        "{}: {stderr}",
+        error.exit_code()
+    );
+    assert_eq!(
+        failed_call(Some(error.exit_code()), stderr.as_bytes()).0,
+        WslScannerState::TooOld
+    );
 }

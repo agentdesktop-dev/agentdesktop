@@ -45,6 +45,9 @@ pub(crate) const MAX_SCANNED_PROCESSES: usize = 4096;
 pub(crate) const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// The longest scanner text (an error, its version) the daemon keeps.
 const MAX_REPORTED_CHARS: usize = 200;
+/// How many new violations of one scan get a log line each; the rest are
+/// counted in one more line.
+const VIOLATIONS_LOGGED: usize = 16;
 /// How many of a scanner's own errors are logged per scan.
 const SCANNER_ERRORS_LOGGED: usize = 8;
 /// A call into a distro slower than this probably started the distro: it
@@ -127,11 +130,25 @@ fn utf16le(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Characters that change how text reads without showing: controls, line
+/// and paragraph separators and other whitespace than the space, zero-width
+/// characters and marks, and bidirectional embeddings, overrides and
+/// isolates.
+fn hidden_or_control(ch: char) -> bool {
+    ch.is_control()
+        || (ch.is_whitespace() && ch != ' ')
+        || matches!(ch,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{feff}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}')
+}
+
 /// At most [`MAX_REPORTED_CHARS`] characters of untrusted text, without
-/// control characters.
+/// control, invisible or direction-changing characters.
 fn reported(text: &str) -> String {
     text.chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| if hidden_or_control(ch) { ' ' } else { ch })
         .take(MAX_REPORTED_CHARS)
         .collect::<String>()
         .trim()
@@ -275,7 +292,9 @@ fn scan_command(distro: &str, agentdesktop: &str, request: Vec<u8>) -> WslComman
             agentdesktop.to_owned(),
             "wsl-scan".to_owned(),
         ],
-        env: Vec::new(),
+        // What wsl.exe itself writes (no such distro, a failed start) in
+        // UTF-8, like the distro's output, so that one decoding reads both.
+        env: vec![("WSL_UTF8".to_owned(), "1".to_owned())],
         stdin: Some(request),
     }
 }
@@ -628,12 +647,14 @@ pub(crate) fn wsl_violations(
         .iter()
         .filter(|process| !process.boxed)
         .filter_map(|process| {
-            // One process is one violation, of the first program watching it.
+            // One process is one violation, of the first program watching
+            // it: by its image, or by the watched path the scanner matched
+            // it through (a link to the image).
             let program = watched.iter().find(|program| {
-                program
-                    .paths
-                    .iter()
-                    .any(|watched| watched.path == process.image)
+                program.paths.iter().any(|watched| {
+                    watched.path == process.image
+                        || process.matched.as_deref() == Some(watched.path.as_str())
+                })
             })?;
             Some(WslViolation {
                 program: program.program.clone(),
@@ -831,7 +852,13 @@ impl WslScan {
                 }
                 let version = Some(reported(&answer.agentdesktop_version))
                     .filter(|version| !version.is_empty());
-                (WslScannerState::Ok, None, version, answer.processes)
+                // An answer is not silent about what the scanner could not
+                // read: its first error is the distro's error.
+                let error = answer
+                    .errors
+                    .first()
+                    .map(|message| reported(&format!("the scanner reports: {message}")));
+                (WslScannerState::Ok, error, version, answer.processes)
             }
             CallResult::NoAnswer(state, error) => (state, Some(error), None, Vec::new()),
         };
@@ -844,6 +871,14 @@ impl WslScan {
             &self.parts.launch_paths,
         );
         let violations = wsl_violations(&processes, &watched);
+        // Every process the scanner saw, boxed or not: one still running is
+        // not counted again when it comes back into the watch.
+        let alive: Option<BTreeSet<(u32, u64)>> = (scanner == WslScannerState::Ok).then(|| {
+            processes
+                .iter()
+                .map(|process| (process.pid, process.start_ticks))
+                .collect()
+        });
         let record = WslScanRecord {
             wsl_version,
             scanner,
@@ -852,19 +887,32 @@ impl WslScan {
             programs: program_facts(&watched, memory.posture.as_ref()),
             violations,
         };
-        let new = self
-            .parts
-            .ledger
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record_wsl_scan(distro, record, now_unix_seconds);
-        for violation in new {
+        let new = {
+            let mut ledger = self
+                .parts
+                .ledger
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let new = ledger.record_wsl_scan(distro, record, now_unix_seconds);
+            if let Some(alive) = &alive {
+                ledger.forget_ended_wsl_processes(distro, alive);
+            }
+            new
+        };
+        for violation in new.iter().take(VIOLATIONS_LOGGED) {
             tracing::warn!(
                 distro,
                 program = %violation.program,
                 pid = violation.pid,
                 uid = violation.uid,
                 "a managed program runs outside a box in a WSL distro"
+            );
+        }
+        if new.len() > VIOLATIONS_LOGGED {
+            tracing::warn!(
+                distro,
+                more = new.len() - VIOLATIONS_LOGGED,
+                "more managed programs run outside a box in a WSL distro than are logged one by one"
             );
         }
     }

@@ -220,7 +220,8 @@ struct WslDistroLedger {
     /// By program.
     counts: BTreeMap<String, WslProgramCount>,
     /// The `(pid, startTicks)` counted and still seen by the last scan that
-    /// answered: a process is counted once while it runs.
+    /// answered (see `forget_ended_wsl_processes`): a process is counted
+    /// once while it runs.
     seen: BTreeSet<(u32, u64)>,
 }
 
@@ -312,7 +313,6 @@ impl ViolationLedger {
         scan: super::wsl_scan::WslScanRecord,
         now_unix_seconds: u64,
     ) -> Vec<super::wsl_scan::WslViolation> {
-        let answered = scan.scanner == agentdesktop_core::model::WslScannerState::Ok;
         let entry = self
             .wsl
             .entry(distro.to_owned())
@@ -323,10 +323,8 @@ impl ViolationLedger {
                 seen: BTreeSet::new(),
             });
         let mut new = Vec::new();
-        let mut current = BTreeSet::new();
         for violation in &scan.violations {
             let key = (violation.pid, violation.start_ticks);
-            current.insert(key);
             let count = entry.counts.entry(violation.program.clone()).or_default();
             if entry.seen.insert(key) {
                 count.violations += 1;
@@ -334,14 +332,24 @@ impl ViolationLedger {
             }
             count.last_unix_seconds = Some(now_unix_seconds);
         }
-        // A process the scanner no longer reports has ended: its key need
-        // not be kept. Without an answer nothing is known, so all are kept.
-        if answered {
-            entry.seen.retain(|key| current.contains(key));
-        }
         entry.last = scan;
         entry.scanned_at_unix_seconds = now_unix_seconds;
         new
+    }
+
+    /// Forgets the counted processes of `distro` that are not in `alive`,
+    /// every `(pid, startTicks)` a scanner answer reported, boxed or not:
+    /// those have ended. A process that is still running stays counted,
+    /// also while it is not a violation.
+    #[cfg_attr(not(windows), allow(dead_code))] // scan consumer: the Windows daemon (and tests)
+    pub(crate) fn forget_ended_wsl_processes(
+        &mut self,
+        distro: &str,
+        alive: &BTreeSet<(u32, u64)>,
+    ) {
+        if let Some(entry) = self.wsl.get_mut(distro) {
+            entry.seen.retain(|key| alive.contains(key));
+        }
     }
 
     /// The last result of every WSL distro scanned, with the violation
