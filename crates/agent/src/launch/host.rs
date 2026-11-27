@@ -235,30 +235,24 @@ pub(crate) fn box_sid(pid: u32, start_time: u64) -> anyhow::Result<Option<String
     }
 }
 
-/// The Windows backend whose report `proxy_enforcement` reads.
-pub(crate) const WINDOWS_PROXY_BACKEND: &str = "processcontainer";
-/// The capability that says the Windows backend confines a box to its
-/// `networkProxy`. The Linux backend reports this name; that the Windows
-/// backend reports the same one is not confirmed.
-pub(crate) const WINDOWS_PROXY_CAPABILITY: &str = "proxyEnforcement";
-
-/// How long the executor has to answer `--available-backends`. Every
-/// `gateway` launch waits for it, so an executor that hangs must not hang
-/// the launch.
+/// How long the executor has to answer `--probe` and exit. Every `gateway`
+/// launch waits for it, so an executor that hangs must not hang the launch.
 pub(crate) const PROXY_ENFORCEMENT_TIMEOUT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(500)
 } else {
     std::time::Duration::from_secs(5)
 };
 
-/// Asks the Windows executor whether its backend confines a box to the proxy
-/// the request names. `Err` carries the reason a launch under `egress:
-/// gateway` is refused, also when the executor does not answer within
-/// `PROXY_ENFORCEMENT_TIMEOUT` (it is killed then).
+/// Asks the Windows executor (`--probe`) whether it runs a box that reaches
+/// only the proxy the request names. `Err` carries the reason a launch under
+/// `egress: gateway` is refused, also when the executor has not answered and
+/// exited within `PROXY_ENFORCEMENT_TIMEOUT` (it is killed then) or exits
+/// with an error.
 pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + PROXY_ENFORCEMENT_TIMEOUT;
     let mut command = Command::new(executor);
     command
-        .arg("--available-backends")
+        .arg("--probe")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -268,8 +262,7 @@ pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let run_error =
-        |error: io::Error| format!("run {} --available-backends: {error}", executor.display());
+    let run_error = |error: io::Error| format!("run {} --probe: {error}", executor.display());
     let mut child = command.spawn().map_err(run_error)?;
     let mut stdout = child.stdout.take().ok_or("the executor has no output")?;
     // Read on a thread of its own, so the wait can end.
@@ -278,24 +271,34 @@ pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
         let mut bytes = Vec::new();
         let _ = sender.send(io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes));
     });
-    let stdout = match receiver.recv_timeout(PROXY_ENFORCEMENT_TIMEOUT) {
+    let too_late = |mut child: Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(format!(
+            "{} --probe did not answer within {}s",
+            executor.display(),
+            PROXY_ENFORCEMENT_TIMEOUT.as_secs_f32()
+        ))
+    };
+    let stdout = match receiver
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    {
         Ok(read) => read.map_err(run_error)?,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "{} --available-backends did not answer within {}s",
-                executor.display(),
-                PROXY_ENFORCEMENT_TIMEOUT.as_secs_f32()
-            ));
+        Err(_) => return too_late(child),
+    };
+    // A process that closed its output but keeps running must not hold the
+    // launch either: the same deadline bounds its exit.
+    let status = loop {
+        match child.try_wait().map_err(run_error)? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => return too_late(child),
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
         }
     };
-    let _ = child.wait();
-    super::engine::mxc::backend_enforces_proxy(
-        &stdout,
-        WINDOWS_PROXY_BACKEND,
-        WINDOWS_PROXY_CAPABILITY,
-    )
+    if !status.success() {
+        return Err(format!("{} --probe failed ({status})", executor.display()));
+    }
+    super::engine::mxc::windows_probe_allows_gateway(&stdout)
 }
 
 /// Runs the executor on a request file (`wxc-exec.exe <request.json>` on

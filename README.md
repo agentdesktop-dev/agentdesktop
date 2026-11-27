@@ -863,10 +863,11 @@ On Windows, `gateway` changes the box's network for native launches:
   listener, not sshd or a local forward proxy, not the LAN, not the internet.
   It sets `HTTP_PROXY` and `HTTPS_PROXY` in the box to that URL and removes
   `NO_PROXY` and `ALL_PROXY`. Model and git requests go to the same port.
-- A launch is refused (`409`) when the executor's `--available-backends`
-  report does not list the `processcontainer` backend with the
-  `proxyEnforcement` capability. Only that backend (`base-container` tier on
-  a current Windows 11 build) has been seen confining the box this way.
+- A launch is refused (`409`) unless the executor's `--probe` report names
+  the `base-container` tier and
+  `probes.baseContainerSupportsIngressHostLoopbackAllow: true`. Only that
+  tier (on a current Windows 11 build) has been seen confining the box this
+  way; the refusal names what the executor reported.
 - The relay port takes only connections whose owning process (from the
   Windows TCP table) carries this launch's AppContainer SID, which the daemon
   reads from the running box. Other processes, other users and other boxes

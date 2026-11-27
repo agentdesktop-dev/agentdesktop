@@ -324,6 +324,49 @@ fn the_backend_report_decides_whether_a_linux_host_can_run_a_box() {
     assert!(bubblewrap_ready(b"not json").is_err());
 }
 
+const WXC_PROBE: &str = include_str!("testdata/wxc-probe-base-container.json");
+
+#[test]
+fn the_windows_probe_report_decides_whether_a_box_can_be_confined_to_its_proxy() {
+    use super::engine::mxc::windows_probe_allows_gateway as allows;
+    assert_eq!(allows(WXC_PROBE.as_bytes()), Ok(()));
+
+    let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut report: serde_json::Value = serde_json::from_str(WXC_PROBE).unwrap();
+        edit(&mut report);
+        allows(&serde_json::to_vec(&report).unwrap()).unwrap_err()
+    };
+    let reason = edited(&|r| r["tier"] = "isolation-session".into());
+    assert!(reason.contains("\"isolation-session\""), "{reason}");
+    let reason =
+        edited(&|r| r["probes"]["baseContainerSupportsIngressHostLoopbackAllow"] = false.into());
+    assert!(
+        reason.contains("baseContainerSupportsIngressHostLoopbackAllow = false"),
+        "{reason}"
+    );
+    let reason = edited(&|r| {
+        r["probes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("baseContainerSupportsIngressHostLoopbackAllow");
+    });
+    assert!(
+        reason.contains("no probes.baseContainerSupportsIngressHostLoopbackAllow"),
+        "{reason}"
+    );
+    let reason = edited(&|r| {
+        r.as_object_mut().unwrap().remove("tier");
+    });
+    assert!(reason.contains("names no tier"), "{reason}");
+    let reason = edited(&|r| r["tier"] = 1.into());
+    assert!(reason.contains("not a string"), "{reason}");
+
+    for empty in [&b""[..], b"\n", b"[]", b"null"] {
+        assert!(allows(empty).is_err(), "{empty:?}");
+    }
+    assert!(allows(b"").unwrap_err().contains("not JSON"));
+}
+
 #[test]
 fn posix_arguments_are_single_quoted_and_control_characters_refused() {
     let quoted = check_args_for(
@@ -849,7 +892,7 @@ fn an_empty_placeholder_at_a_recorded_path_is_not_a_change() {
 /// launch instead of hanging it, and is stopped.
 #[cfg(unix)]
 #[test]
-fn an_executor_that_does_not_answer_its_backend_report_in_time_is_refused_and_killed() {
+fn an_executor_that_does_not_answer_its_probe_in_time_is_refused_and_killed() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, body: &str| {
@@ -863,28 +906,55 @@ fn an_executor_that_does_not_answer_its_backend_report_in_time_is_refused_and_ki
         "hanging",
         &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
     );
+    std::fs::write(dir.path().join("probe.json"), WXC_PROBE).unwrap();
     let answering = write(
         "answering",
-        r#"echo '[{"backend":"processcontainer","capabilities":["proxyEnforcement"]}]'"#,
+        &format!(
+            r#"[ "$1" = --probe ] || exit 2; cat '{}'"#,
+            dir.path().join("probe.json").display()
+        ),
     );
 
     // The positive control: an executor that answers at once.
     assert_eq!(host::proxy_enforcement(&answering), Ok(()));
 
-    let started = std::time::Instant::now();
-    let reason = host::proxy_enforcement(&hanging).unwrap_err();
-    assert!(
-        started.elapsed() < host::PROXY_ENFORCEMENT_TIMEOUT + Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
+    // An executor without the option: the error exit is the reason.
+    let unknown_option = write(
+        "unknown_option",
+        "echo 'error: unexpected argument' >&2; exit 2",
     );
-    assert!(reason.contains("did not answer within"), "{reason}");
-    // `exec` keeps the pid: the process that was asked is gone.
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: signal 0 only checks for existence.
-    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the executor still runs");
+    let reason = host::proxy_enforcement(&unknown_option).unwrap_err();
+    assert!(reason.contains("--probe failed"), "{reason}");
+
+    let assert_killed = |executor: &Path, pid_file: &Path| {
+        let started = std::time::Instant::now();
+        let reason = host::proxy_enforcement(executor).unwrap_err();
+        assert!(
+            started.elapsed() < host::PROXY_ENFORCEMENT_TIMEOUT + Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(reason.contains("did not answer within"), "{reason}");
+        // `exec` keeps the pid: the process that was asked is gone.
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only checks for existence.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the executor still runs");
+    };
+    assert_killed(&hanging, &pid_file);
+
+    // Its report written and its output closed, but it does not exit.
+    let lingering_pid = dir.path().join("lingering_pid");
+    let lingering = write(
+        "lingering",
+        &format!(
+            "echo $$ > '{}'\ncat '{}'\nexec >&-\nexec sleep 30",
+            lingering_pid.display(),
+            dir.path().join("probe.json").display()
+        ),
+    );
+    assert_killed(&lingering, &lingering_pid);
 }

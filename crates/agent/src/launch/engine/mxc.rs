@@ -219,9 +219,51 @@ pub(crate) fn bubblewrap_ready(available_backends: &[u8]) -> Result<(), String> 
     backend_enforces_proxy(available_backends, "bubblewrap", "proxyEnforcement")
 }
 
+/// The Windows executor tier whose network shape (the box reaches only its
+/// `networkProxy` on host loopback) the `gateway` launch relies on.
+pub(crate) const WINDOWS_GATEWAY_TIER: &str = "base-container";
+/// The probe that says the tier honours `hostLoopback: allow` next to the
+/// proxy, which a `gateway` request sets.
+pub(crate) const WINDOWS_GATEWAY_PROBE: &str = "baseContainerSupportsIngressHostLoopbackAllow";
+
+/// Reads the Windows executor's `--probe` answer: `Ok` when it runs boxes on
+/// the `base-container` tier and that tier allows host loopback ingress;
+/// otherwise the reason, naming what the executor reported.
+pub(crate) fn windows_probe_allows_gateway(probe: &[u8]) -> Result<(), String> {
+    let report: serde_json::Value = serde_json::from_slice(probe)
+        .map_err(|error| format!("the executor's probe report is not JSON: {error}"))?;
+    match report.get("tier") {
+        Some(serde_json::Value::String(tier)) if tier == WINDOWS_GATEWAY_TIER => {}
+        Some(serde_json::Value::String(tier)) => {
+            return Err(format!(
+                "the executor reports tier {tier:?}; only {WINDOWS_GATEWAY_TIER:?} confines a box to its proxy"
+            ));
+        }
+        Some(other) => {
+            return Err(format!(
+                "the executor reports a tier that is not a string: {other}"
+            ));
+        }
+        None => return Err("the executor's probe report names no tier".to_owned()),
+    }
+    match report
+        .get("probes")
+        .and_then(|probes| probes.get(WINDOWS_GATEWAY_PROBE))
+    {
+        Some(serde_json::Value::Bool(true)) => Ok(()),
+        Some(found) => Err(format!(
+            "the executor reports probes.{WINDOWS_GATEWAY_PROBE} = {found}"
+        )),
+        None => Err(format!(
+            "the executor's probe report has no probes.{WINDOWS_GATEWAY_PROBE}"
+        )),
+    }
+}
+
 /// Reads the executor's `--available-backends` answer: `Ok` when `backend`
 /// is there and reports `capability`; otherwise the reason, the backend's
 /// own warnings when it gives some.
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn backend_enforces_proxy(
     available_backends: &[u8],
     backend: &str,
