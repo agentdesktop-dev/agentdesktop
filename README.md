@@ -817,7 +817,7 @@ there, with this daemon holding the session, the relay and the credential.
 See [docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md) for what the
 distro needs and what is not provided yet.
 
-**Egress through a gateway (Linux).** With `daemon.containment.egress: gateway`
+**Egress through a gateway.** With `daemon.containment.egress: gateway`
 and `egressProxy.url` the box still has no direct outbound network. A boxed
 program's `CONNECT` and plain-HTTP proxy requests go to the relay, and the
 relay hands each one to the agentgateway egress listener at `egressProxy.url`,
@@ -849,11 +849,43 @@ for the listener configuration and the limits. Notes:
 - The daemon log has one `LLM proxy sandbox request` line per outbound request
   (`decision="gateway"` or `"refuse"`) and one `egress tunnel closed` line per
   tunnel, with the byte counts and `reason` (`closed` or `revoked`).
-- Each launch has a relay port of its own on host loopback. Other local users
-  cannot use it; a process of the same user outside the box can, while the
-  launch runs, and its requests are logged as the launch's.
+- Each launch has a relay port of its own on host loopback. On Linux other
+  local users cannot use it; a process of the same user outside the box can,
+  while the launch runs, and its requests are logged as the launch's.
 - A daemon older than this one refuses to start with `egress: gateway` or
-  `egressProxy`. The Windows daemon refuses `egress: gateway` at start.
+  `egressProxy`; an older Windows daemon refuses `egress: gateway` at start.
+
+On Windows, `gateway` changes the box's network for native launches:
+
+- The request names the launch's relay port as `runtimeConfig.networkProxy`
+  (`http://127.0.0.1:<port>`). The executor then lets the box reach that one
+  address and port and nothing else: not other loopback ports, not the daemon
+  listener, not sshd or a local forward proxy, not the LAN, not the internet.
+  It sets `HTTP_PROXY` and `HTTPS_PROXY` in the box to that URL and removes
+  `NO_PROXY` and `ALL_PROXY`. Model and git requests go to the same port.
+- A launch is refused (`409`) when the executor's `--available-backends`
+  report does not list the `processcontainer` backend with the
+  `proxyEnforcement` capability. Only that backend (`base-container` tier on
+  a current Windows 11 build) has been seen confining the box this way.
+- The relay port takes only connections whose owning process (from the
+  Windows TCP table) carries this launch's AppContainer SID, which the daemon
+  reads from the running box. Other processes, other users and other boxes
+  are closed without a response. A connection that arrives before the SID is
+  known waits for it, up to 3 seconds after the port opened. A launch whose
+  box process does not appear within 3 seconds fails.
+- Limits: a same-user process that injects into the box, or starts a process
+  with the box's SID, acts as the box (it gains attribution, not reach). An
+  endpoint agent that redirects connections owns the TCP row, and `gateway`
+  launches then fail closed.
+- Programs that ignore the proxy variables cannot reach the network at all:
+  Node.js `fetch` (unless `NODE_USE_ENV_PROXY=1` is set), PowerShell
+  `Invoke-WebRequest` and `WebClient`, and anything else that reads the
+  system proxy instead. `curl.exe` and `git` use the variables.
+- Under `deny` and `allow` nothing changes: the box uses the daemon listener
+  and reaches every loopback listener of the machine.
+
+WSL launches under `gateway` go through a forwarder in the helper, see
+[docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md).
 
 Under `deny` the box reaches the model through the local LLM proxy and git
 remotes through the relay's `/git` route: the daemon writes a per-launch
@@ -1010,8 +1042,10 @@ directory or one of its ancestors, or anything under `%SystemRoot%`,
 `~\.claude`, `~\.agentdesktop` (the harness homes), the daemon's state
 directory or a denied path (`%ProgramFiles(x86)%` counts as a system
 directory), nor contain one of them. Outbound network is denied by default (see
-above; `daemon.containment.egress: allow` opts out); the box can reach every loopback listener on this machine
-(host loopback is allowed so it can reach the local LLM proxy), and the
+above; `daemon.containment.egress: allow` opts out); under `deny` and `allow`
+the box can reach every loopback listener on this machine and its LAN address
+(host loopback is allowed so it can reach the local LLM proxy), under
+`gateway` only its own relay port (see **Egress through a gateway**), and the
 clipboard is off in the box; a gateway behind a private CA is not supported
 yet.
 

@@ -118,10 +118,52 @@ Update the Linux build in the distro together with the Windows installation.
 A launcher from this version needs a helper that knows `--launcher` and
 `--executable`; an older helper ignores `managedOnly` and searches `PATH`.
 
+## Outbound requests through a gateway
+
+With `daemon.containment.egress: gateway` on the Windows daemon (and its
+`egressProxy`, see the README), a WSL box's outbound requests go through the
+agentgateway egress listener, as on Linux:
+
+```
+box -> 10.0.2.2:<forwarder port> -> distro 127.0.0.1:<forwarder port> (helper)
+    -> Windows 127.0.0.1:<relay port> -> egress listener -> destination
+```
+
+- Before it asks for the launch, the helper binds a forwarder on the distro's
+  `127.0.0.1` and passes its port to the Windows client
+  (`wsl-launch --box-port <port>`), which passes it to the daemon. The box's
+  proxy, base URL and gitconfig name the forwarder, not the Windows port.
+- The forwarder takes connections only from sockets of the helper's uid (read
+  from `/proc/net/tcp`); others are closed. For each one it dials the
+  Windows relay port and sends `AGENTDESKTOP-WSL/1 <pairing>` as the first
+  line. The relay port checks that line against the launch's session (it
+  closes a connection without it, with a wrong pairing, or without it within
+  5 seconds), answers `OK`, and only then does the forwarder pass the box's
+  bytes on. It holds at most 160 connections. After a refused dial it dials
+  no more: the daemon is gone and the port may be someone else's.
+- The forwarder runs for as long as the helper; its connections end when the
+  Windows side closes them, which it does when the session ends.
+- Under `deny` the forwarder is not used and nothing changes.
+- An older helper does not send the port: the daemon refuses the launch under
+  `gateway` with `409 egress: gateway needs the WSL helper of this version`.
+  A helper of this version with an older Windows client fails with the
+  client's "unexpected argument" error before any box starts.
+
+Limits:
+
+- A process of your uid in the distro, outside the box, can use the
+  forwarder while the launch runs, and its requests are logged as the
+  launch's. It can already read the pairing (see below). It gains
+  attribution, not the gateway credential, and the distro has direct network
+  outside the box anyway. Whether other distros share the network namespace
+  of this one, and so reach the forwarder as the same uid, is not verified.
+- The pairing crosses Windows loopback in clear, as every model request's
+  pairing does.
+- Programs in the box that ignore `HTTP_PROXY` and `HTTPS_PROXY` (Node.js
+  `fetch` without `NODE_USE_ENV_PROXY=1`) cannot reach the network.
+
 ## What is not provided in this version
 
-- Outbound requests through a gateway (`egress: gateway`): WSL launches run
-  with the box's outbound network denied.
 - Git over ssh: a WSL launch has no ssh agent broker. Git over HTTPS through
   the relay works as on Linux.
 - A workspace on a Windows drive (`/mnt/c/...`): the launch is refused. Use a
@@ -134,9 +176,10 @@ A launcher from this version needs a helper that knows `--launcher` and
 ## Limits
 
 - The relay listener of a launch is on Windows loopback and can be reached
-  from Windows and from every WSL distro of the machine. Every request it
-  serves needs the session pairing, which exists in the launch's own files
-  (owner-only) and in the box.
+  from Windows and from every WSL distro of the machine. Under `deny` every
+  request it serves needs the session pairing; under `gateway` every
+  connection does. The pairing exists in the launch's own files (owner-only)
+  and in the box.
 - The helper runs as you and reports the exit code, the integrity result and
   the managed-settings state of the launch to the daemon itself. Someone who
   replaces the helper in their own distro gets a session, not a credential.
