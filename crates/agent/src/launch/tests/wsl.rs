@@ -97,9 +97,19 @@ impl Harness {
     }
 
     async fn wsl_launch(&self, distro: &str, program: &str) -> (u16, String) {
+        self.wsl_launch_with(distro, program, None).await
+    }
+
+    async fn wsl_launch_with(
+        &self,
+        distro: &str,
+        program: &str,
+        box_port: Option<u16>,
+    ) -> (u16, String) {
         let body = serde_json::to_value(WslLaunchRequest {
             distro: distro.to_owned(),
             program: program.to_owned(),
+            box_port,
         })
         .unwrap();
         self.wsl_call(reqwest::Method::POST, "/v1/launch/wsl", Some(body), None)
@@ -866,4 +876,129 @@ fn killing_a_remote_child_whose_client_has_gone_is_not_an_error() {
     let (mut child, _handle) = remote(&client);
     client.die();
     assert!(child.kill().is_ok());
+}
+
+// ================================================================ `egress: gateway`
+
+const GATEWAY_EGRESS: agentdesktop_core::config::ContainmentEgress =
+    agentdesktop_core::config::ContainmentEgress::Gateway;
+const BOX_PORT: u16 = 41234;
+const OLD_HELPER_REFUSAL: &str = "egress: gateway needs the WSL helper of this version";
+
+fn gateway_wsl_setup(relay: &Arc<FakeRelay>) -> Setup {
+    Setup {
+        egress: GATEWAY_EGRESS,
+        launch_relay: Some(relay.clone()),
+        ..wsl_setup()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn under_gateway_a_launch_with_a_box_port_opens_its_listener_under_that_port() {
+    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
+    let h = Harness::start(gateway_wsl_setup(&relay)).await;
+
+    let (status, body) = h
+        .wsl_launch_with(DISTRO, "claude-code", Some(BOX_PORT))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let grant: WslLaunchGrant = serde_json::from_str(&body).unwrap();
+    assert_eq!(grant.egress, GATEWAY_EGRESS);
+    assert_eq!(grant.relay, RELAY_ADDRESS);
+
+    assert_eq!(*relay.opened.lock().unwrap(), vec![grant.session_id]);
+    let specs = relay.specs.lock().unwrap();
+    assert_eq!(
+        specs[0].alias,
+        format!("10.0.2.2:{BOX_PORT}").parse().unwrap()
+    );
+    assert!(
+        matches!(specs[0].peer, crate::llm_proxy::peer::PeerRule::Preface),
+        "{:?}",
+        specs[0].peer
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn under_gateway_a_launch_without_a_box_port_answers_409_and_opens_nothing() {
+    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
+    let h = Harness::start(gateway_wsl_setup(&relay)).await;
+    // The positive control: the same daemon grants the launch with a port.
+    assert_eq!(
+        h.wsl_launch_with(DISTRO, "claude-code", Some(BOX_PORT))
+            .await
+            .0,
+        200
+    );
+    let opened = relay.opened.lock().unwrap().len();
+
+    let (status, body) = h.wsl_launch(DISTRO, "claude-code").await;
+    assert_eq!((status, body.as_str()), (409, OLD_HELPER_REFUSAL));
+    assert_eq!(relay.opened.lock().unwrap().len(), opened, "no listener");
+    assert_eq!(h.live_sessions(), 1, "no session beyond the first launch");
+}
+
+#[tokio::test(start_paused = true)]
+async fn under_gateway_the_other_programs_are_granted_with_a_box_port() {
+    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
+    let h = Harness::start(Setup {
+        config: ALL_PROGRAMS_CONFIG,
+        ..gateway_wsl_setup(&relay)
+    })
+    .await;
+    for (program, model) in [("opencode", "claude-sonnet"), ("copilot", "sonnet")] {
+        let (status, body) = h.wsl_launch_with(DISTRO, program, Some(BOX_PORT)).await;
+        assert_eq!(status, 200, "{program}: {body}");
+        let grant: WslLaunchGrant = serde_json::from_str(&body).unwrap();
+        assert_eq!(grant.model.as_deref(), Some(model), "{program}");
+        assert_eq!(grant.egress, GATEWAY_EGRESS, "{program}");
+        let (status, body) = h.wsl_launch(DISTRO, program).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (409, OLD_HELPER_REFUSAL),
+            "{program}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn under_deny_a_box_port_is_ignored_and_the_listener_keeps_its_shape() {
+    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
+    let h = Harness::start(Setup {
+        egress: agentdesktop_core::config::ContainmentEgress::Deny,
+        launch_relay: Some(relay.clone()),
+        ..wsl_setup()
+    })
+    .await;
+    for box_port in [None, Some(BOX_PORT)] {
+        let (status, body) = h.wsl_launch_with(DISTRO, "claude-code", box_port).await;
+        assert_eq!(status, 200, "{box_port:?}: {body}");
+        let grant: WslLaunchGrant = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            grant.egress,
+            agentdesktop_core::config::ContainmentEgress::Deny
+        );
+        assert_eq!(grant.relay, RELAY_ADDRESS);
+    }
+    // Under `deny` the listener is the one of the Linux box: the gateway
+    // address of the box's network under the listener's own port, no peer
+    // check, whatever the port field says.
+    for spec in relay.specs.lock().unwrap().iter() {
+        assert_eq!(spec.alias, "10.0.2.2:0".parse().unwrap());
+        assert!(matches!(spec.peer, crate::llm_proxy::peer::PeerRule::None));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn under_allow_a_box_port_changes_nothing() {
+    let h = Harness::start(Setup {
+        egress: agentdesktop_core::config::ContainmentEgress::Allow,
+        ..wsl_setup()
+    })
+    .await;
+    let (status, body) = h
+        .wsl_launch_with(DISTRO, "claude-code", Some(BOX_PORT))
+        .await;
+    assert_eq!((status, body.as_str()), (409, NOT_AVAILABLE));
+    h.assert_wsl_untouched().await;
 }

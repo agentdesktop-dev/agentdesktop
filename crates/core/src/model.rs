@@ -304,6 +304,10 @@ pub struct WslLaunchRequest {
     pub distro: String,
     /// Program ID: `claude-code`, `opencode` or `copilot`.
     pub program: String,
+    /// The distro-side port of the helper's forwarder. Needed under
+    /// `egress: gateway`; absent from an older helper and ignored under `deny`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_port: Option<u16>,
 }
 
 /// The daemon's answer to `POST /v1/launch/wsl`: everything the helper in
@@ -1230,6 +1234,7 @@ mod tests {
         let request = super::WslLaunchRequest {
             distro: "Ubuntu-24.04".into(),
             program: "claude-code".into(),
+            box_port: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -1240,6 +1245,33 @@ mod tests {
             serde_json::from_value::<super::WslLaunchRequest>(json).unwrap(),
             request
         );
+    }
+
+    #[test]
+    fn wsl_launch_request_carries_the_box_port_as_camel_case() {
+        let request = super::WslLaunchRequest {
+            distro: "Ubuntu-24.04".into(),
+            program: "claude-code".into(),
+            box_port: Some(41234),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "distro": "Ubuntu-24.04", "program": "claude-code", "boxPort": 41234 })
+        );
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchRequest>(json).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn a_wsl_launch_request_from_an_older_client_has_no_box_port() {
+        let request: super::WslLaunchRequest = serde_json::from_value(
+            serde_json::json!({ "distro": "Ubuntu-24.04", "program": "claude-code" }),
+        )
+        .unwrap();
+        assert_eq!(request.box_port, None);
     }
 
     #[test]

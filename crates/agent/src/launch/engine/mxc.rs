@@ -109,6 +109,8 @@ impl MxcEngine {
                     host_loopback: "allow".into(),
                 },
             },
+            // STUB (PR 11 tests first): no proxy yet under `gateway`.
+            runtime_config: None,
         }
     }
 }
@@ -256,6 +258,10 @@ pub(crate) struct MxcRequest {
     pub process: MxcProcess,
     pub filesystem: MxcFilesystem,
     pub network: MxcNetwork,
+    /// Present under `egress: gateway`: the launch listener as the box's
+    /// only way out. Absent otherwise, so the request bytes do not change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_config: Option<MxcRuntimeConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

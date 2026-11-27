@@ -1,3 +1,4 @@
+use super::peer::{BoxIdentity, PeerLookup, PeerRule, TcpRow, tcp_owner_pid};
 use super::routes::ROUTES;
 use super::*;
 use crate::{enrollment::EnrollmentState, secret_store::SecretStore};
@@ -6011,16 +6012,31 @@ async fn bound_relay_with_model(
     peer_uid: Option<u32>,
     model: SocketAddr,
 ) -> Relay {
+    let rule = match peer_uid {
+        Some(uid) => PeerRule::Uid(uid),
+        None => PeerRule::None,
+    };
+    bound_relay_with_rule(kind, gateway, rule, "10.0.2.2", model).await
+}
+
+/// A launch listener under `rule`, known to its box as `<alias_host>:<port>`.
+async fn bound_relay_with_rule(
+    kind: RelayState,
+    gateway: Option<SocketAddr>,
+    peer: PeerRule,
+    alias_host: &str,
+    model: SocketAddr,
+) -> Relay {
     let (dir, state) = relay_state(kind, model).await;
     let mut config = default_config();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
-    let alias = format!("10.0.2.2:{}", proxy.port());
+    let alias = format!("{alias_host}:{}", proxy.port());
     let session = new_session(&config.sessions, "claude-code");
     config.box_aliases = Arc::from(vec![alias.clone()]);
     config.bound = Some(LaunchBinding {
         session: Arc::from(session.id.as_str()),
-        peer_uid,
+        peer,
     });
     config.egress = gateway.map(|address| EgressGateway {
         proxy: url::Url::parse(&format!("http://{address}/")).unwrap(),
@@ -6124,6 +6140,16 @@ async fn eventually(within: Duration, mut condition: impl FnMut() -> bool) -> bo
 fn own_uid() -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").unwrap().uid()
+}
+
+/// The listener a Linux box gets: the gateway address of its private network
+/// under its own port, for the daemon user's connections.
+#[cfg(target_os = "linux")]
+fn linux_spec() -> ListenerSpec {
+    ListenerSpec {
+        alias: "10.0.2.2:0".parse().unwrap(),
+        peer: PeerRule::Uid(own_uid()),
+    }
 }
 
 // --- tcp_peer_uid.
@@ -6879,7 +6905,7 @@ async fn a_connect_restarts_the_bound_sessions_idle_timeout() {
         config.box_aliases = Arc::from(vec![format!("10.0.2.2:{}", proxy.port())]);
         config.bound = Some(LaunchBinding {
             session: Arc::from(aged.id.as_str()),
-            peer_uid: None,
+            peer: PeerRule::None,
         });
         config.egress = Some(EgressGateway {
             proxy: url::Url::parse(&format!("http://{}/", stub.address)).unwrap(),
@@ -6977,7 +7003,7 @@ async fn a_launch_listener_serves_its_session_and_closes_when_the_session_is_rev
             config,
             cache: Arc::new(CredentialCache::default()),
         };
-        let address = listeners.open(&session.id).unwrap();
+        let address = listeners.open(&session.id, linux_spec()).unwrap();
         assert!(address.ip().is_loopback());
         assert_ne!(address.port(), 0);
 
@@ -7225,7 +7251,7 @@ async fn a_tunnel_cut_with_its_launch_listener_is_still_logged_as_revoked() {
         };
         // With a gateway the listener checks its peers; this test is one of
         // the daemon user's own processes.
-        let address = listeners.open(&session.id).unwrap();
+        let address = listeners.open(&session.id, linux_spec()).unwrap();
         let mut tunnel = exchange(address, &connect_request("example.com:443", "")).await;
         assert_eq!(tunnel.status, 200, "{}", tunnel.head);
         echo_through(&mut tunnel.stream, b"abc").await;
@@ -7302,4 +7328,709 @@ async fn local_address_targets_are_refused_before_the_gateway() {
     })
     .await
     .unwrap();
+}
+
+// --- Launch listeners of a Windows host: the TCP table, the box identity,
+// --- the loopback alias, the preface of the WSL forwarder.
+
+/// A table row from endpoints, laid out as `MIB_TCPROW_OWNER_PID` holds it:
+/// the address bytes in network order read as the machine's integer, the port
+/// in network byte order in the low 16 bits.
+fn tcp_row(local: &str, remote: &str, pid: u32) -> TcpRow {
+    let local: std::net::SocketAddrV4 = local.parse().unwrap();
+    let remote: std::net::SocketAddrV4 = remote.parse().unwrap();
+    TcpRow {
+        local_addr: u32::from_ne_bytes(local.ip().octets()),
+        local_port: u32::from(local.port().to_be()),
+        remote_addr: u32::from_ne_bytes(remote.ip().octets()),
+        remote_port: u32::from(remote.port().to_be()),
+        owning_pid: pid,
+    }
+}
+
+#[test]
+fn the_row_is_found_by_the_peer_and_the_listener_endpoints() {
+    // 40001 is 0x9C41: its two bytes differ, so a port read in the wrong
+    // byte order matches nothing.
+    let rows = [
+        tcp_row("127.0.0.1:40001", "127.0.0.1:50000", 111),
+        tcp_row("127.0.0.1:40001", "127.0.0.1:9999", 222),
+        tcp_row("127.0.0.1:40002", "127.0.0.1:9999", 333),
+        tcp_row("10.1.2.3:40001", "127.0.0.1:9999", 444),
+    ];
+    let peer = "127.0.0.1:40001".parse().unwrap();
+    let local = "127.0.0.1:9999".parse().unwrap();
+    assert_eq!(tcp_owner_pid(&rows, peer, local), Some(222));
+    assert_eq!(
+        tcp_owner_pid(&rows, "127.0.0.1:40002".parse().unwrap(), local),
+        Some(333)
+    );
+    assert_eq!(
+        tcp_owner_pid(&rows, "10.1.2.3:40001".parse().unwrap(), local),
+        Some(444)
+    );
+}
+
+#[test]
+fn the_row_is_not_found_for_the_reversed_endpoints_another_listener_or_an_empty_table() {
+    let rows = [
+        tcp_row("127.0.0.1:40001", "127.0.0.1:9999", 222),
+        // The listener's side of the same connection.
+        tcp_row("127.0.0.1:9999", "127.0.0.1:40001", 999),
+    ];
+    let peer: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+    let local: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+    // The positive control: the table does hold the connection.
+    assert_eq!(tcp_owner_pid(&rows, peer, local), Some(222));
+    assert_eq!(tcp_owner_pid(&rows[..1], local, peer), None, "reversed");
+    assert_eq!(
+        tcp_owner_pid(&rows, peer, "127.0.0.1:9998".parse().unwrap()),
+        None,
+        "another listener"
+    );
+    assert_eq!(
+        tcp_owner_pid(&rows, "127.0.0.1:40003".parse().unwrap(), local),
+        None,
+        "another peer port"
+    );
+    assert_eq!(tcp_owner_pid(&[], peer, local), None, "empty table");
+    // The table is the IPv4 one.
+    assert_eq!(
+        tcp_owner_pid(&rows, "[::1]:40001".parse().unwrap(), local),
+        None
+    );
+}
+
+/// What the owner of a connection is, for the rule under test.
+struct FakePeers {
+    owner: Option<u32>,
+    sids: std::collections::HashMap<u32, String>,
+    calls: std::sync::Mutex<Vec<(SocketAddr, SocketAddr)>>,
+}
+
+impl FakePeers {
+    fn new(owner: Option<u32>, sids: &[(u32, &str)]) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            sids: sids
+                .iter()
+                .map(|(pid, sid)| (*pid, (*sid).to_owned()))
+                .collect(),
+            calls: std::sync::Mutex::default(),
+        })
+    }
+
+    fn calls(&self) -> Vec<(SocketAddr, SocketAddr)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl PeerLookup for FakePeers {
+    fn owner_pid(&self, peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+        self.calls.lock().unwrap().push((peer, local));
+        self.owner
+    }
+
+    fn app_container_sid(&self, pid: u32) -> Option<String> {
+        self.sids.get(&pid).cloned()
+    }
+}
+
+const BOX_SID: &str = "S-1-15-2-1-2-3-4-5-6-7";
+const OTHER_SID: &str = "S-1-15-2-9-9-9-9-9-9-9";
+const BOX_PID: u32 = 4711;
+
+/// What `bytes` get back from the listener: everything it sends until it
+/// closes the connection.
+async fn answer_to(proxy: SocketAddr, bytes: &[u8], within: Duration) -> Vec<u8> {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    let _ = stream.write_all(bytes).await;
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(within, stream.read_to_end(&mut response))
+        .await
+        .expect("the listener keeps the connection open");
+    response
+}
+
+fn is_unserved(response: &[u8]) -> bool {
+    response.is_empty()
+}
+
+fn connect_example() -> String {
+    connect_request("example.com:443", "")
+}
+
+#[tokio::test]
+async fn a_connection_of_the_box_is_served_under_the_app_container_rule() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let peers = FakePeers::new(Some(BOX_PID), &[(BOX_PID, BOX_SID)]);
+        let identity = Arc::new(BoxIdentity::new(peers.clone(), Duration::from_secs(5)));
+        identity.set_sid(BOX_SID.to_owned());
+        let relay = bound_relay_with_rule(
+            RelayState::Oidc,
+            Some(stub.address),
+            PeerRule::AppContainer(identity),
+            "127.0.0.1",
+            MODEL_GATEWAY.parse().unwrap(),
+        )
+        .await;
+        let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+        let client = stream.local_addr().unwrap();
+        stream
+            .write_all(connect_example().as_bytes())
+            .await
+            .unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(5), read_head_bytes(&mut stream))
+            .await
+            .expect("no response in time")
+            .expect("the connection was closed");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        echo_through(&mut stream, b"abc").await;
+        // The row asked for is the one whose local end is the client and
+        // whose remote end is the listener.
+        assert!(
+            peers.calls().contains(&(client, relay.proxy)),
+            "{:?}",
+            peers.calls()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_that_is_not_the_box_is_closed_without_a_response() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        type Case<'a> = (&'a str, Option<u32>, &'a [(u32, &'a str)]);
+        let cases: [Case; 4] = [
+            ("another SID", Some(BOX_PID), &[(BOX_PID, OTHER_SID)]),
+            ("a process without an SID", Some(BOX_PID), &[]),
+            ("no row in the table", None, &[(BOX_PID, BOX_SID)]),
+            ("owner pid 0", Some(0), &[(0, BOX_SID), (BOX_PID, BOX_SID)]),
+        ];
+        for (name, owner, sids) in cases {
+            let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+            let peers = FakePeers::new(owner, sids);
+            let identity = Arc::new(BoxIdentity::new(peers, Duration::from_secs(5)));
+            identity.set_sid(BOX_SID.to_owned());
+            let relay = bound_relay_with_rule(
+                RelayState::Oidc,
+                Some(stub.address),
+                PeerRule::AppContainer(identity),
+                "127.0.0.1",
+                MODEL_GATEWAY.parse().unwrap(),
+            )
+            .await;
+            let response = answer_to(
+                relay.proxy,
+                connect_example().as_bytes(),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                is_unserved(&response),
+                "{name}: {:?}",
+                String::from_utf8_lossy(&response)
+            );
+            assert_eq!(stub.connections(), 0, "{name}: nothing reached the gateway");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_accepted_before_the_sid_is_known_is_served_once_it_is_set() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let peers = FakePeers::new(Some(BOX_PID), &[(BOX_PID, BOX_SID)]);
+        let identity = Arc::new(BoxIdentity::new(peers, Duration::from_secs(8)));
+        let relay = bound_relay_with_rule(
+            RelayState::Oidc,
+            Some(stub.address),
+            PeerRule::AppContainer(identity.clone()),
+            "127.0.0.1",
+            MODEL_GATEWAY.parse().unwrap(),
+        )
+        .await;
+        let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+        stream
+            .write_all(connect_example().as_bytes())
+            .await
+            .unwrap();
+        // Held: nothing is answered and nothing is sent on while the SID is
+        // unknown.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(stub.connections(), 0);
+        identity.set_sid(BOX_SID.to_owned());
+        let head = tokio::time::timeout(Duration::from_secs(5), read_head_bytes(&mut stream))
+            .await
+            .expect("the held connection was not served after the SID was set")
+            .expect("the connection was closed");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_is_closed_when_the_watch_passes_without_a_sid() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let peers = FakePeers::new(Some(BOX_PID), &[(BOX_PID, BOX_SID)]);
+        let identity = Arc::new(BoxIdentity::new(peers, Duration::from_millis(500)));
+        let relay = bound_relay_with_rule(
+            RelayState::Oidc,
+            Some(stub.address),
+            PeerRule::AppContainer(identity),
+            "127.0.0.1",
+            MODEL_GATEWAY.parse().unwrap(),
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let response = answer_to(
+            relay.proxy,
+            connect_example().as_bytes(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            is_unserved(&response),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "closed before the watch time: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(stub.connections(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+// --- A launch listener under a loopback alias.
+
+/// `<alias>` is the listener's own loopback address: a request for the
+/// listener itself, in proxy form, is a request for its session routes.
+#[tokio::test]
+async fn a_loopback_alias_serves_proxy_form_requests_for_itself() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay_with_rule(
+            RelayState::Oidc,
+            Some(stub.address),
+            PeerRule::None,
+            "127.0.0.1",
+            upstream,
+        )
+        .await;
+        let alias = relay.alias.clone();
+
+        let (status, text) = raw_http(
+            relay.proxy,
+            format!(
+                "POST http://{alias}/sandbox/v1/messages HTTP/1.1\r\nHost: {alias}\r\n{PAIRING_HEADER}: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                relay.session.pairing
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let (status, text) = raw_http(
+            relay.proxy,
+            format!(
+                "POST http://{alias}/sandbox/v1/messages HTTP/1.1\r\nHost: {alias}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "pairing_invalid");
+
+        // Another loopback port is somebody else's service: refused, and
+        // never sent to the gateway.
+        let (status, text) = raw_http(
+            relay.proxy,
+            format!(
+                "GET http://127.0.0.1:1/sandbox/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:1\r\n{PAIRING_HEADER}: {}\r\nConnection: close\r\n\r\n",
+                relay.session.pairing
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "egress_refused");
+        assert_eq!(stub.connections(), 0);
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// The launch listeners a Windows host opens, as the launch asks for them.
+async fn listeners_for(
+    upstream: SocketAddr,
+) -> (LaunchListeners, sessions::Session, tempfile::TempDir) {
+    let (dir, state) = relay_state(RelayState::Oidc, upstream).await;
+    let config = default_config();
+    let session = new_session(&config.sessions, "claude-code");
+    (
+        LaunchListeners {
+            state,
+            config,
+            cache: Arc::new(CredentialCache::default()),
+        },
+        session,
+        dir,
+    )
+}
+
+async fn model_request_for(alias: &str, proxy: SocketAddr, pairing: &str) -> (u16, String) {
+    raw_http(
+        proxy,
+        format!(
+            "POST http://{alias}/sandbox/v1/messages HTTP/1.1\r\nHost: {alias}\r\n{PAIRING_HEADER}: {pairing}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_opened_listener_is_known_by_the_alias_of_its_spec() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (upstream, _seen, upstream_task) = recording_upstream().await;
+        // A native Windows box: the listener's own loopback address.
+        let (listeners, session, _dir) = listeners_for(upstream).await;
+        let address = listeners
+            .open(
+                &session.id,
+                ListenerSpec {
+                    alias: "127.0.0.1:0".parse().unwrap(),
+                    peer: PeerRule::None,
+                },
+            )
+            .unwrap();
+        let alias = format!("127.0.0.1:{}", address.port());
+        let (status, text) = model_request_for(&alias, address, &session.pairing).await;
+        assert_eq!(status, 200, "{text}");
+
+        // A WSL box: a name under a port the helper chose, not the
+        // listener's own.
+        let (listeners, session, _dir) = listeners_for(upstream).await;
+        let address = listeners
+            .open(
+                &session.id,
+                ListenerSpec {
+                    alias: "10.0.2.2:41999".parse().unwrap(),
+                    peer: PeerRule::None,
+                },
+            )
+            .unwrap();
+        let (status, text) = model_request_for("10.0.2.2:41999", address, &session.pairing).await;
+        assert_eq!(status, 200, "{text}");
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_opened_listener_applies_the_peer_rule_of_its_spec() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (upstream, seen, upstream_task) = recording_upstream().await;
+        // The preface rule: a connection without the preface is closed.
+        let (listeners, session, _dir) = listeners_for(upstream).await;
+        let address = listeners
+            .open(
+                &session.id,
+                ListenerSpec {
+                    alias: "10.0.2.2:41998".parse().unwrap(),
+                    peer: PeerRule::Preface,
+                },
+            )
+            .unwrap();
+        let response = answer_to(
+            address,
+            format!(
+                "POST /sandbox/v1/messages HTTP/1.1\r\nHost: 10.0.2.2:41998\r\n{PAIRING_HEADER}: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                session.pairing
+            )
+            .as_bytes(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(is_unserved(&response), "{:?}", String::from_utf8_lossy(&response));
+        assert!(seen.lock().unwrap().is_empty());
+
+        // The app container rule: a box that is not the launch's is closed.
+        let (listeners, session, _dir) = listeners_for(upstream).await;
+        let identity = Arc::new(BoxIdentity::new(
+            FakePeers::new(Some(BOX_PID), &[(BOX_PID, OTHER_SID)]),
+            Duration::from_secs(5),
+        ));
+        identity.set_sid(BOX_SID.to_owned());
+        let address = listeners
+            .open(
+                &session.id,
+                ListenerSpec {
+                    alias: "127.0.0.1:0".parse().unwrap(),
+                    peer: PeerRule::AppContainer(identity),
+                },
+            )
+            .unwrap();
+        let alias = format!("127.0.0.1:{}", address.port());
+        let response = answer_to(
+            address,
+            format!(
+                "POST /sandbox/v1/messages HTTP/1.1\r\nHost: {alias}\r\n{PAIRING_HEADER}: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                session.pairing
+            )
+            .as_bytes(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(is_unserved(&response), "{:?}", String::from_utf8_lossy(&response));
+        assert!(seen.lock().unwrap().is_empty());
+        upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+// --- The session registry's read-only pairing check.
+
+#[test]
+fn matches_is_true_only_for_the_pairing_of_the_named_live_session() {
+    let sessions = SessionRegistry::default();
+    let now = now_unix();
+    let first = sessions
+        .register("claude-code", "first", SESSION_TTL, now)
+        .unwrap();
+    let second = sessions
+        .register("claude-code", "second", SESSION_TTL, now)
+        .unwrap();
+    let short = sessions
+        .register("claude-code", "short", Duration::from_secs(10), now)
+        .unwrap();
+    assert!(sessions.matches(&first.pairing, &first.id, now));
+    assert!(sessions.matches(&second.pairing, &second.id, now));
+    // Another live session's pairing, a wrong pairing, an unknown session.
+    assert!(!sessions.matches(&second.pairing, &first.id, now));
+    assert!(!sessions.matches("not-a-pairing", &first.id, now));
+    assert!(!sessions.matches("", &first.id, now));
+    assert!(!sessions.matches(&first.pairing, "ffffffffffffffff", now));
+    // An expired session no longer matches.
+    assert!(sessions.matches(&short.pairing, &short.id, now + 5));
+    assert!(!sessions.matches(&short.pairing, &short.id, now + 11));
+    // A revoked one neither.
+    assert!(sessions.revoke(&first.id));
+    assert!(!sessions.matches(&first.pairing, &first.id, now));
+    assert!(sessions.matches(&second.pairing, &second.id, now));
+}
+
+#[test]
+fn matches_does_not_restart_the_idle_timeout() {
+    let sessions = SessionRegistry::default();
+    let now = now_unix();
+    let session = sessions
+        .register("claude-code", "idle", SESSION_TTL, now)
+        .unwrap();
+    let expiry = || sessions.list(now)[0].expires_at_unix_seconds;
+    let before = expiry();
+    assert!(sessions.matches(&session.pairing, &session.id, now + 100));
+    assert_eq!(expiry(), before);
+}
+
+// --- The preface of the WSL forwarder.
+
+/// A launch listener for a WSL box: the Windows side of the forwarder.
+async fn preface_relay(gateway: SocketAddr) -> Relay {
+    bound_relay_with_rule(
+        RelayState::Oidc,
+        Some(gateway),
+        PeerRule::Preface,
+        "10.0.2.2",
+        MODEL_GATEWAY.parse().unwrap(),
+    )
+    .await
+}
+
+fn preface_for(pairing: &str) -> String {
+    format!("AGENTDESKTOP-WSL/1 {pairing}\r\n")
+}
+
+async fn read_exactly(stream: &mut TcpStream, count: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; count];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut bytes))
+        .await
+        .expect("no answer in time")
+        .expect("the connection closed before the answer");
+    bytes
+}
+
+#[tokio::test]
+async fn a_correct_preface_is_answered_with_ok_and_then_the_connect_is_chained() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = preface_relay(stub.address).await;
+        let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+        stream
+            .write_all(preface_for(&relay.session.pairing).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_exactly(&mut stream, 4).await, b"OK\r\n");
+        stream
+            .write_all(connect_example().as_bytes())
+            .await
+            .unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(5), read_head_bytes(&mut stream))
+            .await
+            .expect("no response in time")
+            .expect("the connection was closed");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        echo_through(&mut stream, b"through the tunnel").await;
+        assert_eq!(stub.connections(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_preface_and_the_request_in_one_segment_lose_no_byte() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = preface_relay(stub.address).await;
+        let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+        let both = format!(
+            "{}{}",
+            preface_for(&relay.session.pairing),
+            connect_example()
+        );
+        stream.write_all(both.as_bytes()).await.unwrap();
+        // `OK` comes before any other byte, then the chained answer.
+        assert_eq!(read_exactly(&mut stream, 4).await, b"OK\r\n");
+        let head = tokio::time::timeout(Duration::from_secs(5), read_head_bytes(&mut stream))
+            .await
+            .expect("no response in time")
+            .expect("the connection was closed");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        echo_through(&mut stream, b"x").await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_preface_that_is_wrong_gets_no_ok_and_nothing_reaches_the_gateway() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = preface_relay(stub.address).await;
+        let other = new_session(&relay.sessions, "claude-code");
+        let long_pairing = "a".repeat(PREFACE_MAX_BYTES + 72);
+        let cases: Vec<(&str, String)> = vec![
+            ("no preface", connect_example()),
+            (
+                "a wrong pairing",
+                format!("{}{}", preface_for("not-the-pairing"), connect_example()),
+            ),
+            (
+                "another session's pairing",
+                format!("{}{}", preface_for(&other.pairing), connect_example()),
+            ),
+            (
+                "more than 128 bytes",
+                format!("{}{}", preface_for(&long_pairing), connect_example()),
+            ),
+            (
+                "128 bytes without a line end",
+                "AGENTDESKTOP-WSL/1 ".to_owned() + &"b".repeat(PREFACE_MAX_BYTES * 2),
+            ),
+            (
+                "another version",
+                format!(
+                    "AGENTDESKTOP-WSL/2 {}\r\n{}",
+                    relay.session.pairing,
+                    connect_example()
+                ),
+            ),
+        ];
+        // The positive control: the same listener serves the right preface.
+        let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+        stream
+            .write_all(preface_for(&relay.session.pairing).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_exactly(&mut stream, 4).await, b"OK\r\n");
+        drop(stream);
+
+        for (name, bytes) in cases {
+            let response = answer_to(relay.proxy, bytes.as_bytes(), Duration::from_secs(5)).await;
+            assert!(
+                is_unserved(&response),
+                "{name}: {:?}",
+                String::from_utf8_lossy(&response)
+            );
+            assert_eq!(stub.connections(), 0, "{name}: nothing reached the gateway");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_that_sends_no_preface_in_time_is_closed_without_ok() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = preface_relay(stub.address).await;
+        // The positive control: a prompt preface is answered.
+        let mut prompt = TcpStream::connect(relay.proxy).await.unwrap();
+        prompt
+            .write_all(preface_for(&relay.session.pairing).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_exactly(&mut prompt, 4).await, b"OK\r\n");
+
+        let mut silent = TcpStream::connect(relay.proxy).await.unwrap();
+        // Half a preface, then nothing.
+        silent.write_all(b"AGENTDESKTOP-WSL/1 ").await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(PREFACE_TIMEOUT * 3, silent.read_to_end(&mut bytes))
+            .await
+            .expect("the listener kept a connection without a preface open")
+            .ok();
+        assert!(bytes.is_empty(), "{:?}", String::from_utf8_lossy(&bytes));
+        assert_eq!(stub.connections(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+// --- Windows: nothing else takes a listener's port.
+
+#[cfg(windows)]
+#[test]
+fn proxy_listeners_are_bound_exclusively() {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, getsockopt,
+    };
+    let listener = bind_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut value: i32 = 0;
+    let mut length = std::mem::size_of::<i32>() as i32;
+    // SAFETY: the socket is open for the call; the buffer is an `i32` and
+    // `length` is its size.
+    let result = unsafe {
+        getsockopt(
+            listener.as_raw_socket() as SOCKET,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&mut value as *mut i32).cast::<u8>(),
+            &mut length,
+        )
+    };
+    assert_eq!(result, 0, "getsockopt failed");
+    assert_eq!(value, 1, "SO_EXCLUSIVEADDRUSE is not set");
 }

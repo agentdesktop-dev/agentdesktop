@@ -1838,7 +1838,17 @@ fn grant_wsl_launch(
         .launch_relay
         .as_ref()
         .ok_or_else(|| std::io::Error::other("no launch relay is available"))
-        .and_then(|relay| relay.open(&session.id));
+        .and_then(|relay| {
+            // STUB (PR 11 tests first): the listener's alias and peer rule
+            // for a WSL launch are not decided here yet.
+            relay.open(
+                &session.id,
+                crate::llm_proxy::ListenerSpec {
+                    alias: std::net::SocketAddr::from(([10, 0, 2, 2], 0)),
+                    peer: crate::llm_proxy::peer::PeerRule::None,
+                },
+            )
+        });
     let relay = match relay {
         Ok(address) => address,
         Err(error) => {
@@ -2358,21 +2368,38 @@ struct StartInput {
 /// loopback and uses the daemon listener). A box that does not share host
 /// loopback gets a listener of its own from `launch_relay`, bound to
 /// `session_id`.
+///
+/// The third element is the identity the listener checks its peers against:
+/// `Some` for a Windows box under `egress: gateway`, whose SID the launch
+/// sets once the box runs.
+// STUB (PR 11 tests first): `egress` is not read yet.
 fn relay_addresses(
     engine: &dyn engine::Engine,
     style: plan::PathStyle,
     daemon_relay: std::net::SocketAddr,
     launch_relay: Option<&dyn crate::llm_proxy::LaunchRelay>,
     session_id: &str,
-) -> std::io::Result<(std::net::SocketAddr, Option<std::net::SocketAddr>)> {
+    egress: ContainmentEgress,
+) -> std::io::Result<(
+    std::net::SocketAddr,
+    Option<std::net::SocketAddr>,
+    Option<Arc<crate::llm_proxy::peer::BoxIdentity>>,
+)> {
+    let _ = egress;
     if engine.box_relay(style, daemon_relay) == daemon_relay {
-        return Ok((daemon_relay, None));
+        return Ok((daemon_relay, None, None));
     }
     let Some(relay) = launch_relay else {
         return Err(std::io::Error::other("no launch relay is available"));
     };
-    let host_relay = relay.open(session_id)?;
-    Ok((engine.box_relay(style, host_relay), Some(host_relay)))
+    let host_relay = relay.open(
+        session_id,
+        crate::llm_proxy::ListenerSpec {
+            alias: std::net::SocketAddr::from(([10, 0, 2, 2], 0)),
+            peer: crate::llm_proxy::peer::PeerRule::None,
+        },
+    )?;
+    Ok((engine.box_relay(style, host_relay), Some(host_relay), None))
 }
 
 /// Creates the launch directory, starts the executor, watches it for an early
@@ -2422,12 +2449,13 @@ async fn start_launch(
     // gets a relay listener of its own, bound to this launch's session: its
     // programs' outbound requests carry no credential, so the port is what
     // tells the relay whose they are.
-    let (box_relay, host_proxy) = match relay_addresses(
+    let (box_relay, host_proxy, _box_identity) = match relay_addresses(
         state.engine.as_ref(),
         style,
         input.proxy_address,
         state.launch_relay.as_deref(),
         &session_id,
+        state.egress,
     ) {
         Ok(addresses) => addresses,
         Err(error) => {

@@ -1,5 +1,6 @@
 mod cache;
 mod egress;
+pub(crate) mod peer;
 mod routes;
 
 pub(crate) use routes::{CAPI_ROUTE, CODEX_ROUTE, PAIRING_HEADER};
@@ -162,8 +163,8 @@ pub(crate) struct ProxyConfig {
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchBinding {
     pub session: Arc<str>,
-    /// `None` = no peer check.
-    pub peer_uid: Option<u32>,
+    /// Which connections the listener serves.
+    pub peer: peer::PeerRule,
 }
 
 /// The egress listener a launch's outbound requests are chained to.
@@ -224,6 +225,14 @@ pub(crate) fn tcp_peer_uid(
     })
 }
 
+/// Binds a proxy listener (the daemon's and each launch's). On Windows no
+/// other socket of the machine can take the port over it: the socket is
+/// bound with `SO_EXCLUSIVEADDRUSE`.
+// STUB (PR 11 tests first): a plain bind.
+pub(crate) fn bind_listener(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    std::net::TcpListener::bind(address)
+}
+
 /// The address of the host, as a box on the MXC bubblewrap backend sees it:
 /// the gateway of the box's private network. The engine opens exactly one
 /// port on it, the one named as the box's proxy.
@@ -232,10 +241,29 @@ pub(crate) const BUBBLEWRAP_HOST_GATEWAY: &str = "10.0.2.2";
 /// Opens the relay listener of one launch, for an engine whose box does not
 /// share host loopback.
 pub(crate) trait LaunchRelay: Send + Sync {
-    /// Binds a loopback listener that serves `session_id` only and returns
-    /// its address. It closes when the session is no longer live.
-    fn open(&self, session_id: &str) -> std::io::Result<SocketAddr>;
+    /// Binds a loopback listener that serves `session_id` only, under the
+    /// alias and the peer rule of `spec`, and returns its address. It closes
+    /// when the session is no longer live.
+    fn open(&self, session_id: &str, spec: ListenerSpec) -> std::io::Result<SocketAddr>;
 }
+
+/// How a launch listener is reached and who may use it.
+#[derive(Clone, Debug)]
+pub(crate) struct ListenerSpec {
+    /// The `host:port` the box names the listener by. Port 0 stands for the
+    /// listener's own port, which is not known before it is bound.
+    pub alias: SocketAddr,
+    pub peer: peer::PeerRule,
+}
+
+/// How long a connection on a `Preface` listener has to send its preface.
+pub(crate) const PREFACE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(5)
+};
+/// The longest preface line, `\r\n` included.
+pub(crate) const PREFACE_MAX_BYTES: usize = 128;
 
 /// The daemon's launch listeners: the daemon listener's settings and
 /// credential cache, one loopback port per launch.
@@ -248,7 +276,9 @@ pub(crate) struct LaunchListeners {
 }
 
 impl LaunchRelay for LaunchListeners {
-    fn open(&self, session_id: &str) -> std::io::Result<SocketAddr> {
+    // STUB (PR 11 tests first): the spec is not read yet.
+    fn open(&self, session_id: &str, spec: ListenerSpec) -> std::io::Result<SocketAddr> {
+        let _ = spec;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -262,7 +292,10 @@ impl LaunchRelay for LaunchListeners {
             session: Arc::from(session_id),
             // The peer check guards the requests that need no pairing;
             // without a gateway there are none to guard.
-            peer_uid: self.config.egress.as_ref().and_then(|_| own_uid()),
+            peer: match self.config.egress.as_ref().and_then(|_| own_uid()) {
+                Some(uid) => peer::PeerRule::Uid(uid),
+                None => peer::PeerRule::None,
+            },
         });
         let sessions = config.sessions.clone();
         let session_id = session_id.to_owned();
@@ -444,7 +477,10 @@ pub(crate) async fn serve_with_cache(
                 // network helper. Outbound requests on it carry no
                 // credential, so another local user must not get as far as
                 // sending one.
-                let peer_uid = config.bound.as_ref().and_then(|bound| bound.peer_uid);
+                let peer_uid = match config.bound.as_ref().map(|bound| &bound.peer) {
+                    Some(peer::PeerRule::Uid(uid)) => Some(*uid),
+                    _ => None,
+                };
                 let outbound = outbound.clone();
                 let state = state.clone();
                 let config = config.clone();

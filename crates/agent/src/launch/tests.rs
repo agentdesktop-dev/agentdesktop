@@ -2432,6 +2432,8 @@ impl ClientProcess for FakeClientProcess {
 pub(super) struct FakeRelay {
     pub(super) answer: Result<std::net::SocketAddr, &'static str>,
     pub(super) opened: Mutex<Vec<String>>,
+    /// The alias and peer rule asked for, one entry per `open`.
+    pub(super) specs: Mutex<Vec<crate::llm_proxy::ListenerSpec>>,
 }
 
 impl FakeRelay {
@@ -2439,13 +2441,19 @@ impl FakeRelay {
         Self {
             answer,
             opened: Mutex::new(Vec::new()),
+            specs: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl crate::llm_proxy::LaunchRelay for FakeRelay {
-    fn open(&self, session_id: &str) -> std::io::Result<std::net::SocketAddr> {
+    fn open(
+        &self,
+        session_id: &str,
+        spec: crate::llm_proxy::ListenerSpec,
+    ) -> std::io::Result<std::net::SocketAddr> {
         self.opened.lock().unwrap().push(session_id.to_owned());
+        self.specs.lock().unwrap().push(spec);
         self.answer.map_err(std::io::Error::other)
     }
 }
@@ -7728,6 +7736,155 @@ async fn a_claude_settings_override_refuses_only_claude_code_launches() {
     h.assert_untouched();
     h.install("opencode");
     assert_eq!(h.launch(&h.body_for("opencode", &[])).await.0, 201);
+}
+
+// ============================================================ Windows launches under `egress: gateway`
+
+const GATEWAY: agentdesktop_core::config::ContainmentEgress =
+    agentdesktop_core::config::ContainmentEgress::Gateway;
+const LAUNCH_LISTENER: &str = "127.0.0.1:45123";
+
+/// The Windows request of a launch whose box reaches the listener of its own
+/// launch.
+fn gateway_request(egress: agentdesktop_core::config::ContainmentEgress) -> serde_json::Value {
+    request_json(&snapshot_existing(), &snapshot_directories(), |input| {
+        input.egress = egress;
+        input.host_proxy = Some(LAUNCH_LISTENER.parse().unwrap());
+        input.relay_base_url = format!("http://{LAUNCH_LISTENER}/sandbox");
+    })
+}
+
+#[test]
+fn the_windows_request_under_gateway_names_the_launch_listener_as_the_boxs_proxy() {
+    let request = gateway_request(GATEWAY);
+    assert_eq!(
+        request["runtimeConfig"],
+        serde_json::json!({ "networkProxy": format!("http://{LAUNCH_LISTENER}") })
+    );
+    assert_eq!(
+        request["network"],
+        serde_json::json!({
+            "egress": { "default": "deny" },
+            "ingress": { "default": "allow", "hostLoopback": "allow" }
+        })
+    );
+    assert!(
+        !request.to_string().contains("allowedProxyPeer"),
+        "no peer is named: {request}"
+    );
+}
+
+#[test]
+fn the_windows_plan_under_gateway_sets_no_proxy_variable() {
+    // MXC sets the variables itself from `networkProxy`.
+    let request = gateway_request(GATEWAY);
+    let env = env_map(&request);
+    for key in env.keys() {
+        assert!(
+            !key.to_ascii_lowercase().contains("proxy"),
+            "the plan sets {key}"
+        );
+    }
+    assert_eq!(
+        env["ANTHROPIC_BASE_URL"],
+        format!("http://{LAUNCH_LISTENER}/sandbox")
+    );
+}
+
+#[test]
+fn the_windows_request_under_deny_has_no_runtime_config_even_with_a_relay_address() {
+    for egress in [DENY, ALLOW] {
+        let request = gateway_request(egress);
+        assert!(
+            request.get("runtimeConfig").is_none(),
+            "{egress:?}: {request}"
+        );
+    }
+}
+
+/// The bytes of a Windows request under `deny` are those of the release
+/// before the proxy shape was added.
+#[test]
+fn the_windows_request_under_deny_equals_its_golden_bytes() {
+    let exists = |path: &Path| snapshot_existing().contains(path.to_str().expect("UTF-8 path"));
+    let is_dir = |path: &Path| snapshot_directories().contains(path.to_str().expect("UTF-8 path"));
+    let mut input = launch_input(&exists, &is_dir);
+    input.egress = DENY;
+    let plan = crate::launch::plan(&input, &crate::launch::profile::CLAUDE_CODE);
+    let bytes =
+        serde_json::to_vec_pretty(&engine::mxc::MxcEngine.to_request(&plan, &input.launch_id))
+            .unwrap();
+    let golden = include_str!("testdata/request-claude-deny.json");
+    assert_eq!(
+        String::from_utf8(bytes).unwrap().trim_end(),
+        golden.trim_end()
+    );
+}
+
+/// The launch itself: it asks for a listener of its own, its box's relay,
+/// base URL and gitconfig name that listener, and the request carries it as
+/// the proxy.
+#[tokio::test(start_paused = true)]
+async fn a_windows_launch_under_gateway_runs_through_a_listener_of_its_own() {
+    let relay = Arc::new(FakeRelay::new(Ok(LAUNCH_LISTENER.parse().unwrap())));
+    let h = Harness::start(Setup {
+        egress: GATEWAY,
+        launch_relay: Some(relay.clone()),
+        git: Some(agentdesktop_core::config::GitConfig {
+            allow: vec!["https://git.example.com/team/".to_owned()],
+            ..Default::default()
+        }),
+        ..Setup::default()
+    })
+    .await;
+    let captured = capture_at_spawn(&h);
+
+    let launched = h.launch_ok().await;
+
+    assert_eq!(*relay.opened.lock().unwrap(), vec![launched.session_id]);
+    let spec = relay.specs.lock().unwrap()[0].clone();
+    assert_eq!(spec.alias, "127.0.0.1:0".parse().unwrap());
+    assert!(matches!(
+        spec.peer,
+        crate::llm_proxy::peer::PeerRule::AppContainer(_)
+    ));
+
+    let spawn = &h.executor.spawns()[0];
+    let request: serde_json::Value =
+        serde_json::from_str(spawn.request_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        request["runtimeConfig"]["networkProxy"],
+        format!("http://{LAUNCH_LISTENER}")
+    );
+    assert_eq!(
+        env_map(&request)["ANTHROPIC_BASE_URL"],
+        format!("http://{LAUNCH_LISTENER}/sandbox")
+    );
+    let git_config = spawn_time_files(&captured)
+        .git_config
+        .expect("the gitconfig was written");
+    assert!(git_config.contains(LAUNCH_LISTENER), "{git_config}");
+    assert!(!git_config.contains("127.0.0.1:4000"), "{git_config}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_windows_launch_under_deny_still_uses_the_daemon_listener() {
+    let relay = Arc::new(FakeRelay::new(Ok(LAUNCH_LISTENER.parse().unwrap())));
+    let h = Harness::start(Setup {
+        egress: DENY,
+        launch_relay: Some(relay.clone()),
+        ..Setup::default()
+    })
+    .await;
+    let _ = h.launch_ok().await;
+    assert!(relay.opened.lock().unwrap().is_empty());
+    let request: serde_json::Value =
+        serde_json::from_str(h.executor.spawns()[0].request_json.as_deref().unwrap()).unwrap();
+    assert!(request.get("runtimeConfig").is_none());
+    assert_eq!(
+        env_map(&request)["ANTHROPIC_BASE_URL"],
+        "http://127.0.0.1:4000/sandbox"
+    );
 }
 
 mod wsl;

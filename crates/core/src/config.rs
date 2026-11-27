@@ -4649,8 +4649,8 @@ programs:
         );
         assert_eq!(super::validate_containment_startup(&cfg, false), Ok(()));
 
-        // Parsing validates for the system it runs on; a Windows daemon
-        // refuses `gateway` (see `egress_gateway_rejected_on_windows`).
+        // Parsing validates for the system it runs on, and the executor path
+        // of this fixture is a Linux one.
         if cfg!(windows) {
             return;
         }
@@ -4768,16 +4768,43 @@ programs:
     }
 
     #[test]
-    fn egress_gateway_rejected_on_windows() {
+    fn egress_gateway_is_accepted_on_windows() {
         let mut cfg = gateway_cfg(
             Some("https://egress.example.com"),
             super::ContainmentEgress::Gateway,
         );
         cfg.executor = std::path::PathBuf::from(r"C:\mxc\wxc-exec.exe");
+        assert_eq!(super::validate_containment_startup(&cfg, true), Ok(()));
+    }
+
+    #[test]
+    fn egress_gateway_on_windows_keeps_the_egress_proxy_rules() {
+        let windows = |url: Option<&str>, egress| {
+            let mut cfg = gateway_cfg(url, egress);
+            cfg.executor = std::path::PathBuf::from(r"C:\mxc\wxc-exec.exe");
+            super::validate_containment_startup(&cfg, true)
+        };
         assert_eq!(
-            super::validate_containment_startup(&cfg, true),
-            Err("daemon.containment.egress: gateway is not available on Windows yet".to_owned())
+            windows(None, super::ContainmentEgress::Gateway),
+            Err(
+                "daemon.containment.egress: gateway needs daemon.containment.egressProxy.url"
+                    .to_owned()
+            )
         );
+        // The positive case first: the rules are not a blanket refusal.
+        assert_eq!(
+            windows(
+                Some("https://egress.example.com"),
+                super::ContainmentEgress::Gateway
+            ),
+            Ok(())
+        );
+        let error = windows(
+            Some("https://egress.example.com"),
+            super::ContainmentEgress::Deny,
+        )
+        .expect_err("egressProxy is only used with gateway");
+        assert!(error.contains("only used with"), "{error}");
     }
 
     #[test]

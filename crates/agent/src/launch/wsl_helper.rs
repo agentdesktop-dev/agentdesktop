@@ -155,6 +155,37 @@ impl HelperEnv {
     }
 }
 
+/// The most connections the forwarder holds: 128 tunnels plus model and git
+/// connections. Further ones are closed.
+#[cfg(target_os = "linux")]
+pub(crate) const FORWARDER_MAX_CONNECTIONS: usize = 160;
+
+/// What the forwarder in the helper needs to serve a launch's box.
+#[cfg(target_os = "linux")]
+pub(crate) struct ForwarderSpec {
+    /// The launch's listener on Windows loopback (`grant.relay`).
+    pub windows: std::net::SocketAddr,
+    /// The launch's pairing, sent as the preface of every connection.
+    pub pairing: String,
+    /// The uid whose connections are forwarded: the helper's own.
+    pub uid: u32,
+    /// The uid owning the local socket that has this address, `None` when no
+    /// row names it. In the helper it reads `/proc/net/tcp` and
+    /// `/proc/net/tcp6`; a test supplies a table.
+    pub peer_uid: std::sync::Arc<dyn Fn(std::net::SocketAddr) -> Option<u32> + Send + Sync>,
+}
+
+/// Serves the box's connections on `listener`: each one is forwarded to the
+/// Windows listener of the launch behind the preface
+/// `AGENTDESKTOP-WSL/1 <pairing>\r\n`, once it answered `OK\r\n`. Runs until
+/// it is dropped.
+// STUB (PR 11 tests first): serves nothing.
+#[cfg(target_os = "linux")]
+pub(crate) async fn forward(listener: tokio::net::TcpListener, spec: ForwarderSpec) {
+    let _keep = (listener, spec);
+    std::future::pending::<()>().await;
+}
+
 /// Exit code when the Windows daemon or its client went away during the
 /// launch.
 #[cfg(target_os = "linux")]
@@ -948,6 +979,11 @@ mod run_tests {
         /// stand-in for the Windows client that prints a grant and then runs
         /// `client_tail`.
         fn new(box_script: &str, client_tail: &str) -> Self {
+            Self::with_grant(box_script, client_tail, serde_json::json!({}))
+        }
+
+        /// `new`, with fields of the grant the client prints replaced.
+        fn with_grant(box_script: &str, client_tail: &str, changes: serde_json::Value) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let lab = Self { dir, reports: None };
             for sub in ["home/ws", "bin", "state"] {
@@ -960,7 +996,7 @@ mod run_tests {
                     "if [ \"$1\" = --available-backends ]; then echo '[{{\"backend\":\"bubblewrap\",\"capabilities\":[\"proxyEnforcement\"]}}]'; exit 0; fi\n{box_script}"
                 ),
             );
-            let grant = serde_json::json!({
+            let mut grant = serde_json::json!({
                 "launchId": "0123456789abcdef",
                 "sessionId": "fedcba9876543210",
                 "pairing": "pairing-for-the-test",
@@ -970,11 +1006,16 @@ mod run_tests {
                 "executor": lab.path("executor"),
                 "program": "claude-code",
             });
+            grant
+                .as_object_mut()
+                .unwrap()
+                .extend(changes.as_object().unwrap().clone());
             lab.script(
                 "client",
                 &format!(
-                    "touch '{}'\necho '{grant}'\n{client_tail}",
-                    lab.path("client-started").display()
+                    "touch '{}'\nprintf '%s\\n' \"$@\" > '{}'\necho '{grant}'\n{client_tail}",
+                    lab.path("client-started").display(),
+                    lab.path("client-args").display()
                 ),
             );
             lab
@@ -1288,5 +1329,391 @@ mod run_tests {
         );
         assert_eq!(lab.run("").await, 1);
         assert!(lab.launch_dirs().is_empty());
+    }
+
+    /// The port the helper told the Windows client about.
+    fn box_port_of(lab: &Lab) -> u16 {
+        let args = std::fs::read_to_string(lab.path("client-args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let at = args
+            .iter()
+            .position(|arg| *arg == "--box-port")
+            .unwrap_or_else(|| panic!("the client got no --box-port: {args:?}"));
+        let port: u16 = args[at + 1].parse().expect("a port number");
+        assert_ne!(port, 0, "{args:?}");
+        port
+    }
+
+    /// A box that copies the launch's request and files aside, and the
+    /// directory they land in.
+    fn capturing_box() -> (tempfile::TempDir, String) {
+        let captured = tempfile::tempdir().unwrap();
+        let dir = captured.path().display();
+        let script = format!(
+            "d=$(dirname \"$3\")\ncp \"$3\" '{dir}/request.json'\ncp \"$d/box_env\" '{dir}/box_env'\ncp \"$d/git_config\" '{dir}/git_config'"
+        );
+        (captured, script)
+    }
+
+    #[tokio::test]
+    async fn under_gateway_the_proxy_the_base_url_and_the_gitconfig_name_the_forwarder_port() {
+        let (captured, script) = capturing_box();
+        let lab = Lab::with_grant(
+            &script,
+            "cat > /dev/null",
+            serde_json::json!({ "egress": "gateway" }),
+        );
+        assert_eq!(lab.run("").await, 0);
+
+        let port = box_port_of(&lab);
+        let read = |name: &str| std::fs::read_to_string(captured.path().join(name)).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&read("request.json")).unwrap();
+        // The proxy is the forwarder on the distro's loopback; the box names
+        // it under the address of its network's gateway.
+        assert_eq!(
+            request["runtimeConfig"]["networkProxy"],
+            format!("http://127.0.0.1:{port}")
+        );
+        let box_env = read("box_env");
+        assert!(
+            box_env.contains(&format!("http://10.0.2.2:{port}/sandbox")),
+            "{box_env}"
+        );
+        assert!(!box_env.contains("10.0.2.2:9/"), "{box_env}");
+        let git_config = read("git_config");
+        assert!(
+            git_config.contains(&format!("10.0.2.2:{port}")),
+            "{git_config}"
+        );
+        assert!(!git_config.contains("10.0.2.2:9/"), "{git_config}");
+    }
+
+    #[tokio::test]
+    async fn under_deny_the_launch_keeps_the_relay_of_the_grant_and_the_client_still_gets_the_port()
+    {
+        let (captured, script) = capturing_box();
+        let lab = Lab::new(&script, "cat > /dev/null");
+        assert_eq!(lab.run("").await, 0);
+
+        // The helper does not know the policy before the grant: the port is
+        // always passed on, and ignored by a daemon under `deny`.
+        let _ = box_port_of(&lab);
+        let read = |name: &str| std::fs::read_to_string(captured.path().join(name)).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&read("request.json")).unwrap();
+        assert_eq!(
+            request["runtimeConfig"]["networkProxy"],
+            "http://127.0.0.1:9"
+        );
+        assert!(read("box_env").contains("http://10.0.2.2:9/sandbox"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod forwarder_tests {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{FORWARDER_MAX_CONNECTIONS, ForwarderSpec, forward};
+
+    const PAIRING: &str = "pairing-for-the-test";
+    const UID: u32 = 1000;
+
+    fn preface() -> Vec<u8> {
+        format!("AGENTDESKTOP-WSL/1 {PAIRING}\r\n").into_bytes()
+    }
+
+    /// A forwarder to `windows`, for the peers `peer_uid` answers for.
+    async fn start(
+        windows: SocketAddr,
+        peer_uid: impl Fn(SocketAddr) -> Option<u32> + Send + Sync + 'static,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(forward(
+            listener,
+            ForwarderSpec {
+                windows,
+                pairing: PAIRING.to_owned(),
+                uid: UID,
+                peer_uid: Arc::new(peer_uid),
+            },
+        ));
+        (address, task)
+    }
+
+    fn own(_: SocketAddr) -> Option<u32> {
+        Some(UID)
+    }
+
+    async fn windows_listener() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    async fn accept(listener: &TcpListener) -> TcpStream {
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the forwarder did not dial the Windows listener")
+            .unwrap()
+            .0
+    }
+
+    async fn read_exactly(stream: &mut TcpStream, count: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; count];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut bytes))
+            .await
+            .expect("no bytes in time")
+            .expect("the connection ended first");
+        bytes
+    }
+
+    /// Whether the stream ends (EOF or reset) within `within`.
+    async fn ends_within(stream: &mut TcpStream, within: Duration) -> bool {
+        let mut buffer = [0u8; 64];
+        matches!(
+            tokio::time::timeout(within, stream.read(&mut buffer)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn the_preface_comes_first_then_bytes_pass_both_ways_after_the_answer() {
+        let (windows, windows_address) = windows_listener().await;
+        let (forwarder, task) = start(windows_address, own).await;
+
+        let mut client = TcpStream::connect(forwarder).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut upstream = accept(&windows).await;
+        assert_eq!(
+            read_exactly(&mut upstream, preface().len()).await,
+            preface()
+        );
+        upstream.write_all(b"OK\r\n").await.unwrap();
+        assert_eq!(read_exactly(&mut upstream, 4).await, b"ping");
+        upstream.write_all(b"pong").await.unwrap();
+        assert_eq!(read_exactly(&mut client, 4).await, b"pong");
+        // The answer `OK` is the forwarder's, not the box's.
+        client.write_all(b"again").await.unwrap();
+        assert_eq!(read_exactly(&mut upstream, 5).await, b"again");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn nothing_of_the_box_is_sent_before_the_ok() {
+        let (windows, windows_address) = windows_listener().await;
+        let (forwarder, task) = start(windows_address, own).await;
+
+        let mut client = TcpStream::connect(forwarder).await.unwrap();
+        client.write_all(b"secret-request").await.unwrap();
+        let mut upstream = accept(&windows).await;
+        assert_eq!(
+            read_exactly(&mut upstream, preface().len()).await,
+            preface()
+        );
+        // The listener does not answer. The box's bytes do not arrive.
+        let mut early = [0u8; 16];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), upstream.read(&mut early))
+                .await
+                .is_err(),
+            "bytes of the box arrived before the answer"
+        );
+        // Once it answers they do.
+        upstream.write_all(b"OK\r\n").await.unwrap();
+        assert_eq!(read_exactly(&mut upstream, 14).await, b"secret-request");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_ok_gets_no_box_bytes_and_ends_the_connection() {
+        let (windows, windows_address) = windows_listener().await;
+        let (forwarder, task) = start(windows_address, own).await;
+
+        let mut client = TcpStream::connect(forwarder).await.unwrap();
+        client.write_all(b"secret-request").await.unwrap();
+        let mut upstream = accept(&windows).await;
+        assert_eq!(
+            read_exactly(&mut upstream, preface().len()).await,
+            preface()
+        );
+        upstream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), upstream.read_to_end(&mut received)).await;
+        assert!(
+            received.is_empty(),
+            "{:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert!(ends_within(&mut client, Duration::from_secs(2)).await);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_half_close_from_the_box_still_delivers_the_whole_response() {
+        let (windows, windows_address) = windows_listener().await;
+        let (forwarder, task) = start(windows_address, own).await;
+
+        let mut client = TcpStream::connect(forwarder).await.unwrap();
+        client.write_all(b"the whole request").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut upstream = accept(&windows).await;
+        read_exactly(&mut upstream, preface().len()).await;
+        upstream.write_all(b"OK\r\n").await.unwrap();
+        // The listener sees the request and then the end of it.
+        let mut request = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut request))
+            .await
+            .expect("the half-close was not passed on")
+            .unwrap();
+        assert_eq!(request, b"the whole request");
+        upstream.write_all(b"the whole response").await.unwrap();
+        upstream.shutdown().await.unwrap();
+
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("the response did not end")
+            .unwrap();
+        assert_eq!(response, b"the whole response");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_peer_of_another_uid_or_without_a_row_is_closed_and_nothing_is_dialled() {
+        let (windows, windows_address) = windows_listener().await;
+        let table = Arc::new(Mutex::new(Some(UID)));
+        let answer = table.clone();
+        let (forwarder, task) = start(windows_address, move |_| *answer.lock().unwrap()).await;
+
+        // The positive control: a peer of the helper's uid is forwarded.
+        let mut client = TcpStream::connect(forwarder).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let _upstream = accept(&windows).await;
+        drop(client);
+
+        for foreign in [Some(UID + 1), Some(0), None] {
+            *table.lock().unwrap() = foreign;
+            let mut client = TcpStream::connect(forwarder).await.unwrap();
+            let _ = client.write_all(b"secret").await;
+            assert!(
+                ends_within(&mut client, Duration::from_secs(2)).await,
+                "{foreign:?}: the connection stays open"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), windows.accept())
+                    .await
+                    .is_err(),
+                "{foreign:?}: the Windows listener was dialled"
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn when_the_windows_side_closes_the_box_side_closes_within_a_second() {
+        let (windows, windows_address) = windows_listener().await;
+        let (forwarder, task) = start(windows_address, own).await;
+
+        let mut client = TcpStream::connect(forwarder).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let mut upstream = accept(&windows).await;
+        read_exactly(&mut upstream, preface().len()).await;
+        upstream.write_all(b"OK\r\n").await.unwrap();
+        read_exactly(&mut upstream, 1).await;
+        drop(upstream);
+        assert!(ends_within(&mut client, Duration::from_secs(1)).await);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_connection_after_the_limit_is_closed() {
+        let (windows, windows_address) = windows_listener().await;
+        let held: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+        let keep = held.clone();
+        let accepting = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = windows.accept().await else {
+                    return;
+                };
+                let mut line = vec![0u8; preface().len()];
+                if stream.read_exact(&mut line).await.is_err() {
+                    continue;
+                }
+                let _ = stream.write_all(b"OK\r\n").await;
+                keep.lock().unwrap().push(stream);
+            }
+        });
+        let (forwarder, task) = start(windows_address, own).await;
+
+        let mut clients = Vec::new();
+        for _ in 0..FORWARDER_MAX_CONNECTIONS {
+            let mut client = TcpStream::connect(forwarder).await.unwrap();
+            client.write_all(b"x").await.unwrap();
+            clients.push(client);
+        }
+        // Every one of them is through to the Windows listener.
+        let through = async {
+            while held.lock().unwrap().len() < FORWARDER_MAX_CONNECTIONS {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), through)
+            .await
+            .expect("the connections up to the limit were not all forwarded");
+
+        let mut over = TcpStream::connect(forwarder).await.unwrap();
+        let _ = over.write_all(b"x").await;
+        assert!(
+            ends_within(&mut over, Duration::from_secs(2)).await,
+            "connection {} stays open",
+            FORWARDER_MAX_CONNECTIONS + 1
+        );
+        assert_eq!(held.lock().unwrap().len(), FORWARDER_MAX_CONNECTIONS);
+        // Room is made by closing one.
+        drop(clients.pop());
+        task.abort();
+        accepting.abort();
+    }
+
+    #[tokio::test]
+    async fn after_a_refused_dial_no_further_dial_is_made() {
+        // A port nothing listens on.
+        let (windows, windows_address) = windows_listener().await;
+        drop(windows);
+        let (forwarder, task) = start(windows_address, own).await;
+
+        let mut first = TcpStream::connect(forwarder).await.unwrap();
+        let _ = first.write_all(b"x").await;
+        assert!(
+            ends_within(&mut first, Duration::from_secs(2)).await,
+            "the box connection stays open after a refused dial"
+        );
+
+        // Something else takes the port. The daemon is gone; the forwarder
+        // does not offer the pairing to whatever it is.
+        let someone = TcpListener::bind(windows_address).await.unwrap();
+        let mut second = TcpStream::connect(forwarder).await.unwrap();
+        let _ = second.write_all(b"x").await;
+        assert!(
+            ends_within(&mut second, Duration::from_secs(2)).await,
+            "the second box connection stays open"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), someone.accept())
+                .await
+                .is_err(),
+            "the forwarder dialled again"
+        );
+        task.abort();
     }
 }

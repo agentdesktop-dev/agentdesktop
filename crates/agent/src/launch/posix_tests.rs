@@ -603,8 +603,16 @@ fn the_box_environment_file_exports_the_plan_environment() {
 fn a_posix_launch_gets_its_own_relay_listener() {
     let own: SocketAddr = "127.0.0.1:45123".parse().unwrap();
     let fake = FakeRelay::new(Ok(own));
-    let (box_relay, host_proxy) =
-        relay_addresses(&MxcEngine, PathStyle::Posix, relay(), Some(&fake), "sess-1").unwrap();
+    let (box_relay, host_proxy, identity) = relay_addresses(
+        &MxcEngine,
+        PathStyle::Posix,
+        relay(),
+        Some(&fake),
+        "sess-1",
+        agentdesktop_core::config::ContainmentEgress::Deny,
+    )
+    .unwrap();
+    assert!(identity.is_none());
     assert_eq!(box_relay.to_string(), "10.0.2.2:45123");
     assert_eq!(host_proxy, Some(own));
     assert_eq!(*fake.opened.lock().unwrap(), vec!["sess-1".to_owned()]);
@@ -613,14 +621,16 @@ fn a_posix_launch_gets_its_own_relay_listener() {
 #[test]
 fn a_windows_launch_uses_the_daemon_listener_and_opens_none() {
     let fake = FakeRelay::new(Ok("127.0.0.1:45123".parse().unwrap()));
-    let (box_relay, host_proxy) = relay_addresses(
+    let (box_relay, host_proxy, identity) = relay_addresses(
         &MxcEngine,
         PathStyle::Windows,
         relay(),
         Some(&fake),
         "sess-1",
+        agentdesktop_core::config::ContainmentEgress::Deny,
     )
     .unwrap();
+    assert!(identity.is_none());
     assert_eq!(box_relay, relay());
     assert_eq!(host_proxy, None);
     assert!(fake.opened.lock().unwrap().is_empty());
@@ -629,15 +639,135 @@ fn a_windows_launch_uses_the_daemon_listener_and_opens_none() {
 #[test]
 fn a_launch_listener_that_cannot_be_bound_is_an_error() {
     let fake = FakeRelay::new(Err("address in use"));
-    let error =
-        relay_addresses(&MxcEngine, PathStyle::Posix, relay(), Some(&fake), "sess-1").unwrap_err();
+    let error = relay_addresses(
+        &MxcEngine,
+        PathStyle::Posix,
+        relay(),
+        Some(&fake),
+        "sess-1",
+        agentdesktop_core::config::ContainmentEgress::Deny,
+    )
+    .unwrap_err();
     assert_eq!(error.to_string(), "address in use");
 }
 
 #[test]
 fn a_posix_launch_without_a_launch_relay_is_an_error() {
-    let error = relay_addresses(&MxcEngine, PathStyle::Posix, relay(), None, "sess-1").unwrap_err();
+    let error = relay_addresses(
+        &MxcEngine,
+        PathStyle::Posix,
+        relay(),
+        None,
+        "sess-1",
+        agentdesktop_core::config::ContainmentEgress::Deny,
+    )
+    .unwrap_err();
     assert_eq!(error.to_string(), "no launch relay is available");
+}
+
+#[test]
+fn a_windows_launch_under_gateway_opens_a_launch_listener_for_the_box_identity() {
+    use crate::llm_proxy::peer::PeerRule;
+    let own: SocketAddr = "127.0.0.1:45123".parse().unwrap();
+    let fake = FakeRelay::new(Ok(own));
+    let (box_relay, host_proxy, identity) = relay_addresses(
+        &MxcEngine,
+        PathStyle::Windows,
+        relay(),
+        Some(&fake),
+        "sess-1",
+        agentdesktop_core::config::ContainmentEgress::Gateway,
+    )
+    .unwrap();
+    // The box reaches the launch's own listener on host loopback.
+    assert_eq!(box_relay, own);
+    assert_eq!(host_proxy, Some(own));
+    assert_eq!(*fake.opened.lock().unwrap(), vec!["sess-1".to_owned()]);
+    let specs = fake.specs.lock().unwrap();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].alias, "127.0.0.1:0".parse().unwrap());
+    // The launch gets the identity the listener checks, to set its SID once
+    // the box runs.
+    let identity = identity.expect("an identity for the listener's peer rule");
+    assert!(
+        matches!(&specs[0].peer, PeerRule::AppContainer(listener) if Arc::ptr_eq(listener, &identity)),
+        "{:?}",
+        specs[0].peer
+    );
+    assert_eq!(identity.sid(), None);
+}
+
+#[test]
+fn a_windows_launch_under_deny_or_allow_uses_the_daemon_listener_and_opens_none() {
+    for egress in [
+        agentdesktop_core::config::ContainmentEgress::Deny,
+        agentdesktop_core::config::ContainmentEgress::Allow,
+    ] {
+        let fake = FakeRelay::new(Ok("127.0.0.1:45123".parse().unwrap()));
+        let (box_relay, host_proxy, identity) = relay_addresses(
+            &MxcEngine,
+            PathStyle::Windows,
+            relay(),
+            Some(&fake),
+            "sess-1",
+            egress,
+        )
+        .unwrap();
+        assert_eq!(box_relay, relay(), "{egress:?}");
+        assert_eq!(host_proxy, None, "{egress:?}");
+        assert!(identity.is_none(), "{egress:?}");
+        assert!(fake.opened.lock().unwrap().is_empty(), "{egress:?}");
+    }
+}
+
+#[test]
+fn a_windows_launch_under_gateway_without_a_launch_relay_is_an_error() {
+    let error = relay_addresses(
+        &MxcEngine,
+        PathStyle::Windows,
+        relay(),
+        None,
+        "sess-1",
+        agentdesktop_core::config::ContainmentEgress::Gateway,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "no launch relay is available");
+}
+
+/// A Linux box keeps its alias, and the uid check only where it had it: under
+/// `gateway`, whose outbound requests carry no credential.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_posix_launch_names_its_listener_under_the_gateway_address_and_checks_the_uid_under_gateway() {
+    use crate::llm_proxy::peer::PeerRule;
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    for (egress, expected) in [
+        (
+            agentdesktop_core::config::ContainmentEgress::Gateway,
+            Some(uid),
+        ),
+        (agentdesktop_core::config::ContainmentEgress::Deny, None),
+    ] {
+        let fake = FakeRelay::new(Ok("127.0.0.1:45123".parse().unwrap()));
+        let (_, _, identity) = relay_addresses(
+            &MxcEngine,
+            PathStyle::Posix,
+            relay(),
+            Some(&fake),
+            "sess-1",
+            egress,
+        )
+        .unwrap();
+        assert!(identity.is_none());
+        let specs = fake.specs.lock().unwrap();
+        assert_eq!(specs[0].alias, "10.0.2.2:0".parse().unwrap(), "{egress:?}");
+        match (&specs[0].peer, expected) {
+            (PeerRule::Uid(found), Some(uid)) => assert_eq!(*found, uid, "{egress:?}"),
+            (PeerRule::None, None) => {}
+            (other, _) => panic!("{egress:?}: {other:?}"),
+        }
+    }
 }
 
 // --- Placeholders are not integrity changes.

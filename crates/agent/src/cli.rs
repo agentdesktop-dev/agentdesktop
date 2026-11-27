@@ -70,6 +70,10 @@ pub enum ClientCommand {
         distro: String,
         #[arg(long)]
         program: String,
+        /// The distro-side port of the helper's forwarder, passed on to the
+        /// daemon. Needed under `egress: gateway`.
+        #[arg(long)]
+        box_port: Option<u16>,
     },
     /// Internal: the box side of a launch in a WSL distro, started by the
     /// launcher in the distro. Arguments after `--` go to the program.
@@ -411,8 +415,12 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
             );
             std::process::exit(1);
         }
-        ClientCommand::WslLaunch { distro, program } => {
-            std::process::exit(wsl_launch_client(&socket, distro, program).await);
+        ClientCommand::WslLaunch {
+            distro,
+            program,
+            box_port,
+        } => {
+            std::process::exit(wsl_launch_client(&socket, distro, program, box_port).await);
         }
         ClientCommand::ConsoleAttach {
             client_pid,
@@ -535,6 +543,21 @@ pub fn run_error_message(error: &anyhow::Error) -> String {
     }
 }
 
+/// The body of `POST /v1/launch/wsl` for the helper's arguments.
+// STUB (PR 11 tests first): the port is not passed on yet.
+fn wsl_launch_request(
+    distro: String,
+    program: String,
+    box_port: Option<u16>,
+) -> agentdesktop_core::model::WslLaunchRequest {
+    let _ = box_port;
+    agentdesktop_core::model::WslLaunchRequest {
+        distro,
+        program,
+        box_port: None,
+    }
+}
+
 /// The Windows side of a launch in a WSL distro, for the helper that started
 /// this process through interop with pipes on stdin and stdout.
 ///
@@ -544,10 +567,15 @@ pub fn run_error_message(error: &anyhow::Error) -> String {
 /// forwarded `ended`; 1 when the launch was refused; 3 when the launch or the
 /// daemon ended first, which closes stdout and tells the helper to stop the
 /// box.
-async fn wsl_launch_client(socket: &Path, distro: String, program: String) -> i32 {
+async fn wsl_launch_client(
+    socket: &Path,
+    distro: String,
+    program: String,
+    box_port: Option<u16>,
+) -> i32 {
     // The terminal's Ctrl+C belongs to the helper and its box.
     crate::launch::console::ignore_ctrl_c();
-    let request = agentdesktop_core::model::WslLaunchRequest { distro, program };
+    let request = wsl_launch_request(distro, program, box_port);
     let grant: agentdesktop_core::model::WslLaunchGrant =
         match client::post_json_response(socket, "/v1/launch/wsl", &request).await {
             Ok(grant) => grant,
@@ -802,6 +830,8 @@ fn claude_client_id_for_entrypoint(entrypoint: Option<&str>) -> &'static str {
 mod tests {
     use std::path::PathBuf;
 
+    use super::wsl_launch_request;
+
     use agentdesktop_client::StatusError;
     use agentdesktop_core::model::{LaunchRequest, ProgramChoice, TelemetryEventKind};
     use clap::Parser;
@@ -846,6 +876,69 @@ mod tests {
     fn parse(args: &[&str]) -> TestCli {
         TestCli::try_parse_from(std::iter::once("agentdesktop").chain(args.iter().copied()))
             .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn wsl_launch_takes_the_box_port_of_the_helper_and_passes_it_on() {
+        let ClientCommand::WslLaunch {
+            distro,
+            program,
+            box_port,
+        } = parse(&[
+            "wsl-launch",
+            "--distro",
+            "Ubuntu-24.04",
+            "--program",
+            "claude-code",
+            "--box-port",
+            "41234",
+        ])
+        .command
+        else {
+            panic!("expected wsl-launch");
+        };
+        assert_eq!(box_port, Some(41234));
+        let request = wsl_launch_request(distro, program, box_port);
+        assert_eq!(request.box_port, Some(41234));
+        assert_eq!(request.distro, "Ubuntu-24.04");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["boxPort"],
+            serde_json::json!(41234)
+        );
+    }
+
+    #[test]
+    fn wsl_launch_without_a_box_port_sends_none() {
+        let ClientCommand::WslLaunch { box_port, .. } = parse(&[
+            "wsl-launch",
+            "--distro",
+            "Ubuntu-24.04",
+            "--program",
+            "claude-code",
+        ])
+        .command
+        else {
+            panic!("expected wsl-launch");
+        };
+        assert_eq!(box_port, None);
+        assert_eq!(
+            wsl_launch_request("d".into(), "claude-code".into(), None).box_port,
+            None
+        );
+        // A port that is not one is refused when parsing.
+        assert!(
+            TestCli::try_parse_from([
+                "agentdesktop",
+                "wsl-launch",
+                "--distro",
+                "d",
+                "--program",
+                "claude-code",
+                "--box-port",
+                "70000",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
