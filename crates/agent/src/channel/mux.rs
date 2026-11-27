@@ -81,9 +81,14 @@ const CLOSE_GRACE: Duration = Duration::from_millis(500);
 const MAX_PENDING_REPORTS: usize = 64;
 /// Answers the helper has received and not yet taken.
 const MAX_PENDING_ACKS: usize = 8;
-/// `RST` frames owed for refused `OPEN`s; an honest helper keeps under the
-/// limit, so these stay few.
-const MAX_PENDING_REFUSALS: usize = MAX_STREAMS;
+/// `RST` frames owed for refused `OPEN`s and dropped streams; an honest peer
+/// reads them as fast as they come, so a full queue means one that does not,
+/// and further ones are not sent.
+const MAX_PENDING_RESETS: usize = 2 * MAX_STREAMS;
+/// Control frames (`REPORT`, `ACK`) waiting to be sent; the helper sends a
+/// few reports and the daemon answers two, so a full queue means a peer that
+/// floods without reading, and further ones are not sent.
+const MAX_PENDING_CONTROL: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handle {
@@ -446,7 +451,7 @@ impl State {
 
     /// Answers an `OPEN` this side does not admit.
     fn refuse(&mut self, id: u32, reason: RstReason) -> bool {
-        if self.resets_out.len() >= MAX_PENDING_REFUSALS {
+        if self.resets_out.len() >= MAX_PENDING_RESETS {
             return false;
         }
         self.resets_out.push_back((id, reason as u8));
@@ -885,6 +890,10 @@ impl Mux {
         if let Some(ending) = state.ending {
             return Err(ending);
         }
+        if state.control_out.len() >= MAX_PENDING_CONTROL {
+            tracing::warn!(launch_id = %state.launch_id, "WSL channel: the peer reads nothing; an answer was not sent");
+            return Err(Ending::Protocol(Rule::Length));
+        }
         state.control_out.push_back(bytes);
         drop(state);
         self.shared.writer.notify_one();
@@ -1083,7 +1092,7 @@ impl Drop for Stream {
                 return_credit(stream);
             }
         }
-        if send_reset {
+        if send_reset && state.resets_out.len() < MAX_PENDING_RESETS {
             state
                 .resets_out
                 .push_back((self.id, RstReason::Cancelled as u8));
