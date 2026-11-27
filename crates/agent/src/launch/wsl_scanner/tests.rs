@@ -2,15 +2,21 @@
 
 use super::*;
 
+// The fixtures need a Unix file system; the serde test runs everywhere.
+#[cfg(unix)]
 const CLAUDE_LAUNCHER: &str =
     include_str!("../../../../../scripts/linux-package/templates/goldens/claude-wsl");
+#[cfg(unix)]
 const OPENCODE_LAUNCHER: &str =
     include_str!("../../../../../scripts/linux-package/templates/goldens/opencode-wsl");
+#[cfg(unix)]
 const COPILOT_LAUNCHER: &str =
     include_str!("../../../../../scripts/linux-package/templates/goldens/copilot-wsl");
 
 const CLAUDE: &str = "/opt/anthropic/claude-code/claude";
+#[cfg(unix)]
 const OWN_NAMESPACE: &str = "user:[4026531837]";
+#[cfg(unix)]
 const BOX_NAMESPACE: &str = "user:[4026532901]";
 
 fn watch(program: &str, paths: &[&str]) -> WatchProgram {
