@@ -844,3 +844,47 @@ fn an_empty_placeholder_at_a_recorded_path_is_not_a_change() {
         &appeared(ChangeKind::Appeared)
     ));
 }
+
+/// An executor that does not answer its backend report in time refuses the
+/// launch instead of hanging it, and is stopped.
+#[cfg(unix)]
+#[test]
+fn an_executor_that_does_not_answer_its_backend_report_in_time_is_refused_and_killed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let pid_file = dir.path().join("pid");
+    let hanging = write(
+        "hanging",
+        &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+    );
+    let answering = write(
+        "answering",
+        r#"echo '[{"backend":"processcontainer","capabilities":["proxyEnforcement"]}]'"#,
+    );
+
+    // The positive control: an executor that answers at once.
+    assert_eq!(host::proxy_enforcement(&answering), Ok(()));
+
+    let started = std::time::Instant::now();
+    let reason = host::proxy_enforcement(&hanging).unwrap_err();
+    assert!(
+        started.elapsed() < host::PROXY_ENFORCEMENT_TIMEOUT + Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(reason.contains("did not answer within"), "{reason}");
+    // `exec` keeps the pid: the process that was asked is gone.
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only checks for existence.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the executor still runs");
+}

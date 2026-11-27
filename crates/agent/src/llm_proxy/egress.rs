@@ -215,7 +215,10 @@ fn credential_rejected(
 
 /// Whether `host` (as written in a request target) is `localhost` or an IP
 /// literal for a loopback, link-local or unspecified address, in IPv4, IPv6
-/// or IPv4-mapped form.
+/// or IPv4-mapped form, with or without a trailing dot. A host that is
+/// numeric but not a dotted quad (`127.1`, `2130706433`, `0x7f000001`,
+/// `0177.0.0.1`) counts as local too: resolvers read such forms as IPv4
+/// addresses, and which one they mean is not worth guessing.
 pub(super) fn names_local_address(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = host.trim_end_matches('.').to_ascii_lowercase();
@@ -224,7 +227,17 @@ pub(super) fn names_local_address(host: &str) -> bool {
     }
     let local_v4 =
         |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_link_local() || ip.is_unspecified();
-    match host.parse::<std::net::IpAddr>() {
+    // Every label decimal digits or `0x` hex: an IPv4 address in some form.
+    let numeric = name.split('.').any(|label| !label.is_empty())
+        && name.split('.').all(|label| {
+            let digits = label.strip_prefix("0x").unwrap_or(label);
+            digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && (label.starts_with("0x") || digits.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+    if numeric && name.parse::<std::net::Ipv4Addr>().is_err() {
+        return true;
+    }
+    match name.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => local_v4(ip),
         Ok(std::net::IpAddr::V6(ip)) => {
             ip.is_loopback()
@@ -573,17 +586,18 @@ async fn run_egress_tunnel(
     }
 }
 
-/// Whether the peer of an accepted connection may use a launch listener: its
-/// socket belongs to `uid`. Fails closed when the owner cannot be read.
-pub(super) fn peer_allowed(peer: SocketAddr, uid: u32) -> bool {
+/// Whether the peer of a connection accepted at `local` may use a launch
+/// listener: its socket belongs to `uid`. Fails closed when the owner cannot
+/// be read.
+pub(super) fn peer_allowed(peer: SocketAddr, local: SocketAddr, uid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        tcp_peer_uid(&read("/proc/net/tcp"), &read("/proc/net/tcp6"), peer) == Some(uid)
+        tcp_peer_uid(&read("/proc/net/tcp"), &read("/proc/net/tcp6"), peer, local) == Some(uid)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (peer, uid);
+        let _ = (peer, local, uid);
         false
     }
 }

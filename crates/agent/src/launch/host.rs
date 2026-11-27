@@ -236,21 +236,31 @@ pub(crate) fn box_sid(pid: u32, start_time: u64) -> anyhow::Result<Option<String
 }
 
 /// The Windows backend whose report `proxy_enforcement` reads.
-// The name the lab saw in every box (`wxc-exec --probe`).
 pub(crate) const WINDOWS_PROXY_BACKEND: &str = "processcontainer";
 /// The capability that says the Windows backend confines a box to its
 /// `networkProxy`. The Linux backend reports this name; that the Windows
 /// backend reports the same one is not confirmed.
 pub(crate) const WINDOWS_PROXY_CAPABILITY: &str = "proxyEnforcement";
 
+/// How long the executor has to answer `--available-backends`. Every
+/// `gateway` launch waits for it, so an executor that hangs must not hang
+/// the launch.
+pub(crate) const PROXY_ENFORCEMENT_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(500)
+} else {
+    std::time::Duration::from_secs(5)
+};
+
 /// Asks the Windows executor whether its backend confines a box to the proxy
 /// the request names. `Err` carries the reason a launch under `egress:
-/// gateway` is refused.
+/// gateway` is refused, also when the executor does not answer within
+/// `PROXY_ENFORCEMENT_TIMEOUT` (it is killed then).
 pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
     let mut command = Command::new(executor);
     command
         .arg("--available-backends")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -258,11 +268,31 @@ pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command
-        .output()
-        .map_err(|error| format!("run {} --available-backends: {error}", executor.display()))?;
+    let run_error =
+        |error: io::Error| format!("run {} --available-backends: {error}", executor.display());
+    let mut child = command.spawn().map_err(run_error)?;
+    let mut stdout = child.stdout.take().ok_or("the executor has no output")?;
+    // Read on a thread of its own, so the wait can end.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = sender.send(io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes));
+    });
+    let stdout = match receiver.recv_timeout(PROXY_ENFORCEMENT_TIMEOUT) {
+        Ok(read) => read.map_err(run_error)?,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{} --available-backends did not answer within {}s",
+                executor.display(),
+                PROXY_ENFORCEMENT_TIMEOUT.as_secs_f32()
+            ));
+        }
+    };
+    let _ = child.wait();
     super::engine::mxc::backend_enforces_proxy(
-        &output.stdout,
+        &stdout,
         WINDOWS_PROXY_BACKEND,
         WINDOWS_PROXY_CAPABILITY,
     )
@@ -1096,6 +1126,21 @@ pub(crate) mod windows {
         Ok(filetime(creation))
     }
 
+    /// When the process `pid` was created.
+    pub(crate) fn process_created_at(pid: u32) -> anyhow::Result<std::time::SystemTime> {
+        // FILETIME counts 100 ns intervals from 1601-01-01.
+        const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+        let process = open_process(pid)?;
+        let created = creation_time(process.0)?;
+        let since_epoch = created
+            .checked_sub(UNIX_EPOCH_AS_FILETIME)
+            .context("process creation time before 1970")?;
+        Ok(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_nanos(since_epoch.saturating_mul(100)),
+        )
+    }
+
     pub(super) fn process_alive(pid: u32, start_time: u64) -> bool {
         let Ok(process) = open_process(pid) else {
             return false;
@@ -1326,9 +1371,9 @@ pub(crate) mod windows {
         bail!("GetExtendedTcpTable: the table kept growing")
     }
 
-    /// The AppContainer SID of the first AppContainer descendant of `root`
-    /// (AC 3, needs-lab-check L1): one process snapshot, depth-first
-    /// over the parent-pid tree; descendants whose token cannot be read are
+    /// The AppContainer SID of the first AppContainer descendant of `root`:
+    /// one process snapshot, depth-first over the parent-pid tree;
+    /// descendants whose token cannot be read are
     /// skipped. `None` when no descendant is in an AppContainer yet.
     /// A candidate created before `root_start_time` (the executor's creation
     /// FILETIME) is never a descendant: the snapshot's parent pid is not

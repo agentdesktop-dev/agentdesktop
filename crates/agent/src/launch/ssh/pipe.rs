@@ -114,7 +114,8 @@ mod windows_impl {
 
     /// Creates the per-launch pipe for the box whose AppContainer SID the
     /// launch read from the running box, and starts its server task. Any
-    /// failure must fail the launch (AC 3, fail-closed).
+    /// failure must fail the launch: the box's environment already names
+    /// the pipe.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_agent_pipe_server(
         launch_id: &str,

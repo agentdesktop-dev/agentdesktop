@@ -1787,10 +1787,20 @@ async fn wsl_launch(
     // Under `gateway` the box reaches the relay through the helper's
     // forwarder, under the port the helper bound for it. An older helper has
     // no forwarder: its box would reach no relay that admits it.
-    let box_port = match state.egress {
-        ContainmentEgress::Gateway => Some(request.box_port.ok_or_else(|| {
-            conflict("egress: gateway needs the WSL helper of this version".to_owned())
-        })?),
+    let box_port = match (state.egress, request.box_port) {
+        (ContainmentEgress::Gateway, None) => {
+            return Err(conflict(
+                "egress: gateway needs the WSL helper of this version".to_owned(),
+            ));
+        }
+        // Port 0 names no forwarder: the box would reach nothing that
+        // admits it.
+        (ContainmentEgress::Gateway, Some(0)) => {
+            return Err(conflict(
+                "egress: gateway needs the port of the WSL helper's forwarder".to_owned(),
+            ));
+        }
+        (ContainmentEgress::Gateway, port) => port,
         _ => None,
     };
     // The model only; the other launch checks describe this Windows host,
@@ -1837,6 +1847,27 @@ struct WslProgram {
     managed_only: bool,
 }
 
+/// The relay listener of a WSL launch. Under `gateway` the listener forwards
+/// requests that carry no pairing, and every Windows process can reach it:
+/// the helper's forwarder proves the pairing at the start of each
+/// connection, and the box names the forwarder's port. Under `deny` every
+/// request carries its pairing and no peer rule is needed. The rule follows
+/// the policy alone, so a missing port cannot drop the check.
+fn wsl_listener_spec(
+    egress: ContainmentEgress,
+    box_port: Option<u16>,
+) -> crate::llm_proxy::ListenerSpec {
+    use crate::llm_proxy::peer::PeerRule;
+    let (port, peer) = match egress {
+        ContainmentEgress::Gateway => (box_port.unwrap_or(0), PeerRule::Preface),
+        _ => (0, PeerRule::None),
+    };
+    crate::llm_proxy::ListenerSpec {
+        alias: std::net::SocketAddr::from(([10, 0, 2, 2], port)),
+        peer,
+    }
+}
+
 /// Registers the session, opens the launch's relay listener, records the
 /// launch and starts its poller. `box_port` is the forwarder's under
 /// `egress: gateway`.
@@ -1867,24 +1898,7 @@ fn grant_wsl_launch(
         .launch_relay
         .as_ref()
         .ok_or_else(|| std::io::Error::other("no launch relay is available"))
-        .and_then(|relay| {
-            // Under `gateway` the listener forwards requests that carry no
-            // pairing, and every Windows process can reach it: the helper's
-            // forwarder proves the pairing at the start of each connection.
-            // The box names the forwarder's port. Under `deny` every request
-            // carries its pairing and no peer rule is needed.
-            let spec = match box_port {
-                Some(port) => crate::llm_proxy::ListenerSpec {
-                    alias: std::net::SocketAddr::from(([10, 0, 2, 2], port)),
-                    peer: crate::llm_proxy::peer::PeerRule::Preface,
-                },
-                None => crate::llm_proxy::ListenerSpec {
-                    alias: std::net::SocketAddr::from(([10, 0, 2, 2], 0)),
-                    peer: crate::llm_proxy::peer::PeerRule::None,
-                },
-            };
-            relay.open(&session.id, spec)
-        });
+        .and_then(|relay| relay.open(&session.id, wsl_listener_spec(state.egress, box_port)));
     let relay = match relay {
         Ok(address) => address,
         Err(error) => {
@@ -2870,8 +2884,7 @@ async fn start_launch(
                     session_id.clone(),
                     session_clock(&host),
                 )
-                .await
-                .context("ssh agent proxy setup")?;
+                .await?;
             }
             anyhow::Ok(())
         }
@@ -2893,6 +2906,9 @@ async fn start_launch(
                         EARLY_EXIT_WATCH.as_secs(),
                         log_tail(&log_path)
                     ),
+                    None if windows_ssh.is_some() => {
+                        format!("ssh agent proxy setup: {error:#}")
+                    }
                     None => format!("{error:#}"),
                 };
                 stop_executor(child.as_mut(), &launch_id);

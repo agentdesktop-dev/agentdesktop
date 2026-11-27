@@ -939,6 +939,34 @@ async fn under_gateway_a_launch_without_a_box_port_answers_409_and_opens_nothing
 }
 
 #[tokio::test(start_paused = true)]
+async fn under_gateway_a_box_port_of_zero_answers_409_and_opens_nothing() {
+    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
+    let h = Harness::start(gateway_wsl_setup(&relay)).await;
+
+    let (status, body) = h.wsl_launch_with(DISTRO, "claude-code", Some(0)).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("forwarder"), "{body}");
+    assert!(relay.opened.lock().unwrap().is_empty(), "no listener");
+    assert_eq!(h.live_sessions(), 0, "no session");
+}
+
+/// The listener's peer rule follows the policy, not the port field.
+#[test]
+fn the_wsl_listener_checks_the_preface_under_gateway_whatever_the_port() {
+    use crate::llm_proxy::peer::PeerRule;
+    for port in [Some(BOX_PORT), None] {
+        let spec = wsl_listener_spec(GATEWAY_EGRESS, port);
+        assert!(matches!(spec.peer, PeerRule::Preface), "{port:?}");
+        assert_eq!(spec.alias.port(), port.unwrap_or(0));
+    }
+    for port in [Some(BOX_PORT), None] {
+        let spec = wsl_listener_spec(agentdesktop_core::config::ContainmentEgress::Deny, port);
+        assert!(matches!(spec.peer, PeerRule::None), "{port:?}");
+        assert_eq!(spec.alias, "10.0.2.2:0".parse().unwrap());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn under_gateway_the_other_programs_are_granted_with_a_box_port() {
     let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
     let h = Harness::start(Setup {

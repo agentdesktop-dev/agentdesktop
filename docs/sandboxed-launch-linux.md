@@ -214,7 +214,7 @@ Limits to know:
 | Topic | Windows | Linux |
 |---|---|---|
 | Programs | Claude Code, OpenCode, Copilot CLI | Claude Code, OpenCode, Copilot CLI |
-| Network | egress denied by default, host loopback shared; `egress: allow` available, `egress: gateway` refused | the relay is the only destination, one relay listener per launch; `egress: gateway` sends outbound requests through an agentgateway egress listener; `egress: allow` is refused |
+| Network | egress denied by default, host loopback shared; `egress: allow` available; under `egress: gateway` the box reaches only a relay listener of its own launch, which takes only the box's connections and sends outbound requests through the agentgateway egress listener | the relay is the only destination, one relay listener per launch; `egress: gateway` sends outbound requests through an agentgateway egress listener; `egress: allow` is refused |
 | Git over HTTPS through the relay | yes | yes |
 | Git over ssh (`daemon.containment.git.ssh`) | agent broker on a named pipe, one host-loopback port per host | agent broker and one leg per host on Unix sockets in the launch directory; the same `hosts` and `keys` settings |
 | Configuration files that do not exist yet (`.mcp.json`, `.claude/settings.json`, `.git/hooks`, ...) | creation is denied | creation is denied; an empty directory stands at each such path while the launch runs |

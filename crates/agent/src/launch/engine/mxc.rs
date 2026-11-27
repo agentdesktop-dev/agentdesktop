@@ -38,6 +38,14 @@ impl Engine for MxcEngine {
 
     fn request(&self, plan: &LaunchPlan, launch_id: &str) -> Result<Vec<u8>> {
         match plan.style {
+            // Without its listener a `gateway` box would get a request with
+            // no proxy at all: an error, not a quieter box.
+            PathStyle::Windows
+                if plan.egress == agentdesktop_core::config::ContainmentEgress::Gateway
+                    && plan.host_proxy.is_none() =>
+            {
+                bail!("a Windows launch under egress: gateway needs its relay listener")
+            }
             PathStyle::Windows => serde_json::to_vec_pretty(&self.to_request(plan, launch_id)),
             PathStyle::Posix => {
                 serde_json::to_vec_pretty(&self.to_bubblewrap_request(plan, launch_id)?)

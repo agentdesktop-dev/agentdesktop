@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What a launch listener demands of the connections it accepts, besides the
 /// requests' own pairing.
@@ -31,6 +31,8 @@ pub(crate) trait PeerLookup: Send + Sync {
     /// The AppContainer SID of the process `pid`; `None` when it has none or
     /// its token cannot be read.
     fn app_container_sid(&self, pid: u32) -> Option<String>;
+    /// When the process `pid` was created; `None` when it cannot be read.
+    fn created_at(&self, pid: u32) -> Option<SystemTime>;
 }
 
 /// The box of one launch, as the listener recognizes its connections: the
@@ -64,6 +66,15 @@ impl BoxIdentity {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
     }
 
+    /// When the hold of early connections started.
+    #[cfg(test)]
+    pub(crate) fn hold_started(&self) -> Instant {
+        *self
+            .opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Records the box's AppContainer SID.
     pub(crate) fn set_sid(&self, sid: String) {
         self.sid.send_replace(Some(sid));
@@ -90,16 +101,30 @@ impl BoxIdentity {
             .clone()
     }
 
-    /// Whether the connection from `peer` to the listener at `local` is
-    /// owned by a process of this box. Blocking: it reads the TCP table and
-    /// a process token.
-    pub(crate) fn owns(&self, sid: &str, peer: SocketAddr, local: SocketAddr) -> bool {
+    /// Whether the connection from `peer` to the listener at `local`,
+    /// accepted at `accepted`, is owned by a process of this box. Blocking:
+    /// it reads the TCP table, a process token and the process times.
+    pub(crate) fn owns(
+        &self,
+        sid: &str,
+        peer: SocketAddr,
+        local: SocketAddr,
+        accepted: SystemTime,
+    ) -> bool {
         // Pid 0 owns the rows of closed connections (`TIME_WAIT`).
+        let Some(pid) = self.lookup.owner_pid(peer, local).filter(|pid| *pid != 0) else {
+            return false;
+        };
+        // The connection is held while the SID is unknown: its owner may
+        // exit meanwhile and its pid go to a later process of the box. The
+        // owner must already have existed when the connection was accepted.
         self.lookup
-            .owner_pid(peer, local)
-            .filter(|pid| *pid != 0)
-            .and_then(|pid| self.lookup.app_container_sid(pid))
+            .app_container_sid(pid)
             .is_some_and(|found| found == sid)
+            && self
+                .lookup
+                .created_at(pid)
+                .is_some_and(|created| created <= accepted)
     }
 }
 
@@ -178,6 +203,16 @@ impl PeerLookup for SystemLookup {
 
     #[cfg(not(windows))]
     fn app_container_sid(&self, _pid: u32) -> Option<String> {
+        None
+    }
+
+    #[cfg(windows)]
+    fn created_at(&self, pid: u32) -> Option<SystemTime> {
+        crate::launch::host::windows::process_created_at(pid).ok()
+    }
+
+    #[cfg(not(windows))]
+    fn created_at(&self, _pid: u32) -> Option<SystemTime> {
         None
     }
 }

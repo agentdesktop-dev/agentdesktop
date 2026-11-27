@@ -1973,6 +1973,7 @@ struct FakeHost {
     /// claude.exe there).
     path_dirs: Vec<PathBuf>,
     box_sid: Option<&'static str>,
+    box_sid_scans: Arc<AtomicU32>,
     proxy_enforcement: Result<(), &'static str>,
 }
 
@@ -1982,6 +1983,7 @@ impl LaunchHost for FakeHost {
     }
 
     fn box_sid(&self, _pid: u32, _start_time: u64) -> anyhow::Result<Option<String>> {
+        self.box_sid_scans.fetch_add(1, Ordering::SeqCst);
         Ok(self.box_sid.map(str::to_owned))
     }
 
@@ -2316,6 +2318,8 @@ struct Setup {
     /// The AppContainer SID the host finds under the executor; `None`: no
     /// box process appears.
     box_sid: Option<&'static str>,
+    /// Counts the host's scans for the box SID.
+    box_sid_scans: Arc<AtomicU32>,
     /// What the executor says about confining a box to its proxy.
     proxy_enforcement: Result<(), &'static str>,
 }
@@ -2348,6 +2352,7 @@ impl Default for Setup {
             wsl: None,
             launch_relay: None,
             box_sid: Some(HARNESS_BOX_SID),
+            box_sid_scans: Arc::default(),
             proxy_enforcement: Ok(()),
         }
     }
@@ -2655,6 +2660,7 @@ impl Harness {
                 wrap_fs: WrapAwareProgramFs { root: root.clone() },
                 path_dirs: path_dir.iter().cloned().collect(),
                 box_sid: setup.box_sid,
+                box_sid_scans: setup.box_sid_scans,
                 proxy_enforcement: setup.proxy_enforcement,
             }),
             registry: LaunchRegistry::new(),
@@ -7823,6 +7829,32 @@ fn the_windows_request_under_deny_has_no_runtime_config_even_with_a_relay_addres
     }
 }
 
+#[test]
+fn a_windows_request_under_gateway_without_its_listener_is_an_error() {
+    use super::engine::Engine;
+    let exists = |path: &Path| snapshot_existing().contains(path.to_str().expect("UTF-8 path"));
+    let is_dir = |path: &Path| snapshot_directories().contains(path.to_str().expect("UTF-8 path"));
+    let mut input = launch_input(&exists, &is_dir);
+    input.egress = GATEWAY;
+    input.host_proxy = Some(LAUNCH_LISTENER.parse().unwrap());
+    let plan = crate::launch::plan(&input, &crate::launch::profile::CLAUDE_CODE);
+    // The positive control: with its listener the request is built.
+    assert!(
+        engine::mxc::MxcEngine
+            .request(&plan, &input.launch_id)
+            .is_ok()
+    );
+    input.host_proxy = None;
+    let plan = crate::launch::plan(&input, &crate::launch::profile::CLAUDE_CODE);
+    let error = engine::mxc::MxcEngine
+        .request(&plan, &input.launch_id)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("egress: gateway"),
+        "{error:#}"
+    );
+}
+
 /// The bytes of a Windows request under `deny` are those of the release
 /// before the proxy shape was added.
 #[test]
@@ -7929,6 +7961,66 @@ async fn a_windows_launch_under_gateway_gives_its_listener_the_box_sid() {
     assert_eq!(
         listener_identity(&relay).sid().as_deref(),
         Some(HARNESS_BOX_SID)
+    );
+}
+
+/// Early connections are held for the box's SID from the moment the box
+/// started, not from when the listener opened: preparing the launch does not
+/// eat into the hold.
+#[tokio::test(start_paused = true)]
+async fn a_windows_launch_under_gateway_holds_early_connections_from_the_box_start() {
+    let relay = Arc::new(FakeRelay::new(Ok(LAUNCH_LISTENER.parse().unwrap())));
+    let h = Harness::start(Setup {
+        egress: GATEWAY,
+        launch_relay: Some(relay.clone()),
+        ..Setup::default()
+    })
+    .await;
+    let before_start: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+    let slot = before_start.clone();
+    let opened = relay.clone();
+    *h.executor.on_spawn.lock().unwrap() = Some(Box::new(move || {
+        *slot.lock().unwrap() = Some(listener_identity(&opened).hold_started());
+        // The time the launch spent before the box ran.
+        std::thread::sleep(Duration::from_millis(20));
+    }));
+
+    let _ = h.launch_ok().await;
+
+    let before_start = before_start.lock().unwrap().expect("the box was started");
+    assert!(
+        listener_identity(&relay).hold_started() >= before_start + Duration::from_millis(20),
+        "the hold runs from before the box started"
+    );
+}
+
+/// With ssh hosts under `gateway` one scan finds the box: its SID scopes the
+/// listener, and the agent pipe is set up after it without a scan of its
+/// own (off Windows that setup then fails, as every ssh launch there does).
+#[cfg(not(windows))]
+#[tokio::test(start_paused = true)]
+async fn a_windows_launch_with_ssh_hosts_under_gateway_scans_for_the_box_once() {
+    let relay = Arc::new(FakeRelay::new(Ok(LAUNCH_LISTENER.parse().unwrap())));
+    let scans = Arc::new(AtomicU32::new(0));
+    let h = Harness::start(Setup {
+        egress: GATEWAY,
+        launch_relay: Some(relay.clone()),
+        box_sid_scans: scans.clone(),
+        ..ssh_setup(Some((&[SSH_HOST_A], &["*"])))
+    })
+    .await;
+
+    let (status, body) = h.launch(&h.body()).await;
+
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        listener_identity(&relay).sid().as_deref(),
+        Some(HARNESS_BOX_SID)
+    );
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body.contains("ssh agent proxy setup: the ssh agent proxy is only available on Windows"),
+        "{body}"
     );
 }
 

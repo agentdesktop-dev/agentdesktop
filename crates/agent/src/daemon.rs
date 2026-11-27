@@ -1076,11 +1076,7 @@ async fn bind_llm_proxy(
     let Some(address) = listen else {
         return (None, None);
     };
-    let bound = llm_proxy::bind_listener(address).and_then(|listener| {
-        listener.set_nonblocking(true)?;
-        tokio::net::TcpListener::from_std(listener)
-    });
-    match bound {
+    match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => {
             let bound = listener.local_addr().unwrap_or(address);
             tracing::info!(address = %bound, "local LLM proxy listening");

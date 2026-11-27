@@ -169,10 +169,14 @@ pub(crate) struct ForwarderSpec {
     pub pairing: String,
     /// The uid whose connections are forwarded: the helper's own.
     pub uid: u32,
-    /// The uid owning the local socket that has this address, `None` when no
-    /// row names it. In the helper it reads `/proc/net/tcp` and
-    /// `/proc/net/tcp6`; a test supplies a table.
-    pub peer_uid: std::sync::Arc<dyn Fn(std::net::SocketAddr) -> Option<u32> + Send + Sync>,
+    /// The uid owning the socket whose local address is the first argument
+    /// and whose remote address is the second (the accepted socket's own),
+    /// `None` when no row names that connection. In the helper it reads
+    /// `/proc/net/tcp` and `/proc/net/tcp6`; a test supplies a table.
+    #[allow(clippy::type_complexity)]
+    pub peer_uid: std::sync::Arc<
+        dyn Fn(std::net::SocketAddr, std::net::SocketAddr) -> Option<u32> + Send + Sync,
+    >,
 }
 
 /// Serves the box's connections on `listener`: each one is forwarded to the
@@ -237,8 +241,11 @@ async fn forward_one(
 
     // Only the helper's uid: the box runs as it. Another user of the distro
     // must not get its connection sent on with the pairing in front.
+    let Ok(local) = stream.local_addr() else {
+        return;
+    };
     let lookup = spec.peer_uid.clone();
-    let owner = tokio::task::spawn_blocking(move || lookup(peer))
+    let owner = tokio::task::spawn_blocking(move || lookup(peer, local))
         .await
         .ok()
         .flatten();
@@ -268,6 +275,45 @@ async fn forward_one(
         _ => return,
     }
     let _ = tokio::io::copy_bidirectional(&mut stream, &mut windows).await;
+}
+
+/// Starts the forwarder on `forwarder` when the grant is for `gateway`:
+/// then the address the box names as its proxy and the forwarder, which
+/// proves the pairing at the start of each connection. Otherwise the
+/// listener is closed at once, so its port is not left open in the distro
+/// for the whole launch.
+#[cfg(target_os = "linux")]
+fn start_forwarding(
+    forwarder: tokio::net::TcpListener,
+    grant: &WslLaunchGrant,
+) -> (Option<std::net::SocketAddr>, Option<AbortOnDrop>) {
+    let address = forwarder.local_addr();
+    match (grant.relay.parse(), address) {
+        (Ok(windows), Ok(address))
+            if grant.egress == agentdesktop_core::config::ContainmentEgress::Gateway =>
+        {
+            let forwarding = AbortOnDrop(tokio::spawn(forward(
+                forwarder,
+                ForwarderSpec {
+                    windows,
+                    pairing: grant.pairing.clone(),
+                    // SAFETY: geteuid has no preconditions.
+                    uid: unsafe { libc::geteuid() },
+                    peer_uid: std::sync::Arc::new(|peer, local| {
+                        let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+                        crate::llm_proxy::tcp_peer_uid(
+                            &read("/proc/net/tcp"),
+                            &read("/proc/net/tcp6"),
+                            peer,
+                            local,
+                        )
+                    }),
+                },
+            )));
+            (Some(address), Some(forwarding))
+        }
+        _ => (None, None),
+    }
 }
 
 /// Aborts a task when dropped.
@@ -541,32 +587,8 @@ async fn run_launch(
     };
 
     // Under `gateway` the box's requests that carry no pairing reach the
-    // Windows listener through the forwarder, which proves the pairing at
-    // the start of each connection. It ends with this function.
-    let mut box_proxy = None;
-    let _forwarding = match grant.relay.parse() {
-        Ok(windows) if grant.egress == agentdesktop_core::config::ContainmentEgress::Gateway => {
-            box_proxy = Some(forwarder_address);
-            Some(AbortOnDrop(tokio::spawn(forward(
-                forwarder,
-                ForwarderSpec {
-                    windows,
-                    pairing: grant.pairing.clone(),
-                    // SAFETY: geteuid has no preconditions.
-                    uid: unsafe { libc::geteuid() },
-                    peer_uid: std::sync::Arc::new(|peer| {
-                        let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-                        crate::llm_proxy::tcp_peer_uid(
-                            &read("/proc/net/tcp"),
-                            &read("/proc/net/tcp6"),
-                            peer,
-                        )
-                    }),
-                },
-            ))))
-        }
-        _ => None,
-    };
+    // Windows listener through the forwarder. It ends with this function.
+    let (box_proxy, _forwarding) = start_forwarding(forwarder, &grant);
 
     let launch_id = grant.launch_id.clone();
     let launch_dir = launches.join(&launch_id);
@@ -1559,7 +1581,7 @@ mod forwarder_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{FORWARDER_MAX_CONNECTIONS, ForwarderSpec, forward};
+    use super::{FORWARDER_MAX_CONNECTIONS, ForwarderSpec, forward, start_forwarding};
 
     const PAIRING: &str = "pairing-for-the-test";
     const UID: u32 = 1000;
@@ -1571,7 +1593,7 @@ mod forwarder_tests {
     /// A forwarder to `windows`, for the peers `peer_uid` answers for.
     async fn start(
         windows: SocketAddr,
-        peer_uid: impl Fn(SocketAddr) -> Option<u32> + Send + Sync + 'static,
+        peer_uid: impl Fn(SocketAddr, SocketAddr) -> Option<u32> + Send + Sync + 'static,
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1587,7 +1609,7 @@ mod forwarder_tests {
         (address, task)
     }
 
-    fn own(_: SocketAddr) -> Option<u32> {
+    fn own(_: SocketAddr, _: SocketAddr) -> Option<u32> {
         Some(UID)
     }
 
@@ -1735,7 +1757,7 @@ mod forwarder_tests {
         let (windows, windows_address) = windows_listener().await;
         let table = Arc::new(Mutex::new(Some(UID)));
         let answer = table.clone();
-        let (forwarder, task) = start(windows_address, move |_| *answer.lock().unwrap()).await;
+        let (forwarder, task) = start(windows_address, move |_, _| *answer.lock().unwrap()).await;
 
         // The positive control: a peer of the helper's uid is forwarded.
         let mut client = TcpStream::connect(forwarder).await.unwrap();
@@ -1758,6 +1780,65 @@ mod forwarder_tests {
                 "{foreign:?}: the Windows listener was dialled"
             );
         }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_forwarder_port_is_closed_at_once_unless_the_grant_is_for_gateway() {
+        let grant = |egress: &str| {
+            super::parse_grant_line(
+                &serde_json::json!({
+                    "launchId": "0123456789abcdef",
+                    "sessionId": "fedcba9876543210",
+                    "pairing": PAIRING,
+                    "relay": "127.0.0.1:45123",
+                    "egress": egress,
+                    "gitAllow": [],
+                    "executor": "/opt/mxc/lxc-exec",
+                    "program": "claude-code",
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        // The positive control: under `gateway` the port stays open.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (proxy, forwarding) = start_forwarding(listener, &grant("gateway"));
+        assert_eq!(proxy, Some(address));
+        assert!(forwarding.is_some());
+        assert!(TcpStream::connect(address).await.is_ok());
+        drop(forwarding);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (proxy, forwarding) = start_forwarding(listener, &grant("deny"));
+        assert_eq!(proxy, None);
+        assert!(forwarding.is_none());
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "the port is open"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_is_asked_for_the_whole_connection_not_the_peer_port_alone() {
+        let (windows, windows_address) = windows_listener().await;
+        let asked: Arc<Mutex<Vec<(SocketAddr, SocketAddr)>>> = Arc::default();
+        let record = asked.clone();
+        let (forwarder, task) = start(windows_address, move |peer, local| {
+            record.lock().unwrap().push((peer, local));
+            Some(UID)
+        })
+        .await;
+
+        let mut client = TcpStream::connect(forwarder).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let _upstream = accept(&windows).await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![(client.local_addr().unwrap(), forwarder)]
+        );
         task.abort();
     }
 

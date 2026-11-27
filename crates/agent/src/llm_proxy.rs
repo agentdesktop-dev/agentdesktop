@@ -186,6 +186,10 @@ pub(crate) struct EgressGateway {
 pub(crate) const MAX_EGRESS_TUNNELS: usize = if cfg!(test) { 4 } else { 128 };
 /// Open tunnels in the daemon.
 pub(crate) const MAX_EGRESS_TUNNELS_DAEMON: usize = 512;
+/// Connections per launch listener that are accepted but not admitted yet
+/// (held for the box's SID, waiting for a preface, or in the owner lookup).
+/// Further ones are closed at once.
+pub(crate) const MAX_UNADMITTED_CONNECTIONS: usize = if cfg!(test) { 4 } else { 64 };
 /// Wait for the gateway's response head.
 pub(crate) const EGRESS_HEAD_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(2)
@@ -193,14 +197,21 @@ pub(crate) const EGRESS_HEAD_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
-/// The uid owning the TCP socket whose local address is `peer`, from the text
-/// of `/proc/net/tcp` and `/proc/net/tcp6`. The kernel prints each 32-bit
-/// word of an address as the native integer of its network bytes.
+/// The uid owning the TCP socket whose local address is `peer` and whose
+/// remote address is `local` (the accepted socket's own address), from the
+/// text of `/proc/net/tcp` and `/proc/net/tcp6`. The kernel prints each
+/// 32-bit word of an address as the native integer of its network bytes.
+/// Both endpoints are matched: Linux reuses a source port towards different
+/// destinations, so the peer address alone can name another user's socket.
+/// An IPv6 socket talking IPv4 has its row in `tcp6` under IPv4-mapped
+/// addresses, so both tables are read and addresses compared in canonical
+/// form.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn tcp_peer_uid(
     proc_net_tcp: &str,
     proc_net_tcp6: &str,
     peer: SocketAddr,
+    local: SocketAddr,
 ) -> Option<u32> {
     fn address(text: &str) -> Option<SocketAddr> {
         let (ip, port) = text.split_once(':')?;
@@ -217,26 +228,30 @@ pub(crate) fn tcp_peer_uid(
             4 => <[u8; 4]>::try_from(bytes).ok()?.into(),
             _ => <[u8; 16]>::try_from(bytes).ok()?.into(),
         };
-        Some(SocketAddr::new(ip, port))
+        Some(SocketAddr::new(ip.to_canonical(), port))
     }
-    let table = if peer.is_ipv4() {
-        proc_net_tcp
-    } else {
-        proc_net_tcp6
-    };
-    table.lines().find_map(|line| {
-        // sl, local, remote, state, queues, timer, retransmits, uid.
-        let mut fields = line.split_whitespace();
-        (address(fields.nth(1)?)? == peer)
-            .then(|| fields.nth(5)?.parse().ok())
-            .flatten()
-    })
+    let canonical =
+        |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
+    let (peer, local) = (canonical(peer), canonical(local));
+    proc_net_tcp
+        .lines()
+        .chain(proc_net_tcp6.lines())
+        .find_map(|line| {
+            // sl, local, remote, state, queues, timer, retransmits, uid.
+            let mut fields = line.split_whitespace();
+            let row_local = address(fields.nth(1)?)?;
+            let row_remote = address(fields.next()?)?;
+            (row_local == peer && row_remote == local)
+                .then(|| fields.nth(4)?.parse().ok())
+                .flatten()
+        })
 }
 
-/// Binds a proxy listener (the daemon's and each launch's). On Windows no
-/// other socket of the machine can take the port over it: the socket is
-/// bound with `SO_EXCLUSIVEADDRUSE`.
-pub(crate) fn bind_listener(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+/// Binds a launch listener. On Windows no other socket of the machine can
+/// take the port over it: the socket is bound with `SO_EXCLUSIVEADDRUSE`.
+/// Not for the daemon's fixed port: an exclusive bind there fails while
+/// connections of a previous daemon are still in `TIME_WAIT`.
+pub(crate) fn bind_launch_listener(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
@@ -317,7 +332,7 @@ pub(crate) struct LaunchListeners {
 
 impl LaunchRelay for LaunchListeners {
     fn open(&self, session_id: &str, spec: ListenerSpec) -> std::io::Result<SocketAddr> {
-        let listener = bind_listener(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let listener = bind_launch_listener(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let listener = TcpListener::from_std(listener)?;
@@ -491,6 +506,7 @@ pub(crate) async fn serve_with_cache(
         tunnels: Arc::default(),
     };
     let config = Arc::new(config);
+    let unadmitted = Arc::new(tokio::sync::Semaphore::new(MAX_UNADMITTED_CONNECTIONS));
     // Dropping the server cancels active connections and their upstream streams.
     let mut connections = JoinSet::new();
     loop {
@@ -507,12 +523,27 @@ pub(crate) async fn serve_with_cache(
                         continue;
                     }
                 };
+                // A launch listener can hold a connection for seconds before
+                // it is admitted; those must not pile up without bound.
+                let waiting = if config.bound.is_some() {
+                    match unadmitted.clone().try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            tracing::warn!(%peer, "launch relay listener: too many connections waiting for admission; connection closed");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let outbound = outbound.clone();
                 let state = state.clone();
                 let config = config.clone();
                 let cache = cache.clone();
                 connections.spawn(async move {
-                    let Some(stream) = admit(stream, peer, &config).await else {
+                    let admitted = admit(stream, peer, &config).await;
+                    drop(waiting);
+                    let Some(stream) = admitted else {
                         return;
                     };
                     let pending: PendingTunnel = Arc::default();
@@ -588,9 +619,10 @@ async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Opt
         // local user must not get as far as sending one.
         peer::PeerRule::Uid(uid) => {
             let uid = *uid;
+            let local = stream.local_addr().ok()?;
             // Reading the socket table is file I/O: off the accept loop and
             // off the async workers.
-            if tokio::task::spawn_blocking(move || egress::peer_allowed(peer, uid))
+            if tokio::task::spawn_blocking(move || egress::peer_allowed(peer, local, uid))
                 .await
                 .unwrap_or(false)
             {
@@ -605,13 +637,14 @@ async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Opt
         // box's AppContainer SID. The box may connect before the launch has
         // read that SID; its connection waits, unread, until then.
         peer::PeerRule::AppContainer(identity) => {
+            let accepted = std::time::SystemTime::now();
             let local = stream.local_addr().ok()?;
             let Some(sid) = identity.wait_for_sid().await else {
                 tracing::warn!(%peer, "launch relay listener: the box is not known; connection closed");
                 return None;
             };
             let identity = identity.clone();
-            if tokio::task::spawn_blocking(move || identity.owns(&sid, peer, local))
+            if tokio::task::spawn_blocking(move || identity.owns(&sid, peer, local, accepted))
                 .await
                 .unwrap_or(false)
             {

@@ -6162,9 +6162,16 @@ fn tcp_peer_uid_finds_the_row_of_an_ipv4_peer() {
         "{PROC_TCP_HEAD}   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1234        0 23456 1 0000000000000000 20 4 30 10 -1\n"
     );
     let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-    assert_eq!(tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer), Some(1234));
     let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    assert_eq!(tcp_peer_uid(&tcp, PROC_TCP_HEAD, listener), Some(1000));
+    assert_eq!(
+        tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer, listener),
+        Some(1234)
+    );
+    let unconnected: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    assert_eq!(
+        tcp_peer_uid(&tcp, PROC_TCP_HEAD, listener, unconnected),
+        Some(1000)
+    );
 }
 
 #[test]
@@ -6173,7 +6180,11 @@ fn tcp_peer_uid_finds_the_row_of_an_ipv6_peer() {
         "{PROC_TCP_HEAD}   0: 00000000000000000000000001000000:2382 00000000000000000000000001000000:D2F2 01 00000000:00000000 00:00000000 00000000  1001        0 34567 1 0000000000000000 20 4 30 10 -1\n"
     );
     let peer: SocketAddr = "[::1]:9090".parse().unwrap();
-    assert_eq!(tcp_peer_uid(PROC_TCP_HEAD, &tcp6, peer), Some(1001));
+    let listener: SocketAddr = "[::1]:54002".parse().unwrap();
+    assert_eq!(
+        tcp_peer_uid(PROC_TCP_HEAD, &tcp6, peer, listener),
+        Some(1001)
+    );
 }
 
 #[test]
@@ -6184,7 +6195,12 @@ fn tcp_peer_uid_is_none_without_a_matching_row() {
     // Another port, another address, the other family.
     for peer in ["127.0.0.1:8081", "127.0.0.2:8080", "[::1]:8080"] {
         assert_eq!(
-            tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer.parse().unwrap()),
+            tcp_peer_uid(
+                &tcp,
+                PROC_TCP_HEAD,
+                peer.parse().unwrap(),
+                "0.0.0.0:0".parse().unwrap()
+            ),
             None,
             "{peer}"
         );
@@ -6194,7 +6210,12 @@ fn tcp_peer_uid_is_none_without_a_matching_row() {
         "{PROC_TCP_HEAD}   0: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1234        0 23456 1 0000000000000000 20 4 30 10 -1\n"
     );
     assert_eq!(
-        tcp_peer_uid(&remote, PROC_TCP_HEAD, "127.0.0.1:8080".parse().unwrap()),
+        tcp_peer_uid(
+            &remote,
+            PROC_TCP_HEAD,
+            "127.0.0.1:8080".parse().unwrap(),
+            "127.0.0.1:50000".parse().unwrap()
+        ),
         None
     );
 }
@@ -6202,6 +6223,7 @@ fn tcp_peer_uid_is_none_without_a_matching_row() {
 #[test]
 fn tcp_peer_uid_is_none_for_malformed_text() {
     let peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let unconnected: SocketAddr = "0.0.0.0:0".parse().unwrap();
     for text in [
         "",
         "garbage\nmore garbage\n",
@@ -6209,8 +6231,87 @@ fn tcp_peer_uid_is_none_for_malformed_text() {
         "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  notauid 0 1\n",
         "   0: 0100007F:1F90\n",
     ] {
-        assert_eq!(tcp_peer_uid(text, text, peer), None, "{text:?}");
+        assert_eq!(
+            tcp_peer_uid(text, text, peer, unconnected),
+            None,
+            "{text:?}"
+        );
     }
+}
+
+/// Linux reuses a source port towards different destinations: two rows can
+/// share the peer address, and only the one whose remote is the listener is
+/// the connection that was accepted.
+#[test]
+fn tcp_peer_uid_matches_the_remote_endpoint_of_rows_that_share_the_peer() {
+    let foreign = "   0: 0100007F:C350 0100007F:270F 01 00000000:00000000 00:00000000 00000000  1001        0 11111 1 0000000000000000 20 4 30 10 -1\n";
+    let own = "   1: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 22222 1 0000000000000000 20 4 30 10 -1\n";
+    let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    for tcp in [
+        format!("{PROC_TCP_HEAD}{foreign}{own}"),
+        format!("{PROC_TCP_HEAD}{own}{foreign}"),
+    ] {
+        assert_eq!(
+            tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer, listener),
+            Some(1000),
+            "{tcp}"
+        );
+        assert_eq!(
+            tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer, "127.0.0.1:9999".parse().unwrap()),
+            Some(1001),
+            "{tcp}"
+        );
+        // A listener no row is connected to: no owner.
+        assert_eq!(
+            tcp_peer_uid(&tcp, PROC_TCP_HEAD, peer, "127.0.0.1:8081".parse().unwrap()),
+            None,
+            "{tcp}"
+        );
+    }
+}
+
+/// An IPv6 socket that connected to an IPv4 listener has its row in `tcp6`
+/// under IPv4-mapped addresses.
+#[test]
+fn tcp_peer_uid_finds_an_ipv4_mapped_row_in_tcp6() {
+    let tcp6 = format!(
+        "{PROC_TCP_HEAD}   0: 0000000000000000FFFF00000100007F:C350 0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 00:00000000 00000000  1002        0 33333 1 0000000000000000 20 4 30 10 -1\n"
+    );
+    let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    let listener: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    assert_eq!(
+        tcp_peer_uid(PROC_TCP_HEAD, &tcp6, peer, listener),
+        Some(1002)
+    );
+    assert_eq!(
+        tcp_peer_uid(
+            PROC_TCP_HEAD,
+            &tcp6,
+            peer,
+            "127.0.0.1:8081".parse().unwrap()
+        ),
+        None
+    );
+}
+
+/// The kernel's own table, for a loopback connection of this process: the
+/// byte order and the columns are read as Linux prints them.
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_peer_uid_finds_a_real_loopback_connection_of_this_process() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (accepted, peer) = listener.accept().unwrap();
+    let local = accepted.local_addr().unwrap();
+    assert_eq!(peer, client.local_addr().unwrap());
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let (tcp, tcp6) = (read("/proc/net/tcp"), read("/proc/net/tcp6"));
+    assert_eq!(tcp_peer_uid(&tcp, &tcp6, peer, local), Some(own_uid()));
+    // The accepted side's row has the roles the other way round.
+    assert_eq!(tcp_peer_uid(&tcp, &tcp6, local, peer), Some(own_uid()));
+    let elsewhere = SocketAddr::new(local.ip(), local.port().wrapping_add(1));
+    assert_eq!(tcp_peer_uid(&tcp, &tcp6, peer, elsewhere), None);
 }
 
 // --- What a listener serves and refuses.
@@ -7296,10 +7397,25 @@ async fn local_address_targets_are_refused_before_the_gateway() {
         ("[::]", true),
         ("[fe80::1]", true),
         ("[::ffff:127.0.0.1]", true),
+        ("127.0.0.1.", true),
+        ("169.254.169.254.", true),
+        ("127.1", true),
+        ("127.0.1", true),
+        ("2130706433", true),
+        ("0x7f000001", true),
+        ("0x7F.1", true),
+        ("0177.0.0.1", true),
+        ("127.000.000.001", true),
+        ("10.1", true),
         ("10.0.0.1", false),
+        ("10.0.0.1.", false),
         ("192.168.1.1", false),
         ("localhost.example.com", false),
         ("example.com", false),
+        ("cafe.be", false),
+        ("1password.com", false),
+        ("0xdeadbeef.example.com", false),
+        ("x.org", false),
     ] {
         assert_eq!(egress::names_local_address(host), local, "{host}");
     }
@@ -7406,6 +7522,8 @@ struct FakePeers {
     owner: Option<u32>,
     sids: std::collections::HashMap<u32, String>,
     calls: std::sync::Mutex<Vec<(SocketAddr, SocketAddr)>>,
+    /// When every process was created: long before any test connects.
+    created: std::sync::Mutex<Option<std::time::SystemTime>>,
 }
 
 impl FakePeers {
@@ -7417,6 +7535,7 @@ impl FakePeers {
                 .map(|(pid, sid)| (*pid, (*sid).to_owned()))
                 .collect(),
             calls: std::sync::Mutex::default(),
+            created: std::sync::Mutex::new(Some(std::time::UNIX_EPOCH)),
         })
     }
 
@@ -7434,6 +7553,32 @@ impl PeerLookup for FakePeers {
     fn app_container_sid(&self, pid: u32) -> Option<String> {
         self.sids.get(&pid).cloned()
     }
+
+    fn created_at(&self, _pid: u32) -> Option<std::time::SystemTime> {
+        *self.created.lock().unwrap()
+    }
+}
+
+/// A held connection's owner may exit and its pid go to a later process of
+/// the box: a process created after the accept is not the connection's
+/// owner, whatever its SID.
+#[test]
+fn a_process_created_after_the_accept_does_not_own_the_connection() {
+    let peers = FakePeers::new(Some(BOX_PID), &[(BOX_PID, BOX_SID)]);
+    let identity = BoxIdentity::new(peers.clone(), Duration::from_secs(5));
+    let peer: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+    let local: SocketAddr = "127.0.0.1:45000".parse().unwrap();
+    let accepted = std::time::SystemTime::now();
+    // The positive control: created before the accept, and at the same
+    // instant.
+    for created in [accepted - Duration::from_secs(1), accepted] {
+        *peers.created.lock().unwrap() = Some(created);
+        assert!(identity.owns(BOX_SID, peer, local, accepted));
+    }
+    *peers.created.lock().unwrap() = Some(accepted + Duration::from_millis(1));
+    assert!(!identity.owns(BOX_SID, peer, local, accepted));
+    *peers.created.lock().unwrap() = None;
+    assert!(!identity.owns(BOX_SID, peer, local, accepted));
 }
 
 const BOX_SID: &str = "S-1-15-2-1-2-3-4-5-6-7";
@@ -7606,6 +7751,64 @@ async fn a_connection_is_closed_when_the_watch_passes_without_a_sid() {
             started.elapsed()
         );
         assert_eq!(stub.connections(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+/// Connections held before admission are capped per launch listener: the
+/// one over the cap is closed at once, and room comes back once the held
+/// ones are admitted.
+#[tokio::test]
+async fn connections_waiting_for_admission_beyond_the_cap_are_closed_at_once() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let peers = FakePeers::new(Some(BOX_PID), &[(BOX_PID, BOX_SID)]);
+        // No SID yet: every connection is held for the whole watch.
+        let identity = Arc::new(BoxIdentity::new(peers, Duration::from_secs(10)));
+        let relay = bound_relay_with_rule(
+            RelayState::Oidc,
+            Some(stub.address),
+            PeerRule::AppContainer(identity.clone()),
+            "127.0.0.1",
+            MODEL_GATEWAY.parse().unwrap(),
+        )
+        .await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_UNADMITTED_CONNECTIONS {
+            held.push(TcpStream::connect(relay.proxy).await.unwrap());
+        }
+        // The positive control: the last one within the cap is held.
+        let last = held.last_mut().unwrap();
+        assert!(!closes_within(last, Duration::from_millis(300)).await);
+
+        let mut over = TcpStream::connect(relay.proxy).await.unwrap();
+        assert!(
+            closes_within(&mut over, Duration::from_secs(2)).await,
+            "connection {} is held",
+            MAX_UNADMITTED_CONNECTIONS + 1
+        );
+
+        // Once the held ones are admitted their room is free again; a
+        // connection that comes before they are is still closed, so retry.
+        identity.set_sid(BOX_SID.to_owned());
+        let mut served = false;
+        for _ in 0..50 {
+            let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+            let _ = stream.write_all(connect_example().as_bytes()).await;
+            if let Ok(Some(head)) =
+                tokio::time::timeout(Duration::from_secs(2), read_head_bytes(&mut stream)).await
+            {
+                assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            served,
+            "no room came back after the held connections were admitted"
+        );
     })
     .await
     .unwrap();
@@ -8008,16 +8211,16 @@ async fn a_connection_that_sends_no_preface_in_time_is_closed_without_ok() {
     .unwrap();
 }
 
-// --- Windows: nothing else takes a listener's port.
+// --- Windows: nothing else takes a launch listener's port.
 
 #[cfg(windows)]
 #[test]
-fn proxy_listeners_are_bound_exclusively() {
+fn launch_listeners_are_bound_exclusively() {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, getsockopt,
     };
-    let listener = bind_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = bind_launch_listener("127.0.0.1:0".parse().unwrap()).unwrap();
     let mut value: i32 = 0;
     let mut length = std::mem::size_of::<i32>() as i32;
     // SAFETY: the socket is open for the call; the buffer is an `i32` and
