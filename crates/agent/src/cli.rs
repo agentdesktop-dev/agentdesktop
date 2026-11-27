@@ -62,8 +62,9 @@ pub enum ClientCommand {
         args: Vec<String>,
     },
     /// Internal: the Windows side of a launch in a WSL distro. Started by
-    /// the helper in the distro; prints the grant as one JSON line, forwards
-    /// the helper's reports and stays for as long as the launch runs.
+    /// the helper in the distro; prints the grant as one JSON line, then
+    /// passes the launch's channel between its stdio and the daemon's pipe
+    /// for as long as the launch runs.
     #[command(hide = true)]
     WslLaunch {
         #[arg(long)]
@@ -71,7 +72,7 @@ pub enum ClientCommand {
         #[arg(long)]
         program: String,
         /// The distro-side port of the helper's forwarder, passed on to the
-        /// daemon. Needed under `egress: gateway`.
+        /// daemon, which refuses a launch without it.
         #[arg(long)]
         box_port: Option<u16>,
         /// The channel version the helper speaks; the daemon refuses a
@@ -425,9 +426,8 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
             box_port,
             channel,
         } => {
-            std::process::exit(
-                wsl_launch_client(&socket, distro, program, box_port, channel).await,
-            );
+            let request = wsl_launch_request(distro, program, box_port, channel);
+            std::process::exit(crate::wsl_client::run(&socket, request).await);
         }
         ClientCommand::ConsoleAttach {
             client_pid,
@@ -555,44 +555,29 @@ fn wsl_launch_request(
     distro: String,
     program: String,
     box_port: Option<u16>,
-    _channel: Option<u32>,
+    channel: Option<u32>,
 ) -> agentdesktop_core::model::WslLaunchRequest {
-    // STUB (tests first): the channel is not passed on.
     agentdesktop_core::model::WslLaunchRequest {
         distro,
         program,
         box_port,
-        channel: None,
+        channel,
     }
 }
 
-/// The Windows side of a launch in a WSL distro, for the helper that started
-/// this process through interop with pipes on stdin and stdout.
-///
-/// Prints one line: the grant, or `{"error":{"status":..,"message":..}}`.
-/// Then holds the launch's `wait` request open on a connection of its own
-/// and forwards the helper's `started` and `ended` lines. Exit code 0 after a
-/// forwarded `ended`; 1 when the launch was refused; 3 when the launch or the
-/// daemon ended first, which closes stdout and tells the helper to stop the
-/// box.
-async fn wsl_launch_client(
+/// Asks the daemon for the grant of a launch in a WSL distro. A refusal is
+/// the status (0 without one) and the message the helper is shown.
+pub(crate) async fn request_wsl_grant(
     socket: &Path,
-    distro: String,
-    program: String,
-    box_port: Option<u16>,
-    channel: Option<u32>,
-) -> i32 {
-    // The terminal's Ctrl+C belongs to the helper and its box.
-    crate::launch::console::ignore_ctrl_c();
-    let request = wsl_launch_request(distro, program, box_port, channel);
-    let grant: agentdesktop_core::model::WslLaunchGrant =
-        match client::post_json_response(socket, "/v1/launch/wsl", &request).await {
-            Ok(grant) => grant,
-            Err(error) => {
-                let status = error
-                    .downcast_ref::<agentdesktop_client::StatusError>()
-                    .map_or(0, |status| status.status);
-                let message = match error.downcast_ref::<agentdesktop_client::StatusError>() {
+    request: &agentdesktop_core::model::WslLaunchRequest,
+) -> Result<agentdesktop_core::model::WslLaunchGrant, (u16, String)> {
+    client::post_json_response(socket, "/v1/launch/wsl", request)
+        .await
+        .map_err(|error| {
+            let status = error
+                .downcast_ref::<agentdesktop_client::StatusError>()
+                .map_or(0, |status| status.status);
+            let message = match error.downcast_ref::<agentdesktop_client::StatusError>() {
                 Some(status) if status.status == 404 => {
                     "this daemon has no launches in WSL distros configured (daemon.containment.wsl)"
                         .to_owned()
@@ -600,44 +585,8 @@ async fn wsl_launch_client(
                 Some(status) => status.to_string(),
                 None => format!("{error:#}"),
             };
-                println!(
-                    "{}",
-                    serde_json::json!({"error": {"status": status, "message": message}})
-                );
-                return 1;
-            }
-        };
-    // The one place the pairing is written: a pipe to the helper.
-    match serde_json::to_string(&grant) {
-        Ok(line) => println!("{line}"),
-        Err(_) => return 1,
-    }
-    let base = format!("/v1/launch/wsl/{}", grant.launch_id);
-    let wait_path = format!("{base}/wait");
-    let wait = client::get::<serde_json::Value>(socket, &wait_path);
-    // Standard input is read on a thread of its own: a blocking read there
-    // must not hold up the wait request.
-    let (lines, mut reports) = tokio::sync::mpsc::unbounded_channel::<String>();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lines() {
-            let Ok(line) = line else { break };
-            if lines.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let post = |route: &'static str, body: serde_json::Value| {
-        let path = format!("{base}/{route}");
-        async move {
-            client::post_json(socket, &path, &body)
-                .await
-                .map_err(|error| format!("{error:#}"))
-        }
-    };
-    tokio::select! {
-        code = forward_wsl_reports(&mut reports, post, WSL_REPORT_TIMEOUT) => code,
-        _ = wait => 3,
-    }
+            (status, message)
+        })
 }
 
 /// How long one report to the daemon may take.

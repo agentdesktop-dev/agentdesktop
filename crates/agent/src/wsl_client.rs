@@ -7,7 +7,8 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use agentdesktop_core::model::WslLaunchGrant;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 /// What the client prints when the daemon's grant carries no channel.
 pub(crate) const OLD_DAEMON_MESSAGE: &str =
@@ -18,6 +19,19 @@ pub(crate) const PIPE_BUSY_LIMIT: Duration = Duration::from_secs(5);
 
 /// `ERROR_PIPE_BUSY`: every instance of the pipe is in use.
 pub(crate) const ERROR_PIPE_BUSY: i32 = 231;
+
+/// The channel version this client speaks.
+const CHANNEL_VERSION: u32 = 1;
+
+/// The size of one read on either side.
+const CHUNK: usize = 64 * 1024;
+/// Chunks in flight per direction: with the chunk size, what the client
+/// holds is bounded at 2 x 4 x 64 KiB.
+const CHUNKS_IN_FLIGHT: usize = 4;
+/// How long the client keeps writing to stdout after the pipe ended.
+const STDOUT_DRAIN: Duration = Duration::from_secs(1);
+/// Pause between two attempts on a busy pipe.
+const BUSY_RETRY: Duration = Duration::from_millis(50);
 
 /// A refusal of the grant request: the status and the message the helper is
 /// shown.
@@ -30,13 +44,23 @@ pub(crate) struct GrantFailure {
 /// Opens the pipe with `open`. A busy pipe is tried again for up to
 /// [`PIPE_BUSY_LIMIT`]; `NotFound` (the launch is gone) and
 /// `PermissionDenied` (the pipe is not ours) are not tried again.
-// STUB (tests first): one attempt.
 pub(crate) async fn open_with_retry<P, F, Fut>(mut open: F) -> std::io::Result<P>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = std::io::Result<P>>,
 {
-    open().await
+    let deadline = tokio::time::Instant::now() + PIPE_BUSY_LIMIT;
+    loop {
+        match open().await {
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(BUSY_RETRY).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Moves bytes between `stdin` and `pipe`, and `pipe` and `stdout`, until
@@ -44,14 +68,106 @@ where
 /// is written to the pipe first, then the pipe is closed; the stdout thread
 /// is never waited for), 3 when the pipe ended or failed (what was read is
 /// written to stdout, for at most a second).
-// STUB (tests first): ends at once, as if the pipe had ended.
-pub(crate) async fn pump<I, O, P>(_stdin: I, _stdout: O, _pipe: P) -> i32
+///
+/// The two directions share nothing: a blocked write in one never stops the
+/// other. The blocking stdio calls run on threads of their own, which are
+/// not joined (the caller exits the process).
+pub(crate) async fn pump<I, O, P>(stdin: I, stdout: O, pipe: P) -> i32
 where
     I: Read + Send + 'static,
     O: Write + Send + 'static,
     P: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    3
+    let (mut pipe_in, mut pipe_out) = tokio::io::split(pipe);
+
+    let (to_pipe, mut from_stdin) = mpsc::channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
+    std::thread::spawn(move || read_stdin(stdin, to_pipe));
+
+    let (to_stdout, from_pipe) = mpsc::channel::<Vec<u8>>(CHUNKS_IN_FLIGHT);
+    let (stdout_done, stdout_drained) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        write_stdout(stdout, from_pipe);
+        let _ = stdout_done.send(());
+    });
+
+    let mut upstream = tokio::spawn(async move {
+        while let Some(chunk) = from_stdin.recv().await {
+            if pipe_out.write_all(&chunk).await.is_err() {
+                return false;
+            }
+        }
+        // Stdin ended: what it delivered is on the pipe; close it.
+        let _ = pipe_out.flush().await;
+        let _ = pipe_out.shutdown().await;
+        true
+    });
+    let mut downstream = tokio::spawn(async move {
+        let mut buffer = vec![0u8; CHUNK];
+        loop {
+            match pipe_in.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if to_stdout.send(buffer[..n].to_vec()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    tokio::select! {
+        stdin_ended = &mut upstream => {
+            // Dropping the read half closes the pipe.
+            downstream.abort();
+            let _ = downstream.await;
+            if matches!(stdin_ended, Ok(true)) {
+                0
+            } else {
+                // The pipe refused a write: it is gone.
+                3
+            }
+        }
+        _ = &mut downstream => {
+            upstream.abort();
+            let _ = upstream.await;
+            // The sender went with the task: the stdout thread ends once it
+            // has written what it holds.
+            let _ = tokio::time::timeout(STDOUT_DRAIN, stdout_drained).await;
+            3
+        }
+    }
+}
+
+fn read_stdin<I: Read>(mut stdin: I, to_pipe: mpsc::Sender<Vec<u8>>) {
+    let mut buffer = vec![0u8; CHUNK];
+    loop {
+        match stdin.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(n) => {
+                if to_pipe.blocking_send(buffer[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            // A broken stdin is its end.
+            Err(_) => return,
+        }
+    }
+}
+
+fn write_stdout<O: Write>(mut stdout: O, mut from_pipe: mpsc::Receiver<Vec<u8>>) {
+    while let Some(chunk) = from_pipe.blocking_recv() {
+        if stdout.write_all(&chunk).is_err() || stdout.flush().is_err() {
+            return;
+        }
+    }
+}
+
+fn error_line(status: u16, message: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({"error": {"status": status, "message": message}})
+    )
 }
 
 /// The whole client: asks for the grant, checks it names a channel, opens
@@ -59,12 +175,11 @@ where
 /// `stdout`; after it only channel bytes pass. A refusal, an older daemon or
 /// a pipe that cannot be opened prints `{"error":{"status":..,"message":..}}`
 /// instead and returns 1. Otherwise the code of [`pump`].
-// STUB (tests first): prints nothing.
 pub(crate) async fn launch<G, GF, O, OF, P, I, W>(
-    _request_grant: G,
-    _open_pipe: O,
-    _stdin: I,
-    _stdout: W,
+    request_grant: G,
+    open_pipe: O,
+    stdin: I,
+    mut stdout: W,
 ) -> i32
 where
     G: FnOnce() -> GF,
@@ -75,7 +190,129 @@ where
     I: Read + Send + 'static,
     W: Write + Send + 'static,
 {
-    0
+    let mut say = |line: String| {
+        let _ = stdout.write_all(line.as_bytes());
+        let _ = stdout.flush();
+    };
+    let grant = match request_grant().await {
+        Ok(grant) => grant,
+        Err(failure) => {
+            say(error_line(failure.status, &failure.message));
+            return 1;
+        }
+    };
+    if grant.channel != Some(CHANNEL_VERSION) {
+        // An older daemon: no pipe is touched.
+        say(error_line(0, OLD_DAEMON_MESSAGE));
+        return 1;
+    }
+    let pipe = match open_pipe(grant.launch_id.clone()).await {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            say(error_line(
+                0,
+                &format!(
+                    "the launch's channel to the Windows agentdesktop daemon could not be opened: {error}"
+                ),
+            ));
+            return 1;
+        }
+    };
+    // The one place the pairing is written: a pipe to the helper.
+    let Ok(line) = serde_json::to_string(&grant) else {
+        return 1;
+    };
+    say(format!("{line}\n"));
+    pump(stdin, stdout, pipe).await
+}
+
+/// Opens the launch's pipe, overlapped (a blocked read and a write on one
+/// synchronous handle would be serialised by Windows).
+#[cfg(windows)]
+async fn open_channel_pipe(
+    launch_id: String,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let name = crate::launch::wsl_channel::channel_pipe_name(&launch_id);
+    open_with_retry(|| {
+        let name = name.clone();
+        async move { tokio::net::windows::named_pipe::ClientOptions::new().open(&name) }
+    })
+    .await
+}
+
+/// The process's own stdin and stdout as files on their raw handles: the
+/// grant line and then channel bytes go out unbuffered (the standard
+/// library's stdout is line buffered).
+#[cfg(windows)]
+fn raw_stdio() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+
+    let handle = |which| {
+        // SAFETY: plain system call.
+        let handle = unsafe { GetStdHandle(which) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::other("a standard handle is missing"))
+        } else {
+            Ok(handle)
+        }
+    };
+    let input = handle(STD_INPUT_HANDLE)?;
+    let output = handle(STD_OUTPUT_HANDLE)?;
+    // SAFETY: both are open handles of this process that nothing else in it
+    // uses from here on (the client writes only through these files); each
+    // is owned by exactly one file and closed with it.
+    let files = unsafe {
+        (
+            std::fs::File::from_raw_handle(input as RawHandle),
+            std::fs::File::from_raw_handle(output as RawHandle),
+        )
+    };
+    Ok(files)
+}
+
+/// The `wsl-launch` command: asks the daemon at `socket` for the grant and
+/// pumps the channel. Returns 0 when stdin ended, 1 when the launch was
+/// refused or has no pipe, 3 when the pipe ended.
+pub(crate) async fn run(
+    socket: &std::path::Path,
+    request: agentdesktop_core::model::WslLaunchRequest,
+) -> i32 {
+    // The terminal's Ctrl+C belongs to the helper and its box.
+    crate::launch::console::ignore_ctrl_c();
+    let request_grant = || async move {
+        crate::cli::request_wsl_grant(socket, &request)
+            .await
+            .map_err(|(status, message)| GrantFailure { status, message })
+    };
+    #[cfg(windows)]
+    {
+        let (stdin, stdout) = match raw_stdio() {
+            Ok(files) => files,
+            Err(error) => {
+                print!("{}", error_line(0, &format!("{error}")));
+                return 1;
+            }
+        };
+        launch(request_grant, open_channel_pipe, stdin, stdout).await
+    }
+    #[cfg(not(windows))]
+    {
+        let open_pipe = |_launch_id: String| async {
+            Err::<tokio::io::DuplexStream, _>(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "wsl-launch runs on Windows",
+            ))
+        };
+        launch(
+            request_grant,
+            open_pipe,
+            std::io::stdin(),
+            std::io::stdout(),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
