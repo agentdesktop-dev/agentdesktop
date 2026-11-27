@@ -108,6 +108,11 @@ pub(crate) struct HelperEnv {
     /// The text of `/proc/self/mountinfo`.
     pub mountinfo: String,
     pub path_dirs: Vec<PathBuf>,
+    /// The managed executable the launcher names (`--executable`).
+    pub launcher_executable: Option<PathBuf>,
+    /// The launcher's own path (`--launcher`), so that a `PATH` search
+    /// does not find the launcher again.
+    pub launcher: Option<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -144,6 +149,8 @@ impl HelperEnv {
                 .map(|path| std::env::split_paths(&path).collect())
                 .unwrap_or_default(),
             home,
+            launcher_executable: None,
+            launcher: None,
         })
     }
 }
@@ -473,7 +480,7 @@ async fn run_launch(
         tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         std::time::Duration::from_secs(60),
     );
-    let mut drift = false;
+    let mut drift = std::collections::BTreeSet::new();
     let mut daemon_gone = false;
     // A signal asks the box to end and kills it after the grace period; a
     // launch the daemon no longer holds is killed at once.
@@ -502,7 +509,7 @@ async fn run_launch(
                 false
             }
             _ = integrity_tick.tick() => {
-                drift |= integrity_check.verify_and_log(&launch_id).await;
+                drift.extend(integrity_check.verify_and_list(&launch_id).await);
                 false
             }
         };
@@ -511,14 +518,18 @@ async fn run_launch(
             kill_at = Some(tokio::time::Instant::now() + BOX_STOP_GRACE);
         }
     };
-    drift |= integrity_check.verify_and_log(&launch_id).await;
+    drift.extend(integrity_check.verify_and_list(&launch_id).await);
     super::remove_denied_stubs(&launch_dir);
     let _ = std::fs::remove_dir_all(&launch_dir);
     super::console::restore_terminal(terminal);
     if !daemon_gone {
         report(
             &mut to_client,
-            serde_json::json!({"ended": {"exitCode": exit_code, "integrityDrift": drift}}),
+            serde_json::json!({"ended": {
+                "exitCode": exit_code,
+                "integrityDrift": !drift.is_empty(),
+                "driftPaths": drift.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
+            }}),
         );
     }
     drop(to_client);
@@ -535,6 +546,64 @@ async fn run_launch(
 /// launch, in its order, without the ssh broker. Returns the executor, the
 /// request file, the integrity baseline, the managed-settings state and the
 /// workspace.
+/// The program a launch runs. The policy's path comes first, then the one
+/// the launcher names; both are held to the managed-executable rules. `PATH`
+/// is searched only when neither is given and the policy does not wrap the
+/// program, and then without the launcher itself.
+#[cfg(target_os = "linux")]
+fn resolve_executable(
+    env: &HelperEnv,
+    grant: &WslLaunchGrant,
+    profile: &'static super::profile::ProgramProfile,
+    fs: &dyn super::ProgramFs,
+) -> Result<PathBuf, String> {
+    let managed = grant
+        .linux_executable
+        .as_deref()
+        .map(Path::new)
+        .or(env.launcher_executable.as_deref());
+    match managed {
+        Some(configured) => {
+            let resolved =
+                super::wrap::resolve_managed_program_posix(profile, configured, &env.home, fs);
+            if grant.linux_executable.is_some() {
+                return resolved;
+            }
+            // The path is the launcher's: name it, not the policy field.
+            let field = format!(
+                "containment.programs.{}.linuxExecutable",
+                profile.containment_field
+            );
+            resolved.map_err(|message| message.replace(&field, "the launcher's --executable"))
+        }
+        None if grant.managed_only => Err(format!(
+            "the policy allows only the managed {program}: start it through its packaged launcher, or set containment.programs.{field}.linuxExecutable",
+            program = profile.program,
+            field = profile.containment_field,
+        )),
+        None => {
+            let name = profile.exe_name.trim_end_matches(".exe");
+            let launcher = env
+                .launcher
+                .as_deref()
+                .and_then(|path| fs.canonicalize(path).ok());
+            let mut dirs = drop_windows_path_dirs(&env.mountinfo, env.path_dirs.clone());
+            if let Some(launcher) = launcher {
+                dirs.retain(|dir| {
+                    fs.canonicalize(&dir.join(name)).ok().as_ref() != Some(&launcher)
+                });
+            }
+            super::resolve_program_styled(
+                profile,
+                &env.home,
+                &dirs,
+                fs,
+                super::plan::PathStyle::Posix,
+            )
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn prepare_box(
     env: &HelperEnv,
@@ -565,21 +634,7 @@ fn prepare_box(
     }
     super::check_denied_args(profile, &args)?;
     let args = super::check_args_for(PathStyle::Posix, &args)?;
-    let executable = match &grant.linux_executable {
-        Some(configured) => super::wrap::resolve_managed_program_posix(
-            profile,
-            Path::new(configured),
-            &env.home,
-            host.program_fs(),
-        )?,
-        None => super::resolve_program_styled(
-            profile,
-            &env.home,
-            &drop_windows_path_dirs(&env.mountinfo, env.path_dirs.clone()),
-            host.program_fs(),
-            PathStyle::Posix,
-        )?,
-    };
+    let executable = resolve_executable(env, grant, profile, host.program_fs())?;
     if on_windows_drive(&env.mountinfo, &executable) {
         return Err(format!(
             "{} is on a Windows drive; a WSL launch runs a program installed in the distro",
@@ -931,6 +986,7 @@ mod run_tests {
 
         fn script(&self, relative: &str, body: &str) {
             let path = self.path(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -944,6 +1000,8 @@ mod run_tests {
                 state_dir: self.path("state"),
                 mountinfo: mountinfo.to_owned(),
                 path_dirs: vec![self.path("bin")],
+                launcher_executable: None,
+                launcher: None,
             }
         }
 
@@ -979,6 +1037,119 @@ mod run_tests {
             )
             .await
         }
+    }
+
+    /// The program a launch would run, for a grant with these two fields.
+    fn resolved(
+        lab: &Lab,
+        env: &HelperEnv,
+        linux_executable: Option<PathBuf>,
+        managed_only: bool,
+    ) -> Result<PathBuf, String> {
+        use crate::launch::LaunchHost;
+        let grant: agentdesktop_core::model::WslLaunchGrant =
+            serde_json::from_value(serde_json::json!({
+                "launchId": "0123456789abcdef",
+                "sessionId": "fedcba9876543210",
+                "pairing": "pairing-for-the-test",
+                "relay": "127.0.0.1:9",
+                "egress": "deny",
+                "linuxExecutable": linux_executable,
+                "managedOnly": managed_only,
+                "executor": lab.path("executor"),
+                "program": "claude-code",
+            }))
+            .unwrap();
+        let host = crate::launch::host::HostEnvironment::new(
+            env.home.clone(),
+            env.state_dir.clone(),
+            &lab.path("executor"),
+        );
+        let profile = crate::launch::profile::program_profile("claude-code").unwrap();
+        super::resolve_executable(env, &grant, profile, host.program_fs())
+    }
+
+    #[test]
+    fn the_launcher_names_the_program_when_the_policy_names_none() {
+        let lab = Lab::new("exit 0", "");
+        lab.script("opt/claude", "exit 0");
+        let mut env = lab.env("");
+        env.launcher_executable = Some(lab.path("opt/claude"));
+        // Also under a wrap policy that names no path for the distro.
+        for managed_only in [false, true] {
+            assert_eq!(
+                resolved(&lab, &env, None, managed_only),
+                Ok(lab.path("opt/claude").canonicalize().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn the_policy_path_wins_over_the_launcher_path() {
+        let lab = Lab::new("exit 0", "");
+        lab.script("opt/claude", "exit 0");
+        lab.script("policy/claude", "exit 0");
+        let mut env = lab.env("");
+        env.launcher_executable = Some(lab.path("opt/claude"));
+        assert_eq!(
+            resolved(&lab, &env, Some(lab.path("policy/claude")), true),
+            Ok(lab.path("policy/claude").canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_launcher_path_under_home_or_with_another_name_is_refused() {
+        let lab = Lab::new("exit 0", "");
+        lab.script("home/tools/claude", "exit 0");
+        lab.script("opt/other", "exit 0");
+        let mut env = lab.env("");
+        for (path, expected) in [
+            ("home/tools/claude", "must not be under the user's home"),
+            ("opt/other", "must name the program's executable claude"),
+            ("opt/missing/claude", "is not a file"),
+        ] {
+            env.launcher_executable = Some(lab.path(path));
+            let error = resolved(&lab, &env, None, false).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("the launcher's --executable"), "{error}");
+            assert!(!error.contains("linuxExecutable"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_wrap_policy_without_a_managed_path_never_searches_path() {
+        // `bin/claude` is on PATH, and would be found by a search.
+        let lab = Lab::new("exit 0", "");
+        let error = resolved(&lab, &lab.env(""), None, true).unwrap_err();
+        assert!(error.contains("only the managed claude"), "{error}");
+        assert!(
+            error.contains("containment.programs.claudeCode.linuxExecutable"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_path_search_skips_the_launcher_itself() {
+        // The launcher comes first on PATH, the program after it.
+        let lab = Lab::new("exit 0", "");
+        lab.script("launchers/claude", "exit 0");
+        let mut env = lab.env("");
+        env.path_dirs = vec![lab.path("launchers"), lab.path("bin")];
+        assert_eq!(
+            resolved(&lab, &env, None, false),
+            Ok(lab.path("launchers/claude").canonicalize().unwrap()),
+            "without the launcher's path the first match is taken"
+        );
+        // Named through a symbolic link, as a package might install it.
+        std::os::unix::fs::symlink(lab.path("launchers/claude"), lab.path("link")).unwrap();
+        env.launcher = Some(lab.path("link"));
+        assert_eq!(
+            resolved(&lab, &env, None, false),
+            Ok(lab.path("bin/claude").canonicalize().unwrap())
+        );
+        // With only the launcher on PATH nothing is found.
+        env.path_dirs = vec![lab.path("launchers")];
+        assert!(resolved(&lab, &env, None, false).is_err());
     }
 
     #[tokio::test]

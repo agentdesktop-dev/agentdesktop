@@ -1209,6 +1209,11 @@ impl IntegrityCheck {
     /// Verifies against the launch-time snapshot off the async runtime, logs
     /// each change, and returns whether anything changed.
     async fn verify_and_log(&self, launch_id: &str) -> bool {
+        !self.verify_and_list(launch_id).await.is_empty()
+    }
+
+    /// As [`Self::verify_and_log`], returning the changed paths.
+    async fn verify_and_list(&self, launch_id: &str) -> Vec<PathBuf> {
         let roots = self.roots.clone();
         let baseline = self.baseline.clone();
         let fs = self.fs.clone();
@@ -1220,15 +1225,14 @@ impl IntegrityCheck {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(launch_id, %error, "integrity check failed");
-                return false;
+                return Vec::new();
             }
         };
-        let mut any = false;
+        let mut changed = Vec::new();
         for (path, change) in result.changed {
             if is_placeholder(self.fs.as_ref(), &self.placeholders, &path, &change) {
                 continue;
             }
-            any = true;
             let before_sha256 = format_sha256(&change.before);
             let after_sha256 = format_sha256(&change.after);
             tracing::warn!(
@@ -1239,8 +1243,9 @@ impl IntegrityCheck {
                 after_sha256,
                 "executable config changed while launch ran"
             );
+            changed.push(path);
         }
-        any
+        changed
     }
 }
 
@@ -1744,23 +1749,16 @@ async fn wsl_launch(
         .open(client_pid)
         .map_err(|message| (StatusCode::FORBIDDEN, message))?;
     let effective = applied_config(&state)?;
-    let linux_executable = effective
+    // A wrap entry makes the launch managed-only. It may name the distro's
+    // managed executable; without that the helper takes the path its
+    // launcher names, and never searches PATH.
+    let wrap_entry = effective
         .containment
         .as_ref()
         .and_then(|policy| (profile.containment_policy)(&policy.programs))
-        .filter(|entry| entry.mode == agentdesktop_core::config::ContainmentMode::Wrap)
-        .map(|entry| {
-            entry.linux_executable.clone().ok_or_else(|| {
-                (
-                    StatusCode::CONFLICT,
-                    format!(
-                        "containment.programs.{}.linuxExecutable is required in wrap mode",
-                        profile.containment_field
-                    ),
-                )
-            })
-        })
-        .transpose()?;
+        .filter(|entry| entry.mode == agentdesktop_core::config::ContainmentMode::Wrap);
+    let managed_only = wrap_entry.is_some();
+    let linux_executable = wrap_entry.and_then(|entry| entry.linux_executable.clone());
     let conflict = |message: String| (StatusCode::CONFLICT, message);
     (profile.preconditions)(&effective, state.egress).map_err(conflict)?;
     // The box in a distro is the bubblewrap box: its only way out is the
@@ -1790,7 +1788,10 @@ async fn wsl_launch(
             distro,
             client,
             model,
-            linux_executable.map(|path| path.to_string_lossy().into_owned()),
+            WslProgram {
+                linux_executable: linux_executable.map(|path| path.to_string_lossy().into_owned()),
+                managed_only,
+            },
         )
     });
     match granted.await {
@@ -1802,6 +1803,14 @@ async fn wsl_launch(
     }
 }
 
+/// What the policy says about the program of a WSL launch.
+struct WslProgram {
+    /// The managed executable the policy names for the distro.
+    linux_executable: Option<String>,
+    /// The policy wraps the program.
+    managed_only: bool,
+}
+
 /// Registers the session, opens the launch's relay listener, records the
 /// launch and starts its poller.
 fn grant_wsl_launch(
@@ -1811,7 +1820,7 @@ fn grant_wsl_launch(
     distro: String,
     client: Arc<dyn ClientProcess>,
     model: Option<String>,
-    linux_executable: Option<String>,
+    program: WslProgram,
 ) -> Result<WslLaunchGrant, LaunchError> {
     let launch_id = format!("{:016x}", rand::random::<u64>());
     let internal = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
@@ -1926,7 +1935,8 @@ fn grant_wsl_launch(
             .map(|git| git.allow.clone())
             .unwrap_or_default(),
         model,
-        linux_executable,
+        linux_executable: program.linux_executable,
+        managed_only: program.managed_only,
         executor: wsl.executor,
         program: profile.program.to_owned(),
     })
@@ -1965,6 +1975,10 @@ async fn wsl_started(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// How many changed paths of one WSL launch are logged, and how much of each.
+const WSL_DRIFT_PATHS_LOGGED: usize = 32;
+const WSL_DRIFT_PATH_CHARS: usize = 1024;
+
 async fn wsl_ended(
     State(state): State<LaunchState>,
     peer: Option<axum::Extension<PipePeer>>,
@@ -1975,8 +1989,17 @@ async fn wsl_ended(
     if handle.reported() {
         return Err(wsl_not_found());
     }
-    if body.integrity_drift {
+    if body.integrity_drift || !body.drift_paths.is_empty() {
         state.registry.set_integrity_drift(&launch_id);
+    }
+    // The helper's words, from the distro: quoted, and no more than a few.
+    for path in body.drift_paths.iter().take(WSL_DRIFT_PATHS_LOGGED) {
+        let path: String = path.chars().take(WSL_DRIFT_PATH_CHARS).collect();
+        tracing::warn!(
+            launch_id,
+            path = ?path,
+            "executable config changed while the WSL launch ran, as its helper reports"
+        );
     }
     if let Some(message) = body.message.as_deref() {
         tracing::warn!(launch_id, %message, "WSL launch ended with a message from its helper");
@@ -2451,20 +2474,11 @@ async fn start_launch(
         .and_then(|git| git.ssh.as_ref())
         .filter(|ssh| !ssh.hosts.is_empty())
         .cloned();
-    // The ssh agent pipe server identifies the box by the executor's pid; in
-    // attach mode that pid is the helper's, not the box's. Keep the windowed
-    // launch until the helper reports the box pid (PR 7 residual).
-    let windows_ssh = git_ssh.is_some() && style == plan::PathStyle::Windows;
-    let console = match (input.console, windows_ssh) {
-        (plan::ConsolePlan::Attach { .. }, true) => {
-            tracing::warn!(
-                launch_id,
-                "console attach is not supported with git.ssh hosts; launching windowed"
-            );
-            plan::ConsolePlan::Window
-        }
-        (console, _) => console,
-    };
+    // The ssh agent pipe server finds the box among the descendants of the
+    // launch child. In a same-terminal launch that child is the console
+    // helper, and the executor and the box are below it, so both console
+    // modes serve ssh.
+    let console = input.console;
     let ssh_hosts: Vec<String> = git_ssh
         .as_ref()
         .map(|ssh| ssh.hosts.clone())

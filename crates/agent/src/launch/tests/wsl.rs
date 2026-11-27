@@ -69,6 +69,7 @@ fn ended_body(exit_code: Option<i32>, integrity_drift: bool) -> serde_json::Valu
     serde_json::to_value(WslLaunchEnded {
         exit_code,
         integrity_drift,
+        drift_paths: Vec::new(),
         message: None,
     })
     .unwrap()
@@ -429,6 +430,7 @@ async fn the_grant_carries_the_pairing_the_relay_the_egress_and_the_executor() {
     assert_eq!(grant.program, "claude-code");
     assert_eq!(grant.model, None);
     assert_eq!(grant.linux_executable, None);
+    assert!(!grant.managed_only);
 }
 
 #[tokio::test(start_paused = true)]
@@ -478,10 +480,11 @@ async fn a_wrap_entry_passes_the_linux_executable_on_unresolved() {
         grant.linux_executable.as_deref(),
         Some("/opt/anthropic/claude-code/claude")
     );
+    assert!(grant.managed_only);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_wrap_entry_without_a_linux_executable_is_refused_with_409() {
+async fn a_wrap_entry_without_a_linux_executable_grants_a_managed_only_launch() {
     let h = Harness::start(Setup {
         config: concat!(
             "llmGateway:\n  url: https://gateway.example.com\n  authentication:\n    type: oidc\n    issuer: https://login.example.com\n    clientId: agentdesktop\n",
@@ -491,10 +494,12 @@ async fn a_wrap_entry_without_a_linux_executable_is_refused_with_409() {
         ..wsl_setup()
     })
     .await;
-    let (status, body) = h.wsl_launch(DISTRO, "claude-code").await;
-    assert_eq!(status, 409, "{body}");
-    assert!(body.contains("linuxExecutable"), "{body}");
-    h.assert_wsl_untouched().await;
+    let grant = h.wsl_grant().await;
+    assert_eq!(grant.linux_executable, None);
+    assert!(
+        grant.managed_only,
+        "a wrap entry makes the launch managed-only"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -601,6 +606,7 @@ async fn an_exit_code_of_zero_and_a_message_are_recorded() {
     let body = serde_json::to_value(WslLaunchEnded {
         exit_code: Some(0),
         integrity_drift: false,
+        drift_paths: Vec::new(),
         message: Some("the box ended".to_owned()),
     })
     .unwrap();
@@ -609,6 +615,19 @@ async fn an_exit_code_of_zero_and_a_message_are_recorded() {
     let launch = h.only_launch().await;
     assert_eq!(launch.status, LaunchStatus::Exited);
     assert_eq!(launch.exit_code, Some(0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ended_with_changed_paths_alone_records_the_drift() {
+    let h = Harness::start(wsl_setup()).await;
+    let grant = h.wsl_grant().await;
+    let body = serde_json::json!({
+        "exitCode": 0,
+        "driftPaths": ["/home/dev/ws/.git/config", "a\nforged line"],
+    });
+    assert_eq!(h.wsl_ended(&grant.launch_id, body, None).await.0, 204);
+    past_two_poll_intervals().await;
+    assert!(h.only_launch().await.integrity_drift);
 }
 
 #[tokio::test(start_paused = true)]

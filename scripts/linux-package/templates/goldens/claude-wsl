@@ -1,7 +1,8 @@
 #!/bin/sh
-# Managed launcher for Claude Code in a WSL2 distro. Install it as `claude` in a
-# directory that precedes the vendor binary on PATH inside the distro (see
-# docs/sandboxed-launch-wsl.md). The launch is held by the agentdesktop daemon
+# Managed launcher for Claude Code in a WSL2 distro. Install it as `claude` on
+# PATH inside the distro (see docs/sandboxed-launch-wsl.md). It names the
+# vendor binary where the package recipe installs it; change --executable when
+# your package puts it elsewhere. The launch is held by the agentdesktop daemon
 # on Windows; this launcher starts the helper that builds the box in the
 # distro. Rendered by your organization's own package build; neither this file
 # nor the program binary is distributed by the agentdesktop project.
@@ -11,4 +12,4 @@ if [ -n "$CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST" ]; then
   echo "claude: refusing to launch claude from inside an agentdesktop box" >&2
   exit 1
 fi
-exec "/usr/local/bin/agentdesktop" wsl-run --windows-client "/mnt/c/Program Files/Agent Desktop/agentdesktop.exe" claude -- "$@"
+exec "/usr/local/bin/agentdesktop" wsl-run --windows-client "/mnt/c/Program Files/Agent Desktop/agentdesktop.exe" --launcher "$0" --executable /opt/anthropic/claude-code/claude claude -- "$@"

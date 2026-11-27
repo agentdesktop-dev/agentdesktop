@@ -344,7 +344,7 @@ mod tests {
         for (golden, program, marker) in [
             (
                 CLAUDE_WSL_GOLDEN,
-                "claude",
+                "--executable /opt/anthropic/claude-code/claude claude",
                 "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
             ),
             (OPENCODE_WSL_GOLDEN, "opencode", "OPENCODE_CONFIG_CONTENT"),
@@ -361,7 +361,7 @@ mod tests {
             assert_eq!(
                 exec,
                 vec![format!(
-                    "exec \"{AGENTDESKTOP}\" wsl-run --windows-client \"{WINDOWS_CLIENT}\" {program} -- \"$@\""
+                    "exec \"{AGENTDESKTOP}\" wsl-run --windows-client \"{WINDOWS_CLIENT}\" --launcher \"$0\" {program} -- \"$@\""
                 )]
             );
             let guard = golden.find(marker).unwrap();

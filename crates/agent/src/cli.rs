@@ -83,6 +83,14 @@ pub enum ClientCommand {
         /// one. The packaged launchers do not set it.
         #[arg(long)]
         windows_socket: Option<String>,
+        /// The program's managed executable in the distro, as the packaged
+        /// launcher names it. A path in the daemon's policy takes precedence.
+        #[arg(long)]
+        executable: Option<PathBuf>,
+        /// The launcher's own path, so that a `PATH` search for the program
+        /// does not find the launcher again.
+        #[arg(long)]
+        launcher: Option<PathBuf>,
         program: String,
         #[arg(last = true)]
         args: Vec<String>,
@@ -371,11 +379,15 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
         ClientCommand::WslRun {
             windows_client,
             windows_socket,
+            executable,
+            launcher,
             program,
             args,
         } => {
             let code = match crate::launch::wsl_helper::HelperEnv::from_process() {
-                Ok(env) => {
+                Ok(mut env) => {
+                    env.launcher_executable = executable;
+                    env.launcher = launcher;
                     crate::launch::wsl_helper::run(
                         env,
                         &windows_client,

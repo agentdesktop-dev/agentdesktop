@@ -67,21 +67,6 @@ On Windows:
 
   `wsl.executor` is the path of `lxc-exec` inside the distros; it is one path
   for every distro on the machine.
-- The managed program for each harness, in the `containment` policy (local
-  config or delivered by the controller):
-
-  ```yaml
-  containment:
-    programs:
-      claudeCode:
-        linuxExecutable: /opt/anthropic/claude-code/claude
-  ```
-
-  The launcher is installed under the harness's own name ahead of the vendor
-  binary on PATH. Without this entry the helper looks the program up on PATH,
-  finds the launcher, and the launch ends with "refusing to launch ... from
-  inside an agentdesktop box". A Windows native launch of the same program
-  additionally needs `executable` in that entry.
 - WSL2 with mirrored networking, in `%USERPROFILE%\.wslconfig`:
 
   ```ini
@@ -104,6 +89,23 @@ In each distro:
   `opencode-wsl.tmpl` and `copilot-wsl.tmpl`. The launchers reach the daemon
   on its default endpoint; for a daemon that listens elsewhere, the helper
   takes `--windows-socket <endpoint>` next to `--windows-client`.
+
+Which program a launch runs:
+
+1. The path in the daemon's `containment` policy, when it names one for the
+   distro (`containment.programs.<program>.linuxExecutable`).
+2. Otherwise the path the launcher names with `--executable`. The Claude Code
+   launcher from the package recipe names the binary the same package
+   installs (`/opt/anthropic/claude-code/claude`), so the daemon needs no
+   entry for it.
+3. Otherwise the program on `PATH`. The launchers pass their own path
+   (`--launcher "$0"`), so the search does not find the launcher again and
+   takes the vendor binary after it.
+
+A path from 1 or 2 must be a file named like the program and must not be
+under the user's home directory. When the policy wraps the program (a
+`containment.programs` entry in wrap mode, with or without
+`linuxExecutable`), `PATH` is never searched: the launch needs 1 or 2.
 - The harness itself, installed in the distro.
 
 ## What is not provided in this version

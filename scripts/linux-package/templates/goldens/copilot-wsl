@@ -11,4 +11,4 @@ if [ -n "$COPILOT_PROVIDER_HEADERS" ]; then
   echo "copilot: refusing to launch copilot from inside an agentdesktop box" >&2
   exit 1
 fi
-exec "/usr/local/bin/agentdesktop" wsl-run --windows-client "/mnt/c/Program Files/Agent Desktop/agentdesktop.exe" copilot -- "$@"
+exec "/usr/local/bin/agentdesktop" wsl-run --windows-client "/mnt/c/Program Files/Agent Desktop/agentdesktop.exe" --launcher "$0" copilot -- "$@"

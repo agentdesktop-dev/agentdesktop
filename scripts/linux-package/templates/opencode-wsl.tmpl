@@ -11,4 +11,4 @@ if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then
   echo "opencode: refusing to launch opencode from inside an agentdesktop box" >&2
   exit 1
 fi
-exec "{{agentdesktopPath}}" wsl-run --windows-client "{{windowsClientPath}}" opencode -- "$@"
+exec "{{agentdesktopPath}}" wsl-run --windows-client "{{windowsClientPath}}" --launcher "$0" opencode -- "$@"

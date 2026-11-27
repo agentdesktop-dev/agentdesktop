@@ -323,8 +323,15 @@ pub struct WslLaunchGrant {
     pub git_allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The managed executable the policy names for the distro, when it
+    /// names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_executable: Option<String>,
+    /// The policy wraps this program: the helper runs only a managed
+    /// executable (`linux_executable`, or the one its launcher names) and
+    /// does not search `PATH`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_only: bool,
     /// `lxc-exec` inside the distro.
     pub executor: String,
     pub program: String,
@@ -342,6 +349,7 @@ impl std::fmt::Debug for WslLaunchGrant {
             .field("git_allow", &self.git_allow)
             .field("model", &self.model)
             .field("linux_executable", &self.linux_executable)
+            .field("managed_only", &self.managed_only)
             .field("executor", &self.executor)
             .field("program", &self.program)
             .finish()
@@ -370,6 +378,9 @@ pub struct WslLaunchEnded {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub integrity_drift: bool,
+    /// The watched config paths that changed while the launch ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -1208,6 +1219,7 @@ mod tests {
             git_allow: vec!["https://git.example.com/team/".into()],
             model: Some("claude-sonnet".into()),
             linux_executable: Some("/opt/anthropic/claude".into()),
+            managed_only: true,
             executor: "/opt/mxc/lxc-exec".into(),
             program: "claude-code".into(),
         }
@@ -1244,6 +1256,7 @@ mod tests {
                 "gitAllow": ["https://git.example.com/team/"],
                 "model": "claude-sonnet",
                 "linuxExecutable": "/opt/anthropic/claude",
+                "managedOnly": true,
                 "executor": "/opt/mxc/lxc-exec",
                 "program": "claude-code",
             })
@@ -1255,11 +1268,13 @@ mod tests {
         let bare = super::WslLaunchGrant {
             model: None,
             linux_executable: None,
+            managed_only: false,
             ..grant()
         };
         let json = serde_json::to_value(bare).unwrap();
         assert!(json.get("model").is_none(), "{json}");
         assert!(json.get("linuxExecutable").is_none(), "{json}");
+        assert!(json.get("managedOnly").is_none(), "{json}");
     }
 
     #[test]
@@ -1298,6 +1313,7 @@ mod tests {
         let ended = super::WslLaunchEnded {
             exit_code: Some(3),
             integrity_drift: true,
+            drift_paths: Vec::new(),
             message: None,
         };
         let json = serde_json::to_value(&ended).unwrap();
