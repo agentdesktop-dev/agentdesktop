@@ -138,6 +138,7 @@ fn containment_info_is_available_for_a_user_mode_windows_daemon_with_the_executo
             managed_mcp_locked: false,
             managed_settings_error: None,
             programs: BTreeMap::new(),
+            wsl_distros: BTreeMap::new(),
         }
     );
 }
@@ -2372,6 +2373,8 @@ pub(super) struct FakeWsl {
     opened: Mutex<Vec<u32>>,
     /// The channels the daemon asked to serve, kept as they were handed over.
     pub(super) channels: Mutex<Vec<crate::launch::wsl_channel::ChannelLaunch>>,
+    /// The executables the daemon recorded for the launches it granted.
+    pub(super) launch_paths: crate::launch::wsl_scan::WslLaunchPaths,
 }
 
 impl FakeWsl {
@@ -2383,6 +2386,7 @@ impl FakeWsl {
             processes: Mutex::new(std::collections::HashMap::new()),
             opened: Mutex::new(Vec::new()),
             channels: Mutex::new(Vec::new()),
+            launch_paths: crate::launch::wsl_scan::WslLaunchPaths::default(),
         }
     }
 
@@ -2633,6 +2637,7 @@ impl Harness {
                 managed_mcp_locked: false,
                 managed_settings_error: None,
                 programs: BTreeMap::new(),
+                wsl_distros: BTreeMap::new(),
             }),
             Availability::Unavailable(error) => Some(ContainmentInfo {
                 executor: executor_path.display().to_string(),
@@ -2644,6 +2649,7 @@ impl Harness {
                 managed_mcp_locked: false,
                 managed_settings_error: None,
                 programs: BTreeMap::new(),
+                wsl_distros: BTreeMap::new(),
             }),
             Availability::Missing => None,
         };
@@ -2719,6 +2725,7 @@ impl Harness {
                 clients: fake.clone(),
                 launches: Arc::default(),
                 channels: fake.clone(),
+                launch_paths: fake.launch_paths.clone(),
             }),
         };
 

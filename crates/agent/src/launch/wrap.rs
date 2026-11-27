@@ -237,6 +237,30 @@ impl ViolationLedger {
         }
     }
 
+    /// Folds one scan of one WSL distro into the ledger: keeps its result
+    /// (replacing the last one of that distro) and counts the violations of
+    /// the scan by `(distro, pid, startTicks)`. Returns the violations that
+    /// were not counted before. A result without an answer from the scanner
+    /// keeps the counts. The counts of [`Self::count`] are not touched.
+    #[allow(dead_code)] // consumer: the WSL scan
+    pub(crate) fn record_wsl_scan(
+        &mut self,
+        _distro: &str,
+        _scan: super::wsl_scan::WslScanRecord,
+        _now_unix_seconds: u64,
+    ) -> Vec<super::wsl_scan::WslViolation> {
+        todo!("count the violations of a WSL scan")
+    }
+
+    /// The last result of every WSL distro scanned, with the violation
+    /// counts: the `wslDistros` of daemon-info. Empty until a scan ran.
+    #[allow(dead_code)] // consumer: daemon-info
+    pub(crate) fn wsl_distros(
+        &self,
+    ) -> BTreeMap<String, agentdesktop_core::model::WslDistroPosture> {
+        todo!("the results of the WSL scans")
+    }
+
     /// Distinct violations counted for `program` since daemon start.
     pub(crate) fn count(&self, program: &str) -> u64 {
         self.programs

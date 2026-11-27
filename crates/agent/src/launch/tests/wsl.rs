@@ -792,6 +792,7 @@ async fn started_on_the_channel_sets_the_cwd_and_the_managed_settings_fields() {
     let _ = h.wsl_grant().await;
     channel_host(&h).started(WslLaunchStarted {
         cwd: PathBuf::from("/home/dev/app"),
+        executable: None,
         managed_settings_source: Some(ManagedSettingsSource::File),
         managed_hooks_locked: true,
         managed_mcp_locked: true,
@@ -805,6 +806,71 @@ async fn started_on_the_channel_sets_the_cwd_and_the_managed_settings_fields() {
     assert!(launch.managed_hooks_locked);
     assert!(launch.managed_mcp_locked);
     assert_eq!(launch.status, LaunchStatus::Running);
+}
+
+fn started_with(executable: Option<&str>) -> WslLaunchStarted {
+    WslLaunchStarted {
+        cwd: PathBuf::from("/home/dev/app"),
+        executable: executable.map(str::to_owned),
+        managed_settings_source: None,
+        managed_hooks_locked: false,
+        managed_mcp_locked: false,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn started_with_an_executable_adds_a_launch_path_for_the_distro_and_program() {
+    let h = Harness::start(wsl_setup()).await;
+    let _ = h.wsl_grant().await;
+    let paths = h.fake_wsl().launch_paths.clone();
+    assert!(paths.paths(DISTRO, "claude-code").is_empty());
+    channel_host(&h).started(started_with(Some("/home/dev/.local/bin/claude")));
+    assert_eq!(
+        paths.paths(DISTRO, "claude-code"),
+        ["/home/dev/.local/bin/claude"]
+    );
+    // Only for that distro and that program.
+    assert!(paths.paths("Debian", "claude-code").is_empty());
+    assert!(paths.paths(DISTRO, "opencode").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn started_without_an_executable_or_with_one_that_is_no_absolute_path_adds_nothing() {
+    for executable in [None, Some("claude"), Some(""), Some("/opt/cla\nude")] {
+        let h = Harness::start(wsl_setup()).await;
+        let _ = h.wsl_grant().await;
+        channel_host(&h).started(started_with(executable));
+        assert!(
+            h.fake_wsl()
+                .launch_paths
+                .paths(DISTRO, "claude-code")
+                .is_empty(),
+            "{executable:?}"
+        );
+        // The rest of the report is applied all the same.
+        assert_eq!(h.only_launch().await.cwd, PathBuf::from("/home/dev/app"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_launch_path_stays_after_the_launch_ended() {
+    let h = Harness::start(wsl_setup()).await;
+    let _ = h.wsl_grant().await;
+    let host = channel_host(&h);
+    host.started(started_with(Some("/opt/anthropic/claude-code/claude")));
+    host.ended(WslLaunchEnded {
+        exit_code: Some(0),
+        integrity_drift: false,
+        drift_paths: vec![],
+        message: None,
+        drift_paths_total: None,
+    });
+    past_two_poll_intervals().await;
+    assert_eq!(h.only_launch().await.status, LaunchStatus::Exited);
+    assert_eq!(
+        h.fake_wsl().launch_paths.paths(DISTRO, "claude-code"),
+        ["/opt/anthropic/claude-code/claude"]
+    );
 }
 
 #[tokio::test(start_paused = true)]

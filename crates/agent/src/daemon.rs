@@ -998,6 +998,7 @@ where
                 channels: Arc::new(launch::wsl_channel::OsChannelPipes {
                     daemon_sid: daemon_sid.clone(),
                 }),
+                launch_paths: launch::wsl_scan::WslLaunchPaths::default(),
             }),
     };
     // Kept to tell the WSL launches' channels when the daemon stops.

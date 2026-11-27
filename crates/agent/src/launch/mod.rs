@@ -55,6 +55,8 @@ mod writer_tests;
 pub(crate) mod wsl_channel;
 #[cfg(target_os = "linux")]
 pub(crate) mod wsl_helper;
+pub(crate) mod wsl_scan;
+pub(crate) mod wsl_scanner;
 
 /// Exited launches kept in the registry after the running ones.
 const KEPT_EXITED: usize = 32;
@@ -106,6 +108,7 @@ pub fn containment_info(
         // Per-program posture is filled per request from the device-local
         // violation ledger (`api::daemon_info`), not here.
         programs: BTreeMap::new(),
+        wsl_distros: BTreeMap::new(),
     })
 }
 
@@ -1545,6 +1548,10 @@ pub(crate) struct WslState {
     pub(crate) launches: Arc<Mutex<std::collections::HashMap<String, WslLaunch>>>,
     /// Creates each launch's pipe and serves its channel.
     pub(crate) channels: Arc<dyn wsl_channel::ChannelPipes>,
+    /// The executables the launches in each distro used; the violation scan
+    /// watches them.
+    #[allow(dead_code)] // read by the channel host and the scan once they are wired
+    pub(crate) launch_paths: wsl_scan::WslLaunchPaths,
 }
 
 /// Opens a handle to a client process by pid; the handle is kept for the

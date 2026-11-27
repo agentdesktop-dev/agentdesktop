@@ -407,6 +407,7 @@ mod handler {
                 managed_mcp_locked: false,
                 managed_settings_error: None,
                 programs: BTreeMap::new(),
+                wsl_distros: BTreeMap::new(),
             }),
             daemon_sid: None,
             sessions: crate::llm_proxy::sessions::SessionRegistry::default(),

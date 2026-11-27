@@ -1906,6 +1906,56 @@ mod run_tests {
     }
 
     #[tokio::test]
+    async fn the_started_report_names_the_executable_the_launch_runs() {
+        let (lab, mut daemon) = Lab::channel("exit 0", serde_json::json!({}));
+        let task = running(&lab);
+        daemon.handshake().await;
+        let seen = daemon.report("ended").await;
+        let started = seen
+            .iter()
+            .find(|got| got.frame_type == 6 && got.json().get("started").is_some())
+            .expect("a started report");
+        let wanted = std::fs::canonicalize(lab.path("bin/claude")).unwrap();
+        assert_eq!(
+            started.json()["started"]["executable"],
+            wanted.to_string_lossy().as_ref()
+        );
+        daemon.send(&wire::ack_ok());
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_started_report_names_the_executable_the_policy_names() {
+        let (lab, mut daemon) = Lab::channel("exit 0", serde_json::json!({}));
+        lab.script("opt/claude", "exit 0");
+        let mut grant: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(lab.path("grant.json")).unwrap())
+                .unwrap();
+        grant["linuxExecutable"] = lab.path("opt/claude").to_string_lossy().as_ref().into();
+        grant["managedOnly"] = true.into();
+        // The client stand-in prints the grant it was built with.
+        let first = std::fs::read_to_string(lab.path("first.bin")).unwrap();
+        let rewritten = first.replacen(first.lines().next().unwrap(), &grant.to_string(), 1);
+        std::fs::write(lab.path("first.bin"), rewritten).unwrap();
+        let task = running(&lab);
+        daemon.handshake().await;
+        let seen = daemon.report("ended").await;
+        let started = seen
+            .iter()
+            .find(|got| got.frame_type == 6 && got.json().get("started").is_some())
+            .expect("a started report");
+        let wanted = std::fs::canonicalize(lab.path("opt/claude")).unwrap();
+        assert_eq!(
+            started.json()["started"]["executable"],
+            wanted.to_string_lossy().as_ref()
+        );
+        daemon.send(&wire::ack_ok());
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 20).await, 0);
+    }
+
+    #[tokio::test]
     async fn after_ended_the_helper_waits_for_the_ack_before_it_closes_the_clients_stdin() {
         let (lab, mut daemon) = Lab::channel("exit 0", serde_json::json!({}));
         let task = running(&lab);

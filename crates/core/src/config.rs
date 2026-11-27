@@ -212,6 +212,22 @@ pub struct WslContainmentConfig {
     /// distro on the machine. A WSL launch still needs the Windows executor
     /// configured, because `daemon.containment` needs it.
     pub executor: String,
+    /// Absolute path of `agentdesktop` inside the distros, the program the
+    /// violation scan runs there. Default: [`DEFAULT_WSL_AGENTDESKTOP`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentdesktop: Option<String>,
+}
+
+/// Where the distros' `agentdesktop` is expected when
+/// `daemon.containment.wsl.agentdesktop` does not name it.
+pub const DEFAULT_WSL_AGENTDESKTOP: &str = "/usr/bin/agentdesktop";
+
+impl WslContainmentConfig {
+    /// The path of `agentdesktop` inside the distros.
+    pub fn agentdesktop_path(&self) -> &str {
+        // Not implemented yet: the configured path, else the default.
+        ""
+    }
 }
 
 /// The central L7 egress endpoint the git leg chains to.
@@ -4136,6 +4152,7 @@ programs:
         super::ContainmentStartupConfig {
             wsl: Some(super::WslContainmentConfig {
                 executor: executor.to_owned(),
+                agentdesktop: None,
             }),
             ..containment(r"C:\mxc\wxc-exec.exe")
         }
@@ -5576,5 +5593,81 @@ programs:
             super::validate_containment_startup(&cfg, true).is_ok(),
             "egress_upstream + empty ssh.hosts allowed"
         );
+    }
+
+    fn containment_with_wsl_agentdesktop(agentdesktop: &str) -> super::ContainmentStartupConfig {
+        super::ContainmentStartupConfig {
+            wsl: Some(super::WslContainmentConfig {
+                executor: "/opt/mxc/lxc-exec".to_owned(),
+                agentdesktop: Some(agentdesktop.to_owned()),
+            }),
+            ..containment(r"C:\mxc\wxc-exec.exe")
+        }
+    }
+
+    const WSL_AGENTDESKTOP_ERROR: &str = "daemon.containment.wsl.agentdesktop must be an absolute path inside the distro (starting with /, no control characters)";
+
+    #[test]
+    fn containment_wsl_agentdesktop_defaults_to_the_packaged_path() {
+        let cfg: super::ContainmentStartupConfig = serde_json::from_value(serde_json::json!({
+            "executor": r"C:\mxc\wxc-exec.exe",
+            "wsl": { "executor": "/opt/mxc/lxc-exec" },
+        }))
+        .unwrap();
+        let wsl = cfg.wsl.unwrap();
+        assert_eq!(wsl.agentdesktop, None);
+        assert_eq!(wsl.agentdesktop_path(), "/usr/bin/agentdesktop");
+        assert_eq!(super::DEFAULT_WSL_AGENTDESKTOP, "/usr/bin/agentdesktop");
+        let json = serde_json::to_value(&wsl).unwrap();
+        assert!(json.get("agentdesktop").is_none(), "{json}");
+    }
+
+    #[test]
+    fn containment_wsl_agentdesktop_names_the_path_in_the_distros() {
+        let cfg: super::ContainmentStartupConfig = serde_json::from_value(serde_json::json!({
+            "executor": r"C:\mxc\wxc-exec.exe",
+            "wsl": { "executor": "/opt/mxc/lxc-exec", "agentdesktop": "/opt/agentdesktop/bin/agentdesktop" },
+        }))
+        .unwrap();
+        let wsl = cfg.wsl.unwrap();
+        assert_eq!(
+            wsl.agentdesktop_path(),
+            "/opt/agentdesktop/bin/agentdesktop"
+        );
+        assert_eq!(
+            serde_json::to_value(&wsl).unwrap()["agentdesktop"],
+            "/opt/agentdesktop/bin/agentdesktop"
+        );
+    }
+
+    #[test]
+    fn containment_wsl_agentdesktop_must_be_an_absolute_path_without_control_characters() {
+        for path in [
+            "",
+            "agentdesktop",
+            "bin/agentdesktop",
+            r"C:\agentdesktop",
+            "./agentdesktop",
+            "/usr/bin/agent\ndesktop",
+            "/usr/bin/agent\0desktop",
+            "/usr/bin/agent\tdesktop",
+        ] {
+            assert_eq!(
+                super::validate_containment_startup(&containment_with_wsl_agentdesktop(path), true),
+                Err(WSL_AGENTDESKTOP_ERROR.to_owned()),
+                "{path:?}"
+            );
+        }
+        for path in [
+            "/usr/bin/agentdesktop",
+            "/opt/ad/agentdesktop",
+            "/agentdesktop",
+        ] {
+            assert_eq!(
+                super::validate_containment_startup(&containment_with_wsl_agentdesktop(path), true),
+                Ok(()),
+                "{path:?}"
+            );
+        }
     }
 }

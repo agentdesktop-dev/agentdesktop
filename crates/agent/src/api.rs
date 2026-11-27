@@ -826,6 +826,9 @@ pub(crate) fn program_uses_subscription(config: &DaemonConfig, client_id: &str) 
 }
 
 #[cfg(test)]
+mod wsl_info_tests;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
 

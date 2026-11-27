@@ -189,6 +189,94 @@ pub struct ContainmentInfo {
     /// daemon.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub programs: BTreeMap<String, ProgramPosture>,
+    /// What the violation scan found in each WSL 2 distro the Windows
+    /// daemon scans, keyed by distro name. Absent until a scan ran, so
+    /// also absent without `daemon.containment.wsl`. A distro that has
+    /// stopped keeps its last result and time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wsl_distros: BTreeMap<String, WslDistroPosture>,
+}
+
+/// The scan result of one WSL 2 distro, serialized camelCase.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslDistroPosture {
+    pub wsl_version: u32,
+    /// When the result was taken.
+    pub scanned_at_unix_seconds: u64,
+    pub scanner: WslScannerState,
+    /// Why the scanner gave no answer, when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The version of the agentdesktop in the distro that answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentdesktop_version: Option<String>,
+    /// Keyed like `ContainmentInfo.programs`.
+    #[serde(default)]
+    pub programs: BTreeMap<String, WslProgramPosture>,
+}
+
+/// What came of the last call to the scanner in a distro.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WslScannerState {
+    Ok,
+    /// The distro has no scanner at the configured path.
+    Missing,
+    /// The call failed or its answer could not be read.
+    Failed,
+    /// The call did not end in time and was killed.
+    Timeout,
+    /// The scanner speaks a version this daemon does not know, or does not
+    /// know the subcommand.
+    TooOld,
+}
+
+/// Posture of one wrap-mode program in one distro.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslProgramPosture {
+    /// Whether any path is watched for the program.
+    pub watched: bool,
+    #[serde(default)]
+    pub paths: Vec<WslPathPosture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_names_executable: Option<bool>,
+    /// Distinct `(pid, startTicks)` runs of a watched path outside a box
+    /// seen in this distro since daemon start.
+    pub violations: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_violation_unix_seconds: Option<u64>,
+}
+
+/// A watched path and where the daemon got it from.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WslPathPosture {
+    pub path: String,
+    pub source: WslPathSource,
+    /// The state of the path in the distro; absent until a posture scan
+    /// answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_owned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_writable: Option<bool>,
+}
+
+/// Where a watched path comes from.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WslPathSource {
+    /// `containment.programs.<p>.linuxExecutable`.
+    Policy,
+    /// The `--executable` of the program's WSL launcher in the distro.
+    Launcher,
+    /// The executable a launch in the distro used.
+    Launch,
 }
 
 /// Posture of one wrap-mode program, serialized camelCase: `mode`,
@@ -379,6 +467,9 @@ impl std::fmt::Debug for WslLaunchGrant {
 pub struct WslLaunchStarted {
     /// The workspace directory inside the distro.
     pub cwd: PathBuf,
+    /// The program executable the launch ran, as the helper resolved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_settings_source: Option<ManagedSettingsSource>,
     #[serde(default)]
@@ -739,6 +830,7 @@ mod tests {
             managed_mcp_locked: false,
             managed_settings_error: None,
             programs: BTreeMap::new(),
+            wsl_distros: BTreeMap::new(),
         };
         assert_eq!(
             serde_json::to_value(&available).unwrap(),
@@ -982,6 +1074,7 @@ mod tests {
             managed_mcp_locked: true,
             managed_settings_error: Some("cannot read file".into()),
             programs: BTreeMap::new(),
+            wsl_distros: BTreeMap::new(),
         };
         let json = serde_json::to_value(&info_with_fields).unwrap();
         assert_eq!(json["managedSettingsSource"], "hklm");
@@ -1002,6 +1095,7 @@ mod tests {
             managed_mcp_locked: false,
             managed_settings_error: None,
             programs: BTreeMap::new(),
+            wsl_distros: BTreeMap::new(),
         };
         let json = serde_json::to_value(&info_without_fields).unwrap();
         assert_eq!(json["managedSettingsSource"], serde_json::Value::Null);
@@ -1030,6 +1124,7 @@ mod tests {
             managed_mcp_locked: false,
             managed_settings_error: None,
             programs: BTreeMap::new(),
+            wsl_distros: BTreeMap::new(),
         }
     }
 
@@ -1417,6 +1512,7 @@ mod tests {
     fn wsl_launch_started_and_ended_are_camel_case_json() {
         let started = super::WslLaunchStarted {
             cwd: "/home/dev/app".into(),
+            executable: None,
             managed_settings_source: Some(ManagedSettingsSource::File),
             managed_hooks_locked: true,
             managed_mcp_locked: false,
@@ -1488,5 +1584,136 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(older.distro, None);
+    }
+
+    fn wsl_distro_posture() -> super::WslDistroPosture {
+        super::WslDistroPosture {
+            wsl_version: 2,
+            scanned_at_unix_seconds: 1_700_000_000,
+            scanner: super::WslScannerState::Ok,
+            error: None,
+            agentdesktop_version: Some("0.9.0".to_owned()),
+            programs: BTreeMap::from([(
+                "claude-code".to_owned(),
+                super::WslProgramPosture {
+                    watched: true,
+                    paths: vec![
+                        super::WslPathPosture {
+                            path: "/opt/anthropic/claude-code/claude".to_owned(),
+                            source: super::WslPathSource::Policy,
+                            present: Some(true),
+                            root_owned: Some(true),
+                            user_writable: Some(false),
+                        },
+                        super::WslPathPosture {
+                            path: "/home/dev/.local/bin/claude".to_owned(),
+                            source: super::WslPathSource::Launch,
+                            present: None,
+                            root_owned: None,
+                            user_writable: None,
+                        },
+                    ],
+                    launcher_present: Some(true),
+                    launcher_names_executable: Some(false),
+                    violations: 2,
+                    last_violation_unix_seconds: Some(1_700_000_001),
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn wsl_distros_serialize_camel_case_with_the_frozen_field_names() {
+        let mut info = containment_info_without_programs();
+        info.wsl_distros
+            .insert("Ubuntu-24.04".to_owned(), wsl_distro_posture());
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(
+            json["wslDistros"]["Ubuntu-24.04"],
+            serde_json::json!({
+                "wslVersion": 2,
+                "scannedAtUnixSeconds": 1_700_000_000u64,
+                "scanner": "ok",
+                "agentdesktopVersion": "0.9.0",
+                "programs": {
+                    "claude-code": {
+                        "watched": true,
+                        "paths": [
+                            {
+                                "path": "/opt/anthropic/claude-code/claude",
+                                "source": "policy",
+                                "present": true,
+                                "rootOwned": true,
+                                "userWritable": false,
+                            },
+                            {"path": "/home/dev/.local/bin/claude", "source": "launch"},
+                        ],
+                        "launcherPresent": true,
+                        "launcherNamesExecutable": false,
+                        "violations": 2,
+                        "lastViolationUnixSeconds": 1_700_000_001u64,
+                    }
+                },
+            })
+        );
+        let again: ContainmentInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(again, info);
+    }
+
+    #[test]
+    fn containment_info_omits_wsl_distros_when_empty_and_reads_an_older_answer() {
+        let json = serde_json::to_value(containment_info_without_programs()).unwrap();
+        assert!(
+            !json.as_object().unwrap().contains_key("wslDistros"),
+            "{json}"
+        );
+        let older: ContainmentInfo = serde_json::from_value(serde_json::json!({
+            "executor": "x", "engine": "mxc", "available": true,
+        }))
+        .unwrap();
+        assert!(older.wsl_distros.is_empty());
+    }
+
+    #[test]
+    fn every_scanner_state_has_its_camel_case_name() {
+        for (state, name) in [
+            (super::WslScannerState::Ok, "ok"),
+            (super::WslScannerState::Missing, "missing"),
+            (super::WslScannerState::Failed, "failed"),
+            (super::WslScannerState::Timeout, "timeout"),
+            (super::WslScannerState::TooOld, "tooOld"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<super::WslScannerState>(serde_json::json!(name)).unwrap(),
+                state
+            );
+        }
+    }
+
+    #[test]
+    fn a_wsl_launch_started_report_carries_the_executable_only_when_there_is_one() {
+        let json = serde_json::json!({"cwd": "/home/dev/app"});
+        let without: super::WslLaunchStarted = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(without.executable, None);
+        assert!(
+            serde_json::to_value(&without)
+                .unwrap()
+                .get("executable")
+                .is_none()
+        );
+        let with: super::WslLaunchStarted = serde_json::from_value(serde_json::json!({
+            "cwd": "/home/dev/app",
+            "executable": "/opt/anthropic/claude-code/claude",
+        }))
+        .unwrap();
+        assert_eq!(
+            with.executable.as_deref(),
+            Some("/opt/anthropic/claude-code/claude")
+        );
+        assert_eq!(
+            serde_json::to_value(&with).unwrap()["executable"],
+            "/opt/anthropic/claude-code/claude"
+        );
     }
 }

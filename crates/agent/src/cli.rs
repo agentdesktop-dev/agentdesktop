@@ -104,6 +104,11 @@ pub enum ClientCommand {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Internal: the violation scan a WSL distro runs for the Windows
+    /// daemon. Reads one JSON line on standard input and writes one on
+    /// standard output.
+    #[command(hide = true)]
+    WslScan,
     /// Internal: attach the box to a client's console and run the executor.
     #[command(hide = true)]
     ConsoleAttach {
@@ -417,6 +422,15 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
         ClientCommand::WslRun { .. } => {
             eprintln!(
                 "agentdesktop: wsl-run is the Linux build's command, for use inside a WSL distro"
+            );
+            std::process::exit(1);
+        }
+        #[cfg(target_os = "linux")]
+        ClientCommand::WslScan => std::process::exit(crate::launch::wsl_scanner::run_stdio()),
+        #[cfg(not(target_os = "linux"))]
+        ClientCommand::WslScan => {
+            eprintln!(
+                "agentdesktop: wsl-scan is the Linux build's command, for use inside a WSL distro"
             );
             std::process::exit(1);
         }
@@ -1548,5 +1562,27 @@ mod wsl_client_tests {
         assert_eq!(windows_socket.as_deref(), Some(r"\\.\pipe\other"));
         assert_eq!(program, "claude");
         assert_eq!(args, ["-p", "hi"]);
+    }
+
+    #[test]
+    fn wsl_scan_takes_no_arguments_and_is_hidden() {
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            command: super::ClientCommand,
+        }
+        let parsed = <TestCli as clap::Parser>::try_parse_from(["agentdesktop", "wsl-scan"])
+            .map(|cli| cli.command);
+        assert!(matches!(parsed, Ok(super::ClientCommand::WslScan)));
+        assert!(
+            <TestCli as clap::Parser>::try_parse_from(["agentdesktop", "wsl-scan", "extra"])
+                .is_err()
+        );
+        let command = <TestCli as clap::CommandFactory>::command();
+        let scan = command
+            .get_subcommands()
+            .find(|command| command.get_name() == "wsl-scan")
+            .expect("the subcommand exists");
+        assert!(scan.is_hide_set());
     }
 }
