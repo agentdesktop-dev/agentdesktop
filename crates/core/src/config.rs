@@ -165,8 +165,8 @@ pub struct LlmProxyStartupConfig {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContainmentStartupConfig {
-    /// Windows only. Absolute path to MXC `wxc-exec.exe`; no default. Read at
-    /// startup only (restart the daemon after changing it). Requires user
+    /// Absolute path to the MXC executor of this system (`wxc-exec.exe` on
+    /// Windows, `lxc-exec` on Linux); no default. Read at startup only (restart the daemon after changing it). Requires user
     /// mode; ignored with `--once` and `--dry-run`.
     pub executor: PathBuf,
     /// Outbound network for the sandboxed program: `deny` (default), `gateway` or `allow`. With `deny` the box reaches only loopback and configured egress routes. With `gateway` its outbound requests go through the agentgateway egress listener named in `egressProxy`, which decides and logs them; not available on Windows yet. Read at startup only (restart the daemon after changing it); ignored with `--once` and `--dry-run`.

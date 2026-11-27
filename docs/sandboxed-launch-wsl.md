@@ -36,6 +36,12 @@ launcher `claude` -> helper                  agentdesktop daemon (user mode)
    helper stops the box. If the helper or the client dies, the daemon ends the
    launch and revokes its session.
 
+A launch in a distro ends with its session. When the session is revoked, or
+expires after its idle time without a request (8 hours by default), the
+daemon ends the launch and the helper stops the box. A signal to the helper
+(the terminal closing, `kill`) asks the program to end and stops the box 5
+seconds later.
+
 Resizing the terminal window reaches the program: the helper watches the size
 of its terminal and signals the box's processes. Ctrl+C in a full-screen
 session is a key press for the program, as without a box; in a line-mode run
@@ -80,7 +86,9 @@ In each distro:
   `scripts/linux-package/build-package.sh --windows-client-path
   "/mnt/c/Program Files/agentdesktop/agentdesktop.exe" --agentdesktop-path
   /usr/bin/agentdesktop ...`; the templates for the other two programs are
-  `opencode-wsl.tmpl` and `copilot-wsl.tmpl`.
+  `opencode-wsl.tmpl` and `copilot-wsl.tmpl`. The launchers reach the daemon
+  on its default endpoint; for a daemon that listens elsewhere, the helper
+  takes `--windows-socket <endpoint>` next to `--windows-client`.
 - The harness itself, installed in the distro.
 
 ## What is not provided in this version

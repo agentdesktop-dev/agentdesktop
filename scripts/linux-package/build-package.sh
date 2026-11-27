@@ -108,8 +108,11 @@ if [ -n "$windows_client_path" ]; then
     [ "$(printf '%s' "$windows_client_path" | wc -l)" -ne 0 ]; then
     fail "--windows-client-path must not contain \" \$ \` \\ | & or a newline: '$windows_client_path'"
   fi
-  case $windows_client_path in
-    *.exe | *.EXE) ;;
+  if [ "$(printf '%s' "$windows_client_path" | tr -d '\r')" != "$windows_client_path" ]; then
+    fail "--windows-client-path must not contain a carriage return"
+  fi
+  case $(printf '%s' "$windows_client_path" | tr 'A-Z' 'a-z') in
+    *.exe) ;;
     *) fail "--windows-client-path must end in .exe: '$windows_client_path'" ;;
   esac
 fi

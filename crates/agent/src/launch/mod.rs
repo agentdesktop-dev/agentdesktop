@@ -1509,7 +1509,6 @@ pub struct LaunchState {
     /// Contained launches in WSL distros: set by the Windows daemon when
     /// `daemon.containment.wsl` is present, `None` everywhere else (the WSL
     /// routes then answer 404).
-    #[allow(dead_code)]
     pub(crate) wsl: Option<WslState>,
 }
 
@@ -1527,12 +1526,10 @@ pub(crate) struct WslState {
 /// Opens a handle to a client process by pid; the handle is kept for the
 /// whole launch so the pid cannot be reused. `Err` for a process that is not
 /// the daemon user's.
-#[allow(dead_code)]
 pub(crate) trait ClientProcesses: Send + Sync {
     fn open(&self, pid: u32) -> Result<Arc<dyn ClientProcess>, String>;
 }
 
-#[allow(dead_code)]
 pub(crate) trait ClientProcess: Send + Sync {
     fn pid(&self) -> u32;
     fn alive(&self) -> bool;
@@ -1541,7 +1538,6 @@ pub(crate) trait ClientProcess: Send + Sync {
 }
 
 /// One launch in a WSL distro, as the daemon tracks it.
-#[allow(dead_code)]
 pub(crate) struct WslLaunch {
     /// The client process that holds the launch; reports are accepted from
     /// this pid only.
@@ -1667,8 +1663,19 @@ impl LaunchChild for RemoteChild {
         0
     }
 
+    /// Ends a launch that has not reported its end by ending its client,
+    /// which stops the box. After the report the client is on its way out
+    /// and is left to finish.
     fn kill(&mut self) -> io::Result<()> {
-        self.client.kill();
+        let reported = self
+            .state
+            .reported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !reported {
+            self.client.kill();
+        }
         Ok(())
     }
 }
@@ -1717,23 +1724,7 @@ async fn wsl_launch(
             "WSL launches are not configured (daemon.containment.wsl)".to_owned(),
         ));
     };
-    match state.availability.as_ref() {
-        Some(info) if info.available => {}
-        Some(info) => {
-            return Err((
-                StatusCode::CONFLICT,
-                info.error
-                    .clone()
-                    .unwrap_or_else(|| "containment is unavailable".to_owned()),
-            ));
-        }
-        None => {
-            return Err((
-                StatusCode::CONFLICT,
-                "containment is not configured (daemon.containment.executor)".to_owned(),
-            ));
-        }
-    }
+    available_executor(&state)?;
     let Some(profile) = profile::program_profile(&request.program) else {
         return Err(bad_request(unknown_program()));
     };
@@ -1751,13 +1742,7 @@ async fn wsl_launch(
         .clients
         .open(client_pid)
         .map_err(|message| (StatusCode::FORBIDDEN, message))?;
-    let effective =
-        api::load_effective_config(&state.app.config, &state.app.state_dir).map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("read applied configuration: {error:#}"),
-            )
-        })?;
+    let effective = applied_config(&state)?;
     let linux_executable = effective
         .containment
         .as_ref()
@@ -1791,16 +1776,7 @@ async fn wsl_launch(
         "copilot" => Some(copilot_wire_model(&effective).map_err(conflict)?),
         _ => None,
     };
-    if state.proxy_address.is_none() {
-        return Err(conflict(
-            "the local LLM proxy is not running (daemon.llmProxy.listen)".to_owned(),
-        ));
-    }
-    if state.sessions.len(state.host.now()) >= crate::llm_proxy::sessions::MAX_SESSIONS {
-        return Err(too_many_sessions());
-    }
-    state.session_policy.check(profile.program).await?;
-    let _credential = state.credentials.credential(profile.program, true).await?;
+    admit_session(&state, profile).await?;
 
     // In a task of its own: a caller that disconnects now must not leave a
     // registered session and an open listener that nothing watches.
@@ -2049,6 +2025,58 @@ async fn launches(State(state): State<LaunchState>) -> Json<Vec<Launch>> {
 
 type LaunchError = (StatusCode, String);
 
+/// The executor of an available containment, or the refusal every launch
+/// route answers with.
+fn available_executor(state: &LaunchState) -> Result<PathBuf, LaunchError> {
+    match state.availability.as_ref() {
+        Some(info) if info.available => Ok(PathBuf::from(&info.executor)),
+        Some(info) => Err((
+            StatusCode::CONFLICT,
+            info.error
+                .clone()
+                .unwrap_or_else(|| "containment is unavailable".to_owned()),
+        )),
+        None => Err((
+            StatusCode::CONFLICT,
+            "containment is not configured (daemon.containment.executor)".to_owned(),
+        )),
+    }
+}
+
+fn applied_config(
+    state: &LaunchState,
+) -> Result<agentdesktop_core::config::DaemonConfig, LaunchError> {
+    api::load_effective_config(&state.app.config, &state.app.state_dir).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("read applied configuration: {error:#}"),
+        )
+    })
+}
+
+/// The last checks before a launch gets a session: the relay runs, the
+/// registry has room, the session policy admits the program and its gateway
+/// credential is at hand. Returns the relay's address.
+async fn admit_session(
+    state: &LaunchState,
+    profile: &'static profile::ProgramProfile,
+) -> Result<std::net::SocketAddr, LaunchError> {
+    let Some(proxy_address) = state.proxy_address else {
+        return Err((
+            StatusCode::CONFLICT,
+            "the local LLM proxy is not running (daemon.llmProxy.listen)".to_owned(),
+        ));
+    };
+    // Refuse a full registry before any interactive sign-in starts; the
+    // register call stays the authoritative check.
+    if state.sessions.len(state.host.now()) >= crate::llm_proxy::sessions::MAX_SESSIONS {
+        return Err(too_many_sessions());
+    }
+    state.session_policy.check(profile.program).await?;
+    let _credential = state.credentials.credential(profile.program, true).await?;
+    Ok(proxy_address)
+}
+
 fn bad_request(message: String) -> LaunchError {
     (StatusCode::BAD_REQUEST, message)
 }
@@ -2057,23 +2085,7 @@ async fn launch(
     State(state): State<LaunchState>,
     Json(request): Json<LaunchRequest>,
 ) -> Result<(StatusCode, Json<Launch>), LaunchError> {
-    let executor = match state.availability.as_ref() {
-        Some(info) if info.available => PathBuf::from(&info.executor),
-        Some(info) => {
-            return Err((
-                StatusCode::CONFLICT,
-                info.error
-                    .clone()
-                    .unwrap_or_else(|| "containment is unavailable".to_owned()),
-            ));
-        }
-        None => {
-            return Err((
-                StatusCode::CONFLICT,
-                "containment is not configured (daemon.containment.executor)".to_owned(),
-            ));
-        }
-    };
+    let executor = available_executor(&state)?;
     let Some(profile) = profile::program_profile(&request.program) else {
         return Err(bad_request(unknown_program()));
     };
@@ -2095,13 +2107,7 @@ async fn launch(
     // The applied configuration is read BEFORE resolving: wrap mode
     // resolves the configured executable, so a config read failure (500)
     // precedes a native not-found (400).
-    let effective =
-        api::load_effective_config(&state.app.config, &state.app.state_dir).map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("read applied configuration: {error:#}"),
-            )
-        })?;
+    let effective = applied_config(&state)?;
     // In wrap mode only `containment.programs.<p>.executable` is resolved;
     // `~\.local\bin` and PATH are not searched. Native mode (the
     // explicit per-program opt-out, or no policy entry) keeps the native
@@ -2159,19 +2165,7 @@ async fn launch(
     let conflict = |message: String| (StatusCode::CONFLICT, message);
     (profile.preconditions)(&effective, state.egress).map_err(conflict)?;
     let model = program_launch_checks(profile, effective, &host, &executable).await?;
-    let Some(proxy_address) = state.proxy_address else {
-        return Err((
-            StatusCode::CONFLICT,
-            "the local LLM proxy is not running (daemon.llmProxy.listen)".to_owned(),
-        ));
-    };
-    // Refuse a full registry before any interactive sign-in starts; the
-    // register call below stays the authoritative check.
-    if state.sessions.len(state.host.now()) >= crate::llm_proxy::sessions::MAX_SESSIONS {
-        return Err(too_many_sessions());
-    }
-    state.session_policy.check(profile.program).await?;
-    let _credential = state.credentials.credential(profile.program, true).await?;
+    let proxy_address = admit_session(&state, profile).await?;
 
     // From here on the work runs in its own task: a client that disconnects
     // during the early-exit watch must not leave a running box unregistered,

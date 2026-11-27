@@ -717,3 +717,20 @@ fn the_box_environment_has_home_set_to_the_daemon_home_when_daemon_env_has_no_ho
         request.process.env
     );
 }
+
+#[test]
+fn ending_a_launch_kills_its_client_only_before_the_end_was_reported() {
+    let pending = Arc::new(tests::FakeClientProcess::new(4100));
+    let (mut child, _handle) = remote_child(pending.clone());
+    child.kill().unwrap();
+    assert_eq!(pending.kills(), 1);
+
+    // After the report the client is finishing: with or without a code.
+    for exit in [Some(0), None] {
+        let reported = Arc::new(tests::FakeClientProcess::new(4101));
+        let (mut child, handle) = remote_child(reported.clone());
+        handle.ended(exit);
+        child.kill().unwrap();
+        assert_eq!(reported.kills(), 0, "{exit:?}");
+    }
+}

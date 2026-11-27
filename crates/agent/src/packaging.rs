@@ -6,6 +6,11 @@
 //! (`scripts/windows-package/build-package.ps1`, which performs the
 //! identical substitution and validation — its parity is a lab item), so the
 //! module is compiled for tests only.
+//!
+//! The Linux launchers, among them the ones for WSL distros, have the same
+//! arrangement: templates under `scripts/linux-package/templates/`, rendered
+//! in production by `scripts/linux-package/build-package.sh` and here by
+//! [`render_linux`].
 
 /// Values substituted into a packaging template. The only placeholder across
 /// every template is the `agentdesktop` install path.

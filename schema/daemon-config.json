@@ -344,7 +344,7 @@
           "$ref": "#/$defs/ContainmentEngine"
         },
         "executor": {
-          "description": "Windows only. Absolute path to MXC `wxc-exec.exe`; no default. Read at\nstartup only (restart the daemon after changing it). Requires user\nmode; ignored with `--once` and `--dry-run`.",
+          "description": "Absolute path to the MXC executor of this system (`wxc-exec.exe` on\nWindows, `lxc-exec` on Linux); no default. Read at startup only (restart the daemon after changing it). Requires user\nmode; ignored with `--once` and `--dry-run`.",
           "type": "string"
         },
         "git": {

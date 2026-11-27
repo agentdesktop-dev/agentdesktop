@@ -78,7 +78,9 @@ pub enum ClientCommand {
         /// The Windows agentdesktop client as the distro sees it.
         #[arg(long)]
         windows_client: PathBuf,
-        /// The Windows daemon's endpoint, when it is not the default.
+        /// The Windows daemon's endpoint (passed to the Windows client as
+        /// `--socket`), for a daemon that does not listen on the default
+        /// one. The packaged launchers do not set it.
         #[arg(long)]
         windows_socket: Option<String>,
         program: String,
@@ -575,25 +577,53 @@ async fn wsl_launch_client(socket: &Path, distro: String, program: String) -> i3
             }
         }
     });
-    let forward = async {
-        while let Some(line) = reports.recv().await {
-            let Ok(report) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if let Some(started) = report.get("started") {
-                let _ = client::post_json(socket, &format!("{base}/started"), started).await;
-            }
-            if let Some(ended) = report.get("ended") {
-                let _ = client::post_json(socket, &format!("{base}/ended"), ended).await;
-                return true;
-            }
+    let post = |route: &'static str, body: serde_json::Value| {
+        let path = format!("{base}/{route}");
+        async move {
+            client::post_json(socket, &path, &body)
+                .await
+                .map_err(|error| format!("{error:#}"))
         }
-        false
     };
     tokio::select! {
-        ended = forward => if ended { 0 } else { 3 },
+        code = forward_wsl_reports(&mut reports, post, WSL_REPORT_TIMEOUT) => code,
         _ = wait => 3,
     }
+}
+
+/// How long one report to the daemon may take.
+const WSL_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Forwards the helper's report lines with `post(route, body)`, each within
+/// `limit`. Returns 0 once `ended` reached the daemon; 3 when it did not, or
+/// when the lines end without one. A `started` that does not arrive is not
+/// fatal: the launch runs, and its end is still reported.
+async fn forward_wsl_reports<F, Fut>(
+    reports: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    post: F,
+    limit: Duration,
+) -> i32
+where
+    F: Fn(&'static str, serde_json::Value) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    while let Some(line) = reports.recv().await {
+        let Ok(report) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if let Some(started) = report.get("started") {
+            let _ = tokio::time::timeout(limit, post("started", started.clone())).await;
+        }
+        if let Some(ended) = report.get("ended") {
+            let delivered = tokio::time::timeout(limit, post("ended", ended.clone())).await;
+            return if matches!(delivered, Ok(Ok(()))) {
+                0
+            } else {
+                3
+            };
+        }
+    }
+    3
 }
 
 /// Poll cadence of `agentdesktop run --wait`.
@@ -1356,5 +1386,126 @@ mod session_cli_tests {
             session_error_message(&error),
             "this daemon has no session API (upgrade agentdesktop)"
         );
+    }
+}
+
+#[cfg(test)]
+mod wsl_client_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::forward_wsl_reports;
+
+    type Posts = Arc<Mutex<Vec<(&'static str, serde_json::Value)>>>;
+
+    /// Feeds `lines` and closes the input; `fail` names a route whose post
+    /// is refused, `hang` one whose post never answers.
+    async fn forward(lines: &[&str], fail: Option<&str>, hang: Option<&str>) -> (i32, Posts) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        for line in lines {
+            tx.send((*line).to_owned()).unwrap();
+        }
+        drop(tx);
+        let posts = Posts::default();
+        let record = posts.clone();
+        let fail = fail.map(str::to_owned);
+        let hang = hang.map(str::to_owned);
+        let post = move |route: &'static str, body: serde_json::Value| {
+            let record = record.clone();
+            let fail = fail.clone();
+            let hang = hang.clone();
+            async move {
+                if hang.as_deref() == Some(route) {
+                    std::future::pending::<()>().await;
+                }
+                record.lock().unwrap().push((route, body));
+                if fail.as_deref() == Some(route) {
+                    return Err("daemon returned 404".to_owned());
+                }
+                Ok(())
+            }
+        };
+        let code = forward_wsl_reports(&mut rx, post, Duration::from_millis(100)).await;
+        (code, posts)
+    }
+
+    #[test]
+    fn wsl_run_takes_the_client_an_optional_endpoint_and_the_program_arguments() {
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            command: super::ClientCommand,
+        }
+        let parsed = <TestCli as clap::Parser>::try_parse_from([
+            "agentdesktop",
+            "wsl-run",
+            "--windows-client",
+            "/mnt/c/Program Files/Agent Desktop/agentdesktop.exe",
+            "--windows-socket",
+            r"\\.\pipe\other",
+            "claude",
+            "--",
+            "-p",
+            "hi",
+        ])
+        .map(|cli| cli.command);
+        let Ok(super::ClientCommand::WslRun {
+            windows_socket,
+            program,
+            args,
+            ..
+        }) = parsed
+        else {
+            panic!("wsl-run did not parse");
+        };
+        assert_eq!(windows_socket.as_deref(), Some(r"\\.\pipe\other"));
+        assert_eq!(program, "claude");
+        assert_eq!(args, ["-p", "hi"]);
+    }
+
+    const STARTED: &str = r#"{"started":{"cwd":"/home/dev/ws"}}"#;
+    const ENDED: &str = r#"{"ended":{"exitCode":7,"integrityDrift":false}}"#;
+
+    #[tokio::test]
+    async fn started_and_ended_are_forwarded_in_order_and_end_with_0() {
+        let (code, posts) = forward(&["not json", STARTED, ENDED, STARTED], None, None).await;
+        assert_eq!(code, 0);
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert_eq!(posts[0].0, "started");
+        assert_eq!(posts[0].1["cwd"], "/home/dev/ws");
+        assert_eq!(posts[1].0, "ended");
+        assert_eq!(posts[1].1["exitCode"], 7);
+    }
+
+    #[tokio::test]
+    async fn input_that_ends_without_an_end_report_is_3() {
+        let (code, posts) = forward(&[STARTED], None, None).await;
+        assert_eq!(code, 3);
+        assert_eq!(posts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_end_report_the_daemon_refuses_is_3() {
+        assert_eq!(forward(&[STARTED, ENDED], Some("ended"), None).await.0, 3);
+    }
+
+    #[tokio::test]
+    async fn an_end_report_that_gets_no_answer_is_3_after_the_limit() {
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            forward(&[ENDED], None, Some("ended")),
+        )
+        .await
+        .expect("the report was not bounded");
+        assert_eq!(code.0, 3);
+    }
+
+    #[tokio::test]
+    async fn a_start_report_that_fails_or_hangs_does_not_stop_the_end_report() {
+        assert_eq!(forward(&[STARTED, ENDED], Some("started"), None).await.0, 0);
+        let (code, posts) = forward(&[STARTED, ENDED], None, Some("started")).await;
+        assert_eq!(code, 0);
+        assert_eq!(posts.lock().unwrap().len(), 1);
     }
 }

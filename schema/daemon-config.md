@@ -48,7 +48,7 @@
 |`daemon.containment.egressUpstream.authentication.type`|enum|Possible values: `oidc`.|
 |`daemon.containment.egressUpstream.url`|string|HTTPS URL of the egress endpoint; must include a host and no<br>credentials, query or fragment.|
 |`daemon.containment.engine`|enum|Sandbox engine: `mxc` (default, the only engine). Read at startup only<br>(restart the daemon after changing it); ignored with `--once` and `--dry-run`.<br>Possible values: `mxc`.|
-|`daemon.containment.executor`|string|Windows only. Absolute path to MXC `wxc-exec.exe`; no default. Read at<br>startup only (restart the daemon after changing it). Requires user<br>mode; ignored with `--once` and `--dry-run`.|
+|`daemon.containment.executor`|string|Absolute path to the MXC executor of this system (`wxc-exec.exe` on<br>Windows, `lxc-exec` on Linux); no default. Read at startup only (restart the daemon after changing it). Requires user<br>mode; ignored with `--once` and `--dry-run`.|
 |`daemon.containment.git`|object|Git over the relay: the remotes the box may fetch from and push to, and<br>the static credentials the relay attaches host-side. Absent = no git<br>egress. Read at startup only.|
 |`daemon.containment.git.allow`|[]string|List of HTTPS URL prefixes the box may fetch from.|
 |`daemon.containment.git.credentials`|[]object|Static git credentials for allowed hosts.|

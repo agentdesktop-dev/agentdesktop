@@ -1,5 +1,7 @@
-//! The box-side helper of a contained launch in a WSL distro: the pure parts
-//! (the grant line from the Windows client and the Windows-drive checks).
+//! The box-side helper of a contained launch in a WSL distro: it reads the
+//! grant from the Windows client, checks that nothing it uses lies on a
+//! Windows drive, builds the box with the launch steps of a Linux daemon,
+//! runs it on the caller's terminal and reports its start and end.
 
 use std::path::{Path, PathBuf};
 
@@ -17,8 +19,20 @@ pub(crate) fn parse_grant_line(line: &str) -> Result<WslLaunchGrant, String> {
             .unwrap_or("the Windows agentdesktop daemon refused the launch")
             .to_owned());
     }
-    serde_json::from_value(value)
-        .map_err(|_| "the Windows agentdesktop client did not answer with a launch".to_owned())
+    let grant: WslLaunchGrant = serde_json::from_value(value)
+        .map_err(|_| "the Windows agentdesktop client did not answer with a launch".to_owned())?;
+    // The id names the launch directory: only the form the daemon generates.
+    if !launch_id_ok(&grant.launch_id) {
+        return Err(
+            "the Windows agentdesktop client answered with a malformed launch id".to_owned(),
+        );
+    }
+    Ok(grant)
+}
+
+/// A launch id as the daemon generates it: 16 lowercase hex digits.
+fn launch_id_ok(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The mount point and filesystem type of each line of a mountinfo text.
@@ -62,7 +76,7 @@ fn unescape_mount_point(text: &str) -> String {
 
 /// Whether `path` lies on a Windows drive mount: the longest mount point in
 /// `mountinfo` (the text of `/proc/self/mountinfo`) that is a prefix of
-/// `path`, by path components, has filesystem type `9p` or `drvfs`.
+/// `path`, by path components, has filesystem type `9p`, `drvfs` or `virtiofs`.
 pub(crate) fn on_windows_drive(mountinfo: &str, path: &Path) -> bool {
     mounts(mountinfo)
         .into_iter()
@@ -70,7 +84,7 @@ pub(crate) fn on_windows_drive(mountinfo: &str, path: &Path) -> bool {
         // A later line for the same mount point is mounted over the earlier.
         .enumerate()
         .max_by_key(|(order, (mount_point, _))| (mount_point.components().count(), *order))
-        .is_some_and(|(_, (_, fs_type))| matches!(fs_type, "9p" | "drvfs"))
+        .is_some_and(|(_, (_, fs_type))| matches!(fs_type, "9p" | "drvfs" | "virtiofs"))
 }
 
 /// `dirs` without the entries that lie on a Windows drive mount, in order.
@@ -110,11 +124,22 @@ impl HelperEnv {
             distro: std::env::var("WSL_DISTRO_NAME")
                 .ok()
                 .filter(|name| !name.is_empty()),
-            in_box: std::env::var_os("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST").is_some(),
+            // Each program's box carries one of these.
+            in_box: [
+                "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+                "OPENCODE_CONFIG_CONTENT",
+                "COPILOT_PROVIDER_HEADERS",
+            ]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
             cwd: std::env::current_dir()
                 .map_err(|error| format!("read the current directory: {error}"))?,
             state_dir: state_base.join("agentdesktop"),
-            mountinfo: std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+            // Without the mount table a Windows drive cannot be told apart.
+            mountinfo: std::fs::read_to_string("/proc/self/mountinfo")
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+                .ok_or("cannot read /proc/self/mountinfo")?,
             path_dirs: std::env::var_os("PATH")
                 .map(|path| std::env::split_paths(&path).collect())
                 .unwrap_or_default(),
@@ -127,6 +152,34 @@ impl HelperEnv {
 /// launch.
 #[cfg(target_os = "linux")]
 pub(crate) const DAEMON_GONE_EXIT: i32 = 3;
+
+/// How long the Windows client gets to pass on the last report and exit.
+#[cfg(target_os = "linux")]
+const CLIENT_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the box gets to end after SIGTERM before it is killed.
+#[cfg(target_os = "linux")]
+const BOX_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Waits for the Windows client to exit, at most `limit`; then ends it. The
+/// user's command returns whether or not the client does.
+#[cfg(target_os = "linux")]
+fn finish_client(client: &mut std::process::Child, limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match client.try_wait() {
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = client.kill();
+                let _ = client.wait();
+                return;
+            }
+            _ => return,
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 const WINDOWS_DRIVE_REFUSAL: &str =
@@ -231,6 +284,20 @@ async fn run_launch(
     if on_windows_drive(&env.mountinfo, &env.cwd) {
         return Err(WINDOWS_DRIVE_REFUSAL.to_owned());
     }
+    // The program's settings and the launch state live under the home.
+    if on_windows_drive(&env.mountinfo, &env.home) {
+        return Err(
+            "home directory on a Windows drive is not supported for WSL launches".to_owned(),
+        );
+    }
+    // Before anything is started: a signal from here on ends the launch in
+    // order instead of ending this process.
+    let signal =
+        |kind| tokio::signal::unix::signal(kind).map_err(|error| format!("watch signals: {error}"));
+    let mut interrupt = signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminate = signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hangup = signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut quit = signal(tokio::signal::unix::SignalKind::quit())?;
     let launches = env.state_dir.join("wsl-launches");
     crate::secure_fs::ensure_private_dir(&launches)
         .map_err(|error| format!("prepare {}: {error:#}", launches.display()))?;
@@ -266,7 +333,7 @@ async fn run_launch(
     let grant = match grant {
         Ok(grant) => grant,
         Err(message) => {
-            let _ = client.wait();
+            finish_client(&mut client, CLIENT_EXIT_WAIT);
             return Err(message);
         }
     };
@@ -298,7 +365,7 @@ async fn run_launch(
                 serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
             );
             drop(to_client);
-            let _ = client.wait();
+            finish_client(&mut client, CLIENT_EXIT_WAIT);
             return Err(message);
         }
     };
@@ -339,7 +406,7 @@ async fn run_launch(
                 serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
             );
             drop(to_client);
-            let _ = client.wait();
+            finish_client(&mut client, CLIENT_EXIT_WAIT);
             return Err(message);
         }
     };
@@ -360,33 +427,46 @@ async fn run_launch(
     std::thread::spawn(move || {
         let _ = exit_tx.send(child.wait().ok().and_then(|status| status.code()));
     });
-    let signal =
-        |kind| tokio::signal::unix::signal(kind).map_err(|error| format!("watch signals: {error}"));
-    let mut interrupt = signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut hangup = signal(tokio::signal::unix::SignalKind::hangup())?;
-    let mut quit = signal(tokio::signal::unix::SignalKind::quit())?;
     let mut integrity_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         std::time::Duration::from_secs(60),
     );
     let mut drift = false;
     let mut daemon_gone = false;
-    let stop_box = || super::console::signal_tree(box_pid, libc::SIGKILL);
+    // A signal asks the box to end and kills it after the grace period; a
+    // launch the daemon no longer holds is killed at once.
+    let mut kill_at: Option<tokio::time::Instant> = None;
     let exit_code = loop {
-        tokio::select! {
+        let grace_over = async {
+            match kill_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let asked = tokio::select! {
             code = exit_rx.recv() => break code.flatten(),
-            _ = interrupt.recv() => stop_box(),
-            _ = terminate.recv() => stop_box(),
-            _ = hangup.recv() => stop_box(),
-            _ = quit.recv() => stop_box(),
+            _ = interrupt.recv() => true,
+            _ = terminate.recv() => true,
+            _ = hangup.recv() => true,
+            _ = quit.recv() => true,
             _ = gone_rx.recv(), if !daemon_gone => {
                 daemon_gone = true;
-                stop_box();
+                super::console::signal_tree(box_pid, libc::SIGKILL);
+                false
+            }
+            () = grace_over => {
+                super::console::signal_tree(box_pid, libc::SIGKILL);
+                kill_at = None;
+                false
             }
             _ = integrity_tick.tick() => {
                 drift |= integrity_check.verify_and_log(&launch_id).await;
+                false
             }
+        };
+        if asked && kill_at.is_none() {
+            super::console::signal_tree(box_pid, libc::SIGTERM);
+            kill_at = Some(tokio::time::Instant::now() + BOX_STOP_GRACE);
         }
     };
     drift |= integrity_check.verify_and_log(&launch_id).await;
@@ -400,8 +480,9 @@ async fn run_launch(
         );
     }
     drop(to_client);
-    let _ = client.wait();
+    finish_client(&mut client, CLIENT_EXIT_WAIT);
     Ok(if daemon_gone {
+        eprintln!("agentdesktop: the Windows agentdesktop daemon ended the launch");
         DAEMON_GONE_EXIT
     } else {
         exit_code.unwrap_or(1)
@@ -608,6 +689,31 @@ mod tests {
         );
         assert_eq!(grant.executor, "/opt/mxc/lxc-exec");
         assert_eq!(grant.program, "claude-code");
+    }
+
+    #[test]
+    fn a_launch_id_that_is_not_the_daemons_form_is_refused() {
+        for id in [
+            "../../home/dev",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "0123456789ABCDEF",
+            "0123456789abcde/",
+            "",
+        ] {
+            let mut grant = grant_json();
+            grant["launchId"] = id.into();
+            let error = parse_grant_line(&grant.to_string()).unwrap_err();
+            assert!(error.contains("launch id"), "{id:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_path_on_a_virtiofs_mount_is_on_a_windows_drive() {
+        let mountinfo =
+            "22 1 8:16 / / rw - ext4 /dev/sdb rw\n40 22 0:38 / /mnt/c rw - virtiofs drvfsa rw\n";
+        assert!(on_windows_drive(mountinfo, Path::new("/mnt/c/app")));
+        assert!(!on_windows_drive(mountinfo, Path::new("/home/dev")));
     }
 
     #[test]
@@ -873,6 +979,41 @@ mod run_tests {
         assert_eq!(code, DAEMON_GONE_EXIT);
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
         assert!(lab.launch_dirs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_home_on_a_windows_drive_is_refused_before_the_client_starts() {
+        let lab = Lab::new("exit 0", "");
+        let mountinfo = format!(
+            "20 1 8:1 / / rw - ext4 /dev/sda rw\n90 20 0:50 / {} rw - 9p drvfs rw\n91 90 8:2 / {} rw - ext4 /dev/sdb rw\n",
+            lab.path("home").display(),
+            lab.path("home/ws").display()
+        );
+        assert_eq!(lab.run(&mountinfo).await, 1);
+        assert!(!lab.path("client-started").exists());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_exit_does_not_hold_the_command() {
+        // The client keeps running after the box ended and ignores its input.
+        let lab = Lab::new("exit 4", "exec sleep 120 < /dev/null");
+        let code = tokio::time::timeout(std::time::Duration::from_secs(30), lab.run(""))
+            .await
+            .expect("the helper waited for the client without a limit");
+        assert_eq!(code, 4);
+        assert!(lab.launch_dirs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_launch_id_builds_and_removes_nothing() {
+        let lab = Lab::new("exit 0", "");
+        std::fs::write(lab.path("home/ws/keep"), b"x").unwrap();
+        lab.script(
+            "client",
+            "echo '{\"launchId\":\"../../home/ws\",\"sessionId\":\"s\",\"pairing\":\"p\",\"relay\":\"127.0.0.1:9\",\"egress\":\"deny\",\"gitAllow\":[],\"executor\":\"/nonexistent\",\"program\":\"claude-code\"}'",
+        );
+        assert_eq!(lab.run("").await, 1);
+        assert!(lab.path("home/ws/keep").exists());
     }
 
     #[tokio::test]
