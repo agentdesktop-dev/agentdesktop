@@ -8294,33 +8294,6 @@ async fn revoking_the_session_ends_a_leg_through_the_listener() {
     .unwrap();
 }
 
-// --- Windows: nothing else takes a launch listener's port.
-
-#[cfg(windows)]
-#[test]
-fn launch_listeners_are_bound_exclusively() {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{
-        SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, getsockopt,
-    };
-    let listener = bind_launch_listener("127.0.0.1:0".parse().unwrap()).unwrap();
-    let mut value: i32 = 0;
-    let mut length = std::mem::size_of::<i32>() as i32;
-    // SAFETY: the socket is open for the call; the buffer is an `i32` and
-    // `length` is its size.
-    let result = unsafe {
-        getsockopt(
-            listener.as_raw_socket() as SOCKET,
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            (&mut value as *mut i32).cast::<u8>(),
-            &mut length,
-        )
-    };
-    assert_eq!(result, 0, "getsockopt failed");
-    assert_eq!(value, 1, "SO_EXCLUSIVEADDRUSE is not set");
-}
-
 // --- The relay entry of a launch served through its channel.
 
 /// The port the helper's forwarder has in the box's view.

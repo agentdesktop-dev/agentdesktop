@@ -290,6 +290,36 @@ pub(crate) fn bind_launch_listener(address: SocketAddr) -> std::io::Result<std::
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::bind_launch_listener;
+
+    /// Nothing else takes a launch listener's port.
+    #[test]
+    fn launch_listeners_are_bound_exclusively() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, getsockopt,
+        };
+        let listener = bind_launch_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut value: i32 = 0;
+        let mut length = std::mem::size_of::<i32>() as i32;
+        // SAFETY: the socket is open for the call; the buffer is an `i32` and
+        // `length` is its size.
+        let result = unsafe {
+            getsockopt(
+                listener.as_raw_socket() as SOCKET,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&mut value as *mut i32).cast::<u8>(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0, "getsockopt failed");
+        assert_eq!(value, 1, "SO_EXCLUSIVEADDRUSE is not set");
+    }
+}
+
 /// The address of the host, as a box on the MXC bubblewrap backend sees it:
 /// the gateway of the box's private network. The engine opens exactly one
 /// port on it, the one named as the box's proxy.
