@@ -89,6 +89,7 @@ In each distro:
   `opencode-wsl.tmpl` and `copilot-wsl.tmpl`. The launchers reach the daemon
   on its default endpoint; for a daemon that listens elsewhere, the helper
   takes `--windows-socket <endpoint>` next to `--windows-client`.
+- The harness itself, installed in the distro.
 
 Which program a launch runs:
 
@@ -106,7 +107,16 @@ A path from 1 or 2 must be a file named like the program and must not be
 under the user's home directory. When the policy wraps the program (a
 `containment.programs` entry in wrap mode, with or without
 `linuxExecutable`), `PATH` is never searched: the launch needs 1 or 2.
-- The harness itself, installed in the distro.
+
+The daemon enforces 1 only as far as the helper follows it: the helper runs as
+the user in the distro, and a path named with `--executable` is whatever the
+caller of the helper names. What the policy does guarantee is on the Windows
+side: no credential in the distro, and nothing through the relay that the
+session does not give.
+
+Update the Linux build in the distro together with the Windows installation.
+A launcher from this version needs a helper that knows `--launcher` and
+`--executable`; an older helper ignores `managedOnly` and searches `PATH`.
 
 ## What is not provided in this version
 

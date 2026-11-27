@@ -542,10 +542,6 @@ async fn run_launch(
     })
 }
 
-/// Builds the launch in the distro: the steps a Linux daemon runs for a
-/// launch, in its order, without the ssh broker. Returns the executor, the
-/// request file, the integrity baseline, the managed-settings state and the
-/// workspace.
 /// The program a launch runs. The policy's path comes first, then the one
 /// the launcher names; both are held to the managed-executable rules. `PATH`
 /// is searched only when neither is given and the policy does not wrap the
@@ -604,6 +600,10 @@ fn resolve_executable(
     }
 }
 
+/// Builds the launch in the distro: the steps a Linux daemon runs for a
+/// launch, in its order, without the ssh broker. Returns the executor, the
+/// request file, the integrity baseline, the managed-settings state and the
+/// workspace.
 #[cfg(target_os = "linux")]
 fn prepare_box(
     env: &HelperEnv,

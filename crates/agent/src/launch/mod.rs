@@ -1993,6 +1993,14 @@ async fn wsl_ended(
         state.registry.set_integrity_drift(&launch_id);
     }
     // The helper's words, from the distro: quoted, and no more than a few.
+    if body.drift_paths.len() > WSL_DRIFT_PATHS_LOGGED {
+        tracing::warn!(
+            launch_id,
+            reported = body.drift_paths.len(),
+            logged = WSL_DRIFT_PATHS_LOGGED,
+            "the WSL launch's helper reports more changed paths than are logged"
+        );
+    }
     for path in body.drift_paths.iter().take(WSL_DRIFT_PATHS_LOGGED) {
         let path: String = path.chars().take(WSL_DRIFT_PATH_CHARS).collect();
         tracing::warn!(
@@ -2741,18 +2749,26 @@ async fn start_launch(
     {
         // A box that already died is reported like any early exit, with the
         // executor's log tail, rather than as a missing box process.
-        let message = match child.try_wait() {
-            Ok(Some(code)) => format!(
-                "{} exited with code {code} within {}s: {}",
-                style.executor_name(),
-                EARLY_EXIT_WATCH.as_secs(),
-                log_tail(&log_path)
-            ),
-            _ => format!("ssh agent proxy setup: {error:#}"),
-        };
-        stop_executor(child.as_mut(), &launch_id);
-        integrity_check.verify_and_log(&launch_id).await;
-        return fail(&launch_dir, message);
+        let exited = child.try_wait().ok().flatten();
+        // In same-terminal mode a program that has already finished
+        // (`claude --version`) needs no pipe: its exit is its own result,
+        // handled by the early-exit watch below.
+        let program_result =
+            exited.is_some() && early_exit_is_program_result(&launch_plan.console, &launch_dir);
+        if !program_result {
+            let message = match exited {
+                Some(code) => format!(
+                    "{} exited with code {code} within {}s: {}",
+                    style.executor_name(),
+                    EARLY_EXIT_WATCH.as_secs(),
+                    log_tail(&log_path)
+                ),
+                None => format!("ssh agent proxy setup: {error:#}"),
+            };
+            stop_executor(child.as_mut(), &launch_id);
+            integrity_check.verify_and_log(&launch_id).await;
+            return fail(&launch_dir, message);
+        }
     }
 
     // A box that dies within seconds (bad request, missing tier, MXC refusal)
