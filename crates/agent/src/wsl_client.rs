@@ -391,12 +391,16 @@ fn pipe_server_pid(
     Ok(pid)
 }
 
-/// Ends the client's process with `code` at once. On Windows the process is
-/// terminated rather than exited: an exit runs the process's teardown
-/// (runtime and library cleanup, DLL detach) while the stdio threads still
-/// live, and one of them may be blocked in a call on a handle whose WSL side
-/// has gone. Nothing is buffered in the client: the pipe and stdout were
-/// written through their raw handles.
+/// Ends the client's process with `code`, without running the process's
+/// teardown. On Windows it calls `TerminateProcess` on the own process, so no
+/// runtime or library cleanup runs while a stdio thread may still be blocked
+/// on a handle whose WSL side has gone; elsewhere it is `std::process::exit`.
+/// Nothing is flushed here: the pipe and stdout are written through raw
+/// handles and hold no buffer.
+///
+/// The call does not wait for those threads and does not shorten what
+/// Windows does after it: the process can stay visible for about 5 seconds
+/// while a pending read on the inherited stdin completes.
 pub(crate) fn exit_now(code: i32) -> ! {
     #[cfg(windows)]
     {

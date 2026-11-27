@@ -636,3 +636,56 @@ async fn throughput_of_the_pump_from_pipe_to_stdout() {
     println!("pipe to stdout, 4 KiB reads, 100 us per stdout write: {rate:.1} MiB/s");
     pumping.abort();
 }
+
+/// A writer that records each `write` call as one entry.
+struct CountingWriter(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl Write for CountingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().push(data.to_vec());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn chunks_that_wait_for_stdout_go_out_in_few_writes_complete_and_in_order() {
+    // 100 reads of 4 KiB, all waiting before the writer thread starts.
+    let piece = 4096;
+    let count = 100;
+    let data = pattern(piece * count);
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(count);
+    for part in data.chunks(piece) {
+        sender.blocking_send(part.to_vec()).unwrap();
+    }
+    drop(sender);
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    write_stdout(CountingWriter(writes.clone()), receiver);
+
+    let writes = writes.lock().unwrap();
+    assert!(
+        writes.len() <= data.len().div_ceil(CHUNK),
+        "{} writes for {} chunks",
+        writes.len(),
+        count
+    );
+    assert!(writes.iter().all(|write| write.len() <= CHUNK));
+    assert_eq!(writes.concat(), data);
+}
+
+#[test]
+fn coalescing_stops_at_the_cap_and_keeps_the_rest_for_the_next_write() {
+    let mut waiting: std::collections::VecDeque<Vec<u8>> =
+        (0..5u8).map(|n| vec![n; CHUNK / 2 + 1]).collect();
+    let first = coalesce(vec![9; 10], || waiting.pop_front());
+    // 10 + two chunks of CHUNK / 2 + 1 passes the cap; no third is taken.
+    assert_eq!(first.len(), 10 + 2 * (CHUNK / 2 + 1));
+    assert_eq!(waiting.len(), 3);
+    assert_eq!(&first[..10], &[9; 10]);
+    assert_eq!(first[10], 0);
+    assert_eq!(*first.last().unwrap(), 1);
+}
