@@ -2,6 +2,10 @@
 //! who is admitted on it, and the serving of the channel (reports, streams,
 //! the ways it ends).
 
+// The daemon serves these channels on Windows only; elsewhere the code is
+// built for its tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::Arc;
 use std::time::Duration;
 

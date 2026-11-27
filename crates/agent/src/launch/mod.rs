@@ -28,7 +28,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, Request, State},
+    extract::{Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -1563,10 +1563,6 @@ pub(crate) trait ClientProcess: Send + Sync {
 
 /// One launch in a WSL distro, as the daemon tracks it.
 pub(crate) struct WslLaunch {
-    /// The client process that holds the launch; reports are accepted from
-    /// this pid only.
-    pub(crate) client_pid: u32,
-    pub(crate) handle: RemoteHandle,
     /// Ends the launch's channel with `GOAWAY stopping` when the daemon
     /// stops.
     pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1597,7 +1593,9 @@ pub(crate) async fn stop_wsl_channels(state: &LaunchState) {
 /// How long a stopping daemon waits for its WSL channels to say goodbye.
 const WSL_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
 
-/// What a launch's channel does to the daemon's record of the launch.
+/// What a launch's channel does to the daemon's record of the launch. Its
+/// channel is served on Windows only.
+#[cfg_attr(not(windows), allow(dead_code))]
 struct WslChannelHost {
     launch_id: String,
     session_id: String,
@@ -1661,14 +1659,12 @@ impl wsl_channel::ChannelHost for WslChannelHost {
 }
 
 /// What a [`RemoteChild`] and its [`RemoteHandle`] share: the reported end
-/// of the launch, and whether the daemon has finished with it.
+/// of the launch.
 #[derive(Default)]
 struct RemoteState {
     /// `Some` once the launch was reported as ended; the inner value is the
     /// exit code when one is known.
     reported: Mutex<Option<Option<i32>>>,
-    finished: std::sync::atomic::AtomicBool,
-    finished_notify: tokio::sync::Notify,
 }
 
 /// The `LaunchChild` of a launch whose process runs in a distro: the poller
@@ -1696,37 +1692,6 @@ impl RemoteHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if reported.is_none() {
             *reported = Some(exit);
-        }
-    }
-
-    fn reported(&self) -> bool {
-        self.state
-            .reported
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
-    }
-
-    /// The daemon is done with the launch: its session is revoked and it is
-    /// recorded as exited.
-    fn finish(&self) {
-        self.state
-            .finished
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.state.finished_notify.notify_waiters();
-    }
-
-    async fn finished(&self) {
-        loop {
-            let notified = self.state.finished_notify.notified();
-            if self
-                .state
-                .finished
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                return;
-            }
-            notified.await;
         }
     }
 
@@ -1802,28 +1767,6 @@ pub(crate) fn wsl_distro_name_ok(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn wsl_not_found() -> LaunchError {
-    (StatusCode::NOT_FOUND, "no such WSL launch".to_owned())
-}
-
-/// The handle of a launch, for a caller that is the launch's client process.
-fn wsl_handle_for(
-    state: &LaunchState,
-    launch_id: &str,
-    peer: Option<&PipePeer>,
-) -> Result<RemoteHandle, LaunchError> {
-    let wsl = state.wsl.as_ref().ok_or_else(wsl_not_found)?;
-    let launches = wsl
-        .launches
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let launch = launches.get(launch_id).ok_or_else(wsl_not_found)?;
-    if peer.and_then(|peer| peer.pid) != Some(launch.client_pid) {
-        return Err(wsl_not_found());
-    }
-    Ok(launch.handle.clone())
 }
 
 /// `POST /v1/launch/wsl`: the daemon's half of a launch in a WSL distro. The
@@ -1934,28 +1877,6 @@ struct WslProgram {
     managed_only: bool,
 }
 
-/// The relay listener of a WSL launch. Under `gateway` the listener forwards
-/// requests that carry no pairing, and every Windows process can reach it:
-/// the helper's forwarder proves the pairing at the start of each
-/// connection, and the box names the forwarder's port. Under `deny` every
-/// request carries its pairing and no peer rule is needed. The rule follows
-/// the policy alone, so a missing port cannot drop the check.
-fn wsl_listener_spec(
-    egress: ContainmentEgress,
-    box_port: Option<u16>,
-) -> crate::llm_proxy::ListenerSpec {
-    use crate::llm_proxy::peer::PeerRule;
-    let (port, peer) = match egress {
-        ContainmentEgress::Gateway => (box_port.unwrap_or(0), PeerRule::Preface),
-        _ => (0, PeerRule::None),
-    };
-    crate::llm_proxy::ListenerSpec {
-        alias: std::net::SocketAddr::from(([10, 0, 2, 2], port)),
-        peer,
-        ssh_legs: None,
-    }
-}
-
 /// The relay entry of a WSL launch: the box names it by the gateway address
 /// of its network under the forwarder's port; the pipe admitted the
 /// channel, so streams carry no peer to check.
@@ -2056,14 +1977,7 @@ fn grant_wsl_launch(
     wsl.launches
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            launch_id.clone(),
-            WslLaunch {
-                client_pid: handle.client_pid(),
-                handle: handle.clone(),
-                stop: Some(stop),
-            },
-        );
+        .insert(launch_id.clone(), WslLaunch { stop: Some(stop) });
     tracing::info!(launch_id, session_id = %session.id, %distro, "WSL launch granted");
 
     let periodic = tokio::spawn(std::future::pending::<()>());
@@ -2109,7 +2023,6 @@ fn grant_wsl_launch(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&launch_id);
-            handle.finish();
         });
     }
     Ok(WslLaunchGrant {
@@ -2132,79 +2045,11 @@ fn grant_wsl_launch(
     })
 }
 
-/// `GET /v1/launch/wsl/{launchId}/wait`: answers when the launch has ended.
-/// The client holds it open; when the daemon goes away the request fails,
-/// which is how the client learns of it.
-async fn wsl_wait(
-    State(state): State<LaunchState>,
-    peer: Option<axum::Extension<PipePeer>>,
-    AxumPath(launch_id): AxumPath<String>,
-) -> Result<Json<serde_json::Value>, LaunchError> {
-    let handle = wsl_handle_for(&state, &launch_id, peer.as_deref())?;
-    handle.finished().await;
-    Ok(Json(serde_json::json!({})))
-}
-
-async fn wsl_started(
-    State(state): State<LaunchState>,
-    peer: Option<axum::Extension<PipePeer>>,
-    AxumPath(launch_id): AxumPath<String>,
-    Json(body): Json<WslLaunchStarted>,
-) -> Result<StatusCode, LaunchError> {
-    let handle = wsl_handle_for(&state, &launch_id, peer.as_deref())?;
-    if handle.reported() {
-        return Err(wsl_not_found());
-    }
-    state.registry.set_started(
-        &launch_id,
-        body.cwd,
-        body.managed_settings_source,
-        body.managed_hooks_locked,
-        body.managed_mcp_locked,
-    );
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// How many changed paths of one WSL launch are logged, and how much of each.
+#[cfg_attr(not(windows), allow(dead_code))]
 const WSL_DRIFT_PATHS_LOGGED: usize = 32;
+#[cfg_attr(not(windows), allow(dead_code))]
 const WSL_DRIFT_PATH_CHARS: usize = 1024;
-
-async fn wsl_ended(
-    State(state): State<LaunchState>,
-    peer: Option<axum::Extension<PipePeer>>,
-    AxumPath(launch_id): AxumPath<String>,
-    Json(body): Json<WslLaunchEnded>,
-) -> Result<StatusCode, LaunchError> {
-    let handle = wsl_handle_for(&state, &launch_id, peer.as_deref())?;
-    if handle.reported() {
-        return Err(wsl_not_found());
-    }
-    if body.integrity_drift || !body.drift_paths.is_empty() {
-        state.registry.set_integrity_drift(&launch_id);
-    }
-    // The helper's words, from the distro: quoted, and no more than a few.
-    if body.drift_paths.len() > WSL_DRIFT_PATHS_LOGGED {
-        tracing::warn!(
-            launch_id,
-            reported = body.drift_paths.len(),
-            logged = WSL_DRIFT_PATHS_LOGGED,
-            "the WSL launch's helper reports more changed paths than are logged"
-        );
-    }
-    for path in body.drift_paths.iter().take(WSL_DRIFT_PATHS_LOGGED) {
-        let path: String = path.chars().take(WSL_DRIFT_PATH_CHARS).collect();
-        tracing::warn!(
-            launch_id,
-            path = ?path,
-            "executable config changed while the WSL launch ran, as its helper reports"
-        );
-    }
-    if let Some(message) = body.message.as_deref() {
-        tracing::warn!(launch_id, %message, "WSL launch ended with a message from its helper");
-    }
-    handle.ended(body.exit_code);
-    Ok(StatusCode::NO_CONTENT)
-}
 
 /// `POST /v1/launch` and `GET /v1/launches`, behind the peer check.
 pub fn router(state: LaunchState) -> Router {
@@ -2212,9 +2057,6 @@ pub fn router(state: LaunchState) -> Router {
         .route("/v1/launch", post(launch))
         .route("/v1/launches", get(launches))
         .route("/v1/launch/wsl", post(wsl_launch))
-        .route("/v1/launch/wsl/{launch_id}/wait", get(wsl_wait))
-        .route("/v1/launch/wsl/{launch_id}/started", post(wsl_started))
-        .route("/v1/launch/wsl/{launch_id}/ended", post(wsl_ended))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }

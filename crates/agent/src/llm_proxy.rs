@@ -31,7 +31,6 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
@@ -152,8 +151,8 @@ pub(crate) struct ProxyConfig {
     pub egress_upstream: Option<url::Url>,
     /// `host:port` names under which a boxed program reaches a launch
     /// listener (MXC bubblewrap: `10.0.2.2:<port>`; a Windows box under
-    /// `egress: gateway`: `127.0.0.1:<port>`; a WSL box under `gateway`: the
-    /// forwarder's `10.0.2.2:<port>`). A request addressed to such a name, in
+    /// `egress: gateway`: `127.0.0.1:<port>`; the relay entry of a WSL box:
+    /// the forwarder's `10.0.2.2:<port>`). A request addressed to such a name, in
     /// origin form or as a proxy-form request for that same name, is served
     /// on the session-paired routes only. Empty on the daemon listener.
     pub box_aliases: Arc<[String]>,
@@ -173,9 +172,8 @@ pub(crate) struct LaunchBinding {
     pub session: Arc<str>,
     /// Which connections the listener serves: on Linux under `gateway` the
     /// daemon user's (`Uid`), for a Windows box under `gateway` the box's
-    /// (`AppContainer`), for a WSL box under `gateway` the helper's
-    /// forwarder (`Preface`); `None` where every request carries its
-    /// pairing.
+    /// (`AppContainer`); for a WSL box the streams its channel admitted
+    /// (`Channel`); `None` where every request carries its pairing.
     pub peer: peer::PeerRule,
 }
 
@@ -191,7 +189,7 @@ pub(crate) const MAX_EGRESS_TUNNELS: usize = if cfg!(test) { 4 } else { 128 };
 /// Open tunnels in the daemon.
 pub(crate) const MAX_EGRESS_TUNNELS_DAEMON: usize = 512;
 /// Connections per launch listener that are accepted but not admitted yet
-/// (held for the box's SID, waiting for a preface, or in the owner lookup).
+/// (held for the box's SID, or in the owner lookup).
 /// Further ones are closed at once.
 pub(crate) const MAX_UNADMITTED_CONNECTIONS: usize = if cfg!(test) { 4 } else { 64 };
 /// Wait for the gateway's response head.
@@ -318,7 +316,9 @@ pub(crate) trait LaunchRelay: Send + Sync {
 
 /// The relay of one launch served through its channel: each `relay` stream
 /// is one connection, served as a connection of a launch listener, with
-/// tunnels counted per entry.
+/// tunnels counted per entry. Its streams come from a channel the Windows
+/// daemon serves.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct RelayEntry {
     state: AppState,
     config: Arc<ProxyConfig>,
@@ -334,6 +334,7 @@ impl RelayEntry {
     /// Serves one connection until it ends: the HTTP exchange of a launch
     /// listener's connection, minus the peer rule (the pipe admitted the
     /// stream) and the peer address in logs.
+    #[cfg(test)]
     pub(crate) async fn serve_connection<S>(&self, io: S)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -393,15 +394,6 @@ pub(crate) struct ListenerSpec {
     /// The ssh legs the listener serves, see `ProxyConfig::ssh_legs`.
     pub ssh_legs: Option<Arc<crate::launch::ssh::RelaySshLegs>>,
 }
-
-/// How long a connection on a `Preface` listener has to send its preface.
-pub(crate) const PREFACE_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_secs(1)
-} else {
-    Duration::from_secs(5)
-};
-/// The longest preface line, `\r\n` included.
-pub(crate) const PREFACE_MAX_BYTES: usize = 128;
 
 /// The daemon's launch listeners: the daemon listener's settings and
 /// credential cache, one loopback port per launch.
@@ -768,12 +760,12 @@ async fn serve_relay_connection<S>(
 
 /// The connection, when the launch listener's peer rule lets it through. A
 /// refused connection is dropped without a response.
-async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Option<Rewind> {
+async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Option<TcpStream> {
     let Some(bound) = config.bound.as_ref() else {
-        return Some(Rewind::new(stream, Vec::new()));
+        return Some(stream);
     };
     match &bound.peer {
-        peer::PeerRule::None => Some(Rewind::new(stream, Vec::new())),
+        peer::PeerRule::None => Some(stream),
         // Channel streams are admitted by their pipe and never reach a TCP
         // listener; a listener with this rule takes nothing.
         peer::PeerRule::Channel => {
@@ -793,7 +785,7 @@ async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Opt
                 .await
                 .unwrap_or(false)
             {
-                Some(Rewind::new(stream, Vec::new()))
+                Some(stream)
             } else {
                 tracing::warn!(%peer, "launch relay listener: connection from another user closed");
                 None
@@ -815,133 +807,12 @@ async fn admit(stream: TcpStream, peer: SocketAddr, config: &ProxyConfig) -> Opt
                 .await
                 .unwrap_or(false)
             {
-                Some(Rewind::new(stream, Vec::new()))
+                Some(stream)
             } else {
                 tracing::warn!(%peer, "launch relay listener: connection from outside the box closed");
                 None
             }
         }
-        peer::PeerRule::Preface => {
-            match tokio::time::timeout(
-                PREFACE_TIMEOUT,
-                read_preface(stream, &config.sessions, &bound.session),
-            )
-            .await
-            {
-                Ok(Some(stream)) => Some(stream),
-                _ => {
-                    tracing::warn!(%peer, "launch relay listener: connection without a valid preface closed");
-                    None
-                }
-            }
-        }
-    }
-}
-
-/// The first line a WSL helper's forwarder sends, before the pairing.
-const PREFACE_PREFIX: &[u8] = b"AGENTDESKTOP-WSL/1 ";
-/// The answer to a valid preface; the forwarder sends nothing on before it.
-const PREFACE_OK: &[u8] = b"OK\r\n";
-
-/// Reads and checks the preface `AGENTDESKTOP-WSL/1 <pairing>\r\n`, answers
-/// `OK`, and returns the stream with the bytes read after the preface put
-/// back in front.
-async fn read_preface(
-    mut stream: TcpStream,
-    sessions: &SessionRegistry,
-    session_id: &str,
-) -> Option<Rewind> {
-    let mut buffer = Vec::with_capacity(PREFACE_MAX_BYTES * 4);
-    let end = loop {
-        if let Some(end) = buffer.windows(2).position(|pair| pair == b"\r\n") {
-            break end;
-        }
-        if buffer.len() >= PREFACE_MAX_BYTES {
-            return None;
-        }
-        if stream.read_buf(&mut buffer).await.ok()? == 0 {
-            return None;
-        }
-    };
-    if end + 2 > PREFACE_MAX_BYTES {
-        return None;
-    }
-    let pairing = std::str::from_utf8(buffer[..end].strip_prefix(PREFACE_PREFIX)?).ok()?;
-    if !sessions.matches(pairing, session_id, now_unix()) {
-        return None;
-    }
-    stream.write_all(PREFACE_OK).await.ok()?;
-    Some(Rewind::new(stream, buffer.split_off(end + 2)))
-}
-
-/// A stream whose first reads return bytes already read from it.
-struct Rewind {
-    prefix: Vec<u8>,
-    offset: usize,
-    inner: TcpStream,
-}
-
-impl Rewind {
-    fn new(inner: TcpStream, prefix: Vec<u8>) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            inner,
-        }
-    }
-}
-
-impl tokio::io::AsyncRead for Rewind {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = &mut *self;
-        if this.offset < this.prefix.len() {
-            let rest = &this.prefix[this.offset..];
-            let count = rest.len().min(buf.remaining());
-            buf.put_slice(&rest[..count]);
-            this.offset += count;
-            return std::task::Poll::Ready(Ok(()));
-        }
-        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
-impl tokio::io::AsyncWrite for Rewind {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
     }
 }
 

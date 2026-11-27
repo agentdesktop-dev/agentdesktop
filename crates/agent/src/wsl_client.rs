@@ -2,6 +2,10 @@
 //! helper's stdio (a pair of pipes through interop) and one connection to
 //! the launch's named pipe at the daemon.
 
+// The client runs on Windows only; elsewhere the code is built for its
+// tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::future::Future;
 use std::io::{Read, Write};
 use std::time::Duration;

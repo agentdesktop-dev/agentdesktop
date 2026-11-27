@@ -17,9 +17,6 @@ pub(crate) enum PeerRule {
     /// The connection's owning process has the box's AppContainer SID
     /// (Windows, through the TCP table).
     AppContainer(Arc<BoxIdentity>),
-    /// The first bytes of the connection are the pairing preface of the
-    /// WSL helper's forwarder.
-    Preface,
     /// The stream came through a launch's channel: the per-launch pipe
     /// admitted its client, so there is no peer to check.
     Channel,

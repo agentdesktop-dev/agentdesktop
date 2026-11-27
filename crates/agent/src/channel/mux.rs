@@ -43,11 +43,13 @@ pub(crate) enum Ending {
     Protocol(Rule),
     /// The pipe failed.
     Io(std::io::ErrorKind),
-    /// This side closed it.
+    /// This side closed it (the helper, after its last report).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Closed,
 }
 
 /// What one stream holds right now: the counters the bound is checked on.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamStats {
     /// What this side may still send before the peer returns credit.
@@ -58,6 +60,7 @@ pub(crate) struct StreamStats {
     pub(crate) received: usize,
 }
 
+#[cfg(test)]
 const EMPTY_STATS: StreamStats = StreamStats {
     send_credit: 0,
     queued: 0,
@@ -181,6 +184,7 @@ impl StreamState {
         self.wake();
     }
 
+    #[cfg(test)]
     fn stats(&self) -> StreamStats {
         StreamStats {
             send_credit: self.send_credit as i64,
@@ -215,6 +219,7 @@ struct State {
     /// The highest stream id the helper opened.
     highest: u32,
     /// The helper's next id (wider than an id, to notice the end).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     next_id: u64,
     turns: VecDeque<u32>,
     accept_queue: VecDeque<u32>,
@@ -794,6 +799,7 @@ impl Mux {
     }
 
     /// Waits for the peer's `HELLO`. The caller sets its own time limit.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn ready(&self) -> Result<(), Ending> {
         let mut hello = self.shared.hello.subscribe();
         let mut decided = self.shared.decided.subscribe();
@@ -809,6 +815,7 @@ impl Mux {
 
     /// Opens a stream (helper). Fails once the channel has ended, or when
     /// the highest id has been used.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn open(&self, kind: StreamKind) -> Result<Stream, Ending> {
         let mut state = self.shared.lock();
         if let Some(ending) = state.ending {
@@ -836,6 +843,7 @@ impl Mux {
     }
 
     /// The next stream the peer opened and this side admitted (daemon).
+    #[cfg_attr(not(windows), allow(dead_code))]
     /// `None` once the channel has ended. Streams over the limit or of an
     /// unknown kind are answered with `RST` and never appear here.
     pub(crate) async fn accept(&self) -> Option<(StreamKind, Stream)> {
@@ -863,6 +871,7 @@ impl Mux {
     }
 
     /// Sends a report (helper). A report over the frame limit is refused.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn report(&self, value: serde_json::Value) -> Result<(), Ending> {
         self.queue_control(Frame::Report(value))
     }
@@ -883,6 +892,7 @@ impl Mux {
     }
 
     /// The next report the helper sent (daemon); `None` at the end.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) async fn next_report(&self) -> Option<serde_json::Value> {
         std::future::poll_fn(|cx| {
             let mut state = self.shared.lock();
@@ -899,11 +909,13 @@ impl Mux {
     }
 
     /// Answers a report (daemon).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn ack(&self, value: serde_json::Value) {
         let _ = self.queue_control(Frame::Ack(value));
     }
 
     /// The next answer the daemon sent (helper); `None` at the end.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn next_ack(&self) -> Option<serde_json::Value> {
         std::future::poll_fn(|cx| {
             let mut state = self.shared.lock();
@@ -920,6 +932,7 @@ impl Mux {
     }
 
     /// Ends the channel (daemon): `GOAWAY`, then the pipe is closed.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn goaway(&self, reason: GoawayReason) {
         self.shared.end(Ending::GoAway(reason), Some(reason));
     }
@@ -927,6 +940,7 @@ impl Mux {
     /// Ends the channel because the session was revoked (daemon): `RST
     /// revoked` on every open stream, `GOAWAY revoked`, and the pipe is
     /// closed within a second even when the peer reads nothing.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn revoke(&self) {
         {
             let mut state = self.shared.lock();
@@ -957,6 +971,7 @@ impl Mux {
     /// Ends the channel from this side without a word: what the writer owes
     /// goes out, then both halves are dropped (for the helper, the client's
     /// stdin closes).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn close(&self) {
         self.shared.end(Ending::Closed, None);
     }
@@ -972,11 +987,13 @@ impl Mux {
     }
 
     /// Streams open now.
+    #[cfg(test)]
     pub(crate) fn open_streams(&self) -> usize {
         self.shared.lock().open_count()
     }
 
     /// Bytes held in all stream buffers, received and queued.
+    #[cfg(test)]
     pub(crate) fn buffered_bytes(&self) -> usize {
         self.shared
             .lock()
@@ -996,12 +1013,14 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn id(&self) -> u32 {
         self.id
     }
 
     /// A handle that reads the counters of this stream while the stream
     /// itself is in use elsewhere.
+    #[cfg(test)]
     pub(crate) fn probe(&self) -> Probe {
         Probe {
             shared: self.shared.clone(),
@@ -1010,6 +1029,7 @@ impl Stream {
     }
 
     /// The reason of the `RST` that ended the stream, when one did.
+    #[cfg(test)]
     pub(crate) fn reset_reason(&self) -> Option<u8> {
         self.shared
             .lock()
@@ -1018,11 +1038,13 @@ impl Stream {
             .and_then(|stream| stream.reset)
     }
 
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> StreamStats {
         stats_of(&self.shared, self.id)
     }
 }
 
+#[cfg(test)]
 fn stats_of(shared: &Shared, id: u32) -> StreamStats {
     shared
         .lock()
@@ -1073,17 +1095,15 @@ impl Drop for Stream {
 }
 
 /// The counters of one stream, readable from anywhere.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct Probe {
     shared: Arc<Shared>,
     id: u32,
 }
 
+#[cfg(test)]
 impl Probe {
-    pub(crate) fn id(&self) -> u32 {
-        self.id
-    }
-
     pub(crate) fn stats(&self) -> StreamStats {
         stats_of(&self.shared, self.id)
     }

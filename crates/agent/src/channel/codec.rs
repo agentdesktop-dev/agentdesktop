@@ -22,6 +22,7 @@ pub(crate) enum StreamKind {
 }
 
 /// Why a stream ended (the payload byte of `RST`).
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RstReason {
     Refused = 1,
@@ -322,6 +323,7 @@ impl Decoder {
     }
 
     /// Feeds `bytes` and returns the frames they complete.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, ProtocolError> {
         let mut frames = Vec::new();
         self.push_into(bytes, &mut frames)?;
@@ -425,11 +427,13 @@ impl Decoder {
     }
 
     /// Bytes held for a frame that is not complete yet.
+    #[cfg(test)]
     pub(crate) fn buffered(&self) -> usize {
         self.buffer.len()
     }
 
     /// Bytes the decoder has allocated for them.
+    #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.buffer.capacity()
     }

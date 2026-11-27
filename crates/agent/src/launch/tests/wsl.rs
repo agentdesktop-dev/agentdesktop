@@ -11,9 +11,7 @@ use super::*;
 
 const DAEMON_SID: &str = "S-1-5-21-1";
 const CLIENT_PID: u32 = 4242;
-const OTHER_PID: u32 = 4343;
 const DISTRO: &str = "Ubuntu-24.04";
-const UNKNOWN_LAUNCH: &str = "0123456789abcdef";
 const RELAY_ADDRESS: &str = "127.0.0.1:45123";
 const NOT_AVAILABLE: &str = "egress: allow is not available for WSL launches";
 
@@ -53,27 +51,6 @@ fn wsl_setup() -> Setup {
         claude_installed: false,
         ..Setup::default()
     }
-}
-
-fn started_body() -> serde_json::Value {
-    serde_json::to_value(WslLaunchStarted {
-        cwd: PathBuf::from("/home/dev/app"),
-        managed_settings_source: Some(ManagedSettingsSource::File),
-        managed_hooks_locked: true,
-        managed_mcp_locked: true,
-    })
-    .unwrap()
-}
-
-fn ended_body(exit_code: Option<i32>, integrity_drift: bool) -> serde_json::Value {
-    serde_json::to_value(WslLaunchEnded {
-        exit_code,
-        integrity_drift,
-        drift_paths: Vec::new(),
-        message: None,
-        drift_paths_total: None,
-    })
-    .unwrap()
 }
 
 impl Harness {
@@ -131,51 +108,6 @@ impl Harness {
 
     async fn wsl_grant(&self) -> WslLaunchGrant {
         self.wsl_grant_for("claude-code").await
-    }
-
-    async fn wsl_started(&self, id: &str, pid: Option<&str>) -> (u16, String) {
-        self.wsl_call(
-            reqwest::Method::POST,
-            &format!("/v1/launch/wsl/{id}/started"),
-            Some(started_body()),
-            pid,
-        )
-        .await
-    }
-
-    async fn wsl_ended(
-        &self,
-        id: &str,
-        body: serde_json::Value,
-        pid: Option<&str>,
-    ) -> (u16, String) {
-        self.wsl_call(
-            reqwest::Method::POST,
-            &format!("/v1/launch/wsl/{id}/ended"),
-            Some(body),
-            pid,
-        )
-        .await
-    }
-
-    async fn wsl_wait_status(&self, id: &str, pid: Option<&str>) -> (u16, String) {
-        self.wsl_call(
-            reqwest::Method::GET,
-            &format!("/v1/launch/wsl/{id}/wait"),
-            None,
-            pid,
-        )
-        .await
-    }
-
-    /// Holds a `wait` request open in a task of its own.
-    fn wsl_wait(&self, id: &str) -> tokio::task::JoinHandle<(u16, String)> {
-        let client = self.client.clone();
-        let url = format!("{}/v1/launch/wsl/{id}/wait", self.base);
-        tokio::spawn(async move {
-            let response = client.get(url).send().await.unwrap();
-            (response.status().as_u16(), response.text().await.unwrap())
-        })
     }
 
     fn fake_wsl(&self) -> &Arc<FakeWsl> {
@@ -248,7 +180,7 @@ fn a_distro_name_that_is_empty_too_long_or_has_other_characters_is_refused() {
 // ================================================================ refusals
 
 #[tokio::test(start_paused = true)]
-async fn without_wsl_state_every_wsl_route_answers_404() {
+async fn without_wsl_state_the_wsl_route_answers_404() {
     // The state is absent on every daemon but the Windows one; the answer
     // comes before the containment checks.
     let h = Harness::start(Setup {
@@ -259,14 +191,6 @@ async fn without_wsl_state_every_wsl_route_answers_404() {
     .await;
 
     let (status, body) = h.wsl_launch(DISTRO, "claude-code").await;
-    assert_eq!(status, 404, "{body}");
-    let (status, body) = h.wsl_started(UNKNOWN_LAUNCH, None).await;
-    assert_eq!(status, 404, "{body}");
-    let (status, body) = h
-        .wsl_ended(UNKNOWN_LAUNCH, ended_body(Some(0), false), None)
-        .await;
-    assert_eq!(status, 404, "{body}");
-    let (status, body) = h.wsl_wait_status(UNKNOWN_LAUNCH, None).await;
     assert_eq!(status, 404, "{body}");
     h.assert_wsl_untouched().await;
 }
@@ -335,7 +259,7 @@ async fn a_client_process_that_cannot_be_opened_is_refused_with_403() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_app_container_peer_is_refused_by_the_guard_on_every_wsl_route() {
+async fn an_app_container_peer_is_refused_by_the_guard_on_the_wsl_route() {
     let h = Harness::start(Setup {
         peer: Some(PipePeer {
             app_container: true,
@@ -346,14 +270,6 @@ async fn an_app_container_peer_is_refused_by_the_guard_on_every_wsl_route() {
     .await;
     let (status, body) = h.wsl_launch(DISTRO, "claude-code").await;
     assert_eq!(status, 403, "{body}");
-    assert_eq!(h.wsl_started(UNKNOWN_LAUNCH, None).await.0, 403);
-    assert_eq!(
-        h.wsl_ended(UNKNOWN_LAUNCH, ended_body(Some(0), false), None)
-            .await
-            .0,
-        403
-    );
-    assert_eq!(h.wsl_wait_status(UNKNOWN_LAUNCH, None).await.0, 403);
     assert!(h.fake_wsl().opened().is_empty());
     h.assert_no_session();
 }
@@ -418,7 +334,7 @@ async fn a_granted_launch_has_a_session_with_the_programs_client_id_and_its_labe
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_grant_carries_the_pairing_the_relay_the_egress_and_the_executor() {
+async fn the_grant_carries_the_pairing_the_egress_and_the_executor() {
     let h = Harness::start(Setup {
         git: Some(agentdesktop_core::config::GitConfig {
             allow: vec!["https://git.example.com/team/".to_owned()],
@@ -435,9 +351,6 @@ async fn the_grant_carries_the_pairing_the_relay_the_egress_and_the_executor() {
         .authorize(&grant.pairing, h.credentials.clock.now())
         .expect("the pairing belongs to a live session");
     assert_eq!(authorized.id, grant.session_id);
-    let relay: std::net::SocketAddr = grant.relay.as_deref().unwrap().parse().expect("host:port");
-    assert!(relay.ip().is_loopback(), "{:?}", grant.relay);
-    assert_eq!(grant.relay.as_deref(), Some(RELAY_ADDRESS));
     assert_eq!(
         grant.egress,
         agentdesktop_core::config::ContainmentEgress::Deny
@@ -448,18 +361,6 @@ async fn the_grant_carries_the_pairing_the_relay_the_egress_and_the_executor() {
     assert_eq!(grant.model, None);
     assert_eq!(grant.linux_executable, None);
     assert!(!grant.managed_only);
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_launch_relay_is_opened_for_the_launchs_own_session() {
-    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
-    let h = Harness::start(Setup {
-        launch_relay: Some(relay.clone()),
-        ..wsl_setup()
-    })
-    .await;
-    let grant = h.wsl_grant().await;
-    assert_eq!(*relay.opened.lock().unwrap(), vec![grant.session_id]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -572,99 +473,6 @@ async fn a_running_launch_with_a_living_client_stays_running() {
 // ============================================================ started and ended
 
 #[tokio::test(start_paused = true)]
-async fn started_sets_the_cwd_and_the_managed_settings_fields() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-
-    let (status, body) = h.wsl_started(&grant.launch_id, None).await;
-    assert_eq!((status, body.as_str()), (204, ""));
-
-    let launch = h.only_launch().await;
-    assert_eq!(launch.cwd, PathBuf::from("/home/dev/app"));
-    assert_eq!(
-        launch.managed_settings_source,
-        Some(ManagedSettingsSource::File)
-    );
-    assert!(launch.managed_hooks_locked);
-    assert!(launch.managed_mcp_locked);
-    assert_eq!(launch.status, LaunchStatus::Running);
-}
-
-#[tokio::test(start_paused = true)]
-async fn ended_with_an_exit_code_makes_the_launch_exited_and_revokes_the_session() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    assert_eq!(h.wsl_started(&grant.launch_id, None).await.0, 204);
-
-    let (status, body) = h
-        .wsl_ended(&grant.launch_id, ended_body(Some(7), false), None)
-        .await;
-    assert_eq!((status, body.as_str()), (204, ""));
-    past_two_poll_intervals().await;
-
-    let launch = h.only_launch().await;
-    assert_eq!(launch.status, LaunchStatus::Exited);
-    assert_eq!(launch.exit_code, Some(7));
-    assert!(launch.ended_at_unix_seconds.is_some());
-    assert!(!launch.integrity_drift);
-    assert_eq!(h.live_sessions(), 0, "the session is revoked");
-    assert!(
-        h.sessions
-            .authorize(&grant.pairing, h.credentials.clock.now())
-            .is_none(),
-        "the pairing no longer authorizes"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_exit_code_of_zero_and_a_message_are_recorded() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    let body = serde_json::to_value(WslLaunchEnded {
-        exit_code: Some(0),
-        integrity_drift: false,
-        drift_paths: Vec::new(),
-        message: Some("the box ended".to_owned()),
-        drift_paths_total: None,
-    })
-    .unwrap();
-    assert_eq!(h.wsl_ended(&grant.launch_id, body, None).await.0, 204);
-    past_two_poll_intervals().await;
-    let launch = h.only_launch().await;
-    assert_eq!(launch.status, LaunchStatus::Exited);
-    assert_eq!(launch.exit_code, Some(0));
-}
-
-#[tokio::test(start_paused = true)]
-async fn ended_with_changed_paths_alone_records_the_drift() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    let body = serde_json::json!({
-        "exitCode": 0,
-        "driftPaths": ["/home/dev/ws/.git/config", "a\nforged line"],
-    });
-    assert_eq!(h.wsl_ended(&grant.launch_id, body, None).await.0, 204);
-    past_two_poll_intervals().await;
-    assert!(h.only_launch().await.integrity_drift);
-}
-
-#[tokio::test(start_paused = true)]
-async fn ended_with_integrity_drift_records_the_drift() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    assert_eq!(
-        h.wsl_ended(&grant.launch_id, ended_body(Some(0), true), None)
-            .await
-            .0,
-        204
-    );
-    past_two_poll_intervals().await;
-    let launch = h.only_launch().await;
-    assert_eq!(launch.status, LaunchStatus::Exited);
-    assert!(launch.integrity_drift);
-}
-
-#[tokio::test(start_paused = true)]
 async fn the_client_no_longer_alive_without_ended_exits_the_launch_without_a_code() {
     let h = Harness::start(wsl_setup()).await;
     let grant = h.wsl_grant().await;
@@ -686,141 +494,7 @@ async fn the_client_no_longer_alive_without_ended_exits_the_launch_without_a_cod
 
 // ==================================================== who may report, and when
 
-#[tokio::test(start_paused = true)]
-async fn started_ended_and_wait_for_an_unknown_launch_id_answer_404() {
-    let h = Harness::start(wsl_setup()).await;
-    let _ = h.wsl_grant().await;
-    assert_eq!(h.wsl_started(UNKNOWN_LAUNCH, None).await.0, 404);
-    assert_eq!(
-        h.wsl_ended(UNKNOWN_LAUNCH, ended_body(Some(0), false), None)
-            .await
-            .0,
-        404
-    );
-    assert_eq!(h.wsl_wait_status(UNKNOWN_LAUNCH, None).await.0, 404);
-    assert_eq!(h.only_launch().await.status, LaunchStatus::Running);
-}
-
-#[tokio::test(start_paused = true)]
-async fn reports_from_a_peer_with_another_pid_answer_404_and_change_nothing() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    let other = OTHER_PID.to_string();
-    for pid in [other.as_str(), "none"] {
-        assert_eq!(
-            h.wsl_started(&grant.launch_id, Some(pid)).await.0,
-            404,
-            "{pid}"
-        );
-        assert_eq!(
-            h.wsl_ended(&grant.launch_id, ended_body(Some(9), true), Some(pid))
-                .await
-                .0,
-            404,
-            "{pid}"
-        );
-        assert_eq!(
-            h.wsl_wait_status(&grant.launch_id, Some(pid)).await.0,
-            404,
-            "{pid}"
-        );
-    }
-    past_two_poll_intervals().await;
-    let launch = h.only_launch().await;
-    assert_eq!(launch.status, LaunchStatus::Running);
-    assert_eq!(launch.cwd, PathBuf::new());
-    assert!(!launch.integrity_drift);
-    assert_eq!(h.live_sessions(), 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_second_ended_answers_404_and_keeps_the_first_exit_code() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    assert_eq!(
-        h.wsl_ended(&grant.launch_id, ended_body(Some(7), false), None)
-            .await
-            .0,
-        204
-    );
-    // At once, before the poller has seen the first one, and again after.
-    let (status, body) = h
-        .wsl_ended(&grant.launch_id, ended_body(Some(9), true), None)
-        .await;
-    assert_eq!(status, 404, "{body}");
-    past_two_poll_intervals().await;
-    assert_eq!(
-        h.wsl_ended(&grant.launch_id, ended_body(Some(9), true), None)
-            .await
-            .0,
-        404
-    );
-    let launch = h.only_launch().await;
-    assert_eq!(launch.exit_code, Some(7));
-    assert!(!launch.integrity_drift);
-}
-
 // ======================================================================= wait
-
-#[tokio::test(start_paused = true)]
-async fn wait_stays_open_while_the_launch_runs_and_answers_when_ended_arrived() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    let wait = h.wsl_wait(&grant.launch_id);
-
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(!wait.is_finished(), "the launch is still running");
-
-    assert_eq!(
-        h.wsl_ended(&grant.launch_id, ended_body(Some(0), false), None)
-            .await
-            .0,
-        204
-    );
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), wait)
-        .await
-        .expect("wait answers after ended")
-        .unwrap();
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({})
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn wait_answers_when_the_client_process_is_gone() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    let wait = h.wsl_wait(&grant.launch_id);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!wait.is_finished());
-
-    h.client_process().die();
-
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), wait)
-        .await
-        .expect("wait answers after the client is gone")
-        .unwrap();
-    assert_eq!(status, 200, "{body}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn wait_answers_when_the_session_is_revoked() {
-    let h = Harness::start(wsl_setup()).await;
-    let grant = h.wsl_grant().await;
-    let wait = h.wsl_wait(&grant.launch_id);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!wait.is_finished());
-
-    assert!(h.sessions.revoke(&grant.session_id));
-
-    let (status, body) = tokio::time::timeout(Duration::from_secs(10), wait)
-        .await
-        .expect("wait answers after the session is revoked")
-        .unwrap();
-    assert_eq!(status, 200, "{body}");
-}
 
 // ============================================================ RemoteChild
 
@@ -891,86 +565,12 @@ fn killing_a_remote_child_whose_client_has_gone_is_not_an_error() {
 const GATEWAY_EGRESS: agentdesktop_core::config::ContainmentEgress =
     agentdesktop_core::config::ContainmentEgress::Gateway;
 const BOX_PORT: u16 = 41234;
-const OLD_HELPER_REFUSAL: &str = "egress: gateway needs the WSL helper of this version";
 
 fn gateway_wsl_setup(relay: &Arc<FakeRelay>) -> Setup {
     Setup {
         egress: GATEWAY_EGRESS,
         launch_relay: Some(relay.clone()),
         ..wsl_setup()
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn under_gateway_a_launch_with_a_box_port_opens_its_listener_under_that_port() {
-    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
-    let h = Harness::start(gateway_wsl_setup(&relay)).await;
-
-    let (status, body) = h
-        .wsl_launch_with(DISTRO, "claude-code", Some(BOX_PORT))
-        .await;
-    assert_eq!(status, 200, "{body}");
-    let grant: WslLaunchGrant = serde_json::from_str(&body).unwrap();
-    assert_eq!(grant.egress, GATEWAY_EGRESS);
-    assert_eq!(grant.relay.as_deref(), Some(RELAY_ADDRESS));
-
-    assert_eq!(*relay.opened.lock().unwrap(), vec![grant.session_id]);
-    let specs = relay.specs.lock().unwrap();
-    assert_eq!(
-        specs[0].alias,
-        format!("10.0.2.2:{BOX_PORT}").parse().unwrap()
-    );
-    assert!(
-        matches!(specs[0].peer, crate::llm_proxy::peer::PeerRule::Preface),
-        "{:?}",
-        specs[0].peer
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn under_gateway_a_launch_without_a_box_port_answers_409_and_opens_nothing() {
-    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
-    let h = Harness::start(gateway_wsl_setup(&relay)).await;
-    // The positive control: the same daemon grants the launch with a port.
-    assert_eq!(
-        h.wsl_launch_with(DISTRO, "claude-code", Some(BOX_PORT))
-            .await
-            .0,
-        200
-    );
-    let opened = relay.opened.lock().unwrap().len();
-
-    let (status, body) = h.wsl_launch_with(DISTRO, "claude-code", None).await;
-    assert_eq!((status, body.as_str()), (409, OLD_HELPER_REFUSAL));
-    assert_eq!(relay.opened.lock().unwrap().len(), opened, "no listener");
-    assert_eq!(h.live_sessions(), 1, "no session beyond the first launch");
-}
-
-#[tokio::test(start_paused = true)]
-async fn under_gateway_a_box_port_of_zero_answers_409_and_opens_nothing() {
-    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
-    let h = Harness::start(gateway_wsl_setup(&relay)).await;
-
-    let (status, body) = h.wsl_launch_with(DISTRO, "claude-code", Some(0)).await;
-    assert_eq!(status, 409, "{body}");
-    assert!(body.contains("forwarder"), "{body}");
-    assert!(relay.opened.lock().unwrap().is_empty(), "no listener");
-    assert_eq!(h.live_sessions(), 0, "no session");
-}
-
-/// The listener's peer rule follows the policy, not the port field.
-#[test]
-fn the_wsl_listener_checks_the_preface_under_gateway_whatever_the_port() {
-    use crate::llm_proxy::peer::PeerRule;
-    for port in [Some(BOX_PORT), None] {
-        let spec = wsl_listener_spec(GATEWAY_EGRESS, port);
-        assert!(matches!(spec.peer, PeerRule::Preface), "{port:?}");
-        assert_eq!(spec.alias.port(), port.unwrap_or(0));
-    }
-    for port in [Some(BOX_PORT), None] {
-        let spec = wsl_listener_spec(agentdesktop_core::config::ContainmentEgress::Deny, port);
-        assert!(matches!(spec.peer, PeerRule::None), "{port:?}");
-        assert_eq!(spec.alias, "10.0.2.2:0".parse().unwrap());
     }
 }
 
@@ -988,40 +588,6 @@ async fn under_gateway_the_other_programs_are_granted_with_a_box_port() {
         let grant: WslLaunchGrant = serde_json::from_str(&body).unwrap();
         assert_eq!(grant.model.as_deref(), Some(model), "{program}");
         assert_eq!(grant.egress, GATEWAY_EGRESS, "{program}");
-        let (status, body) = h.wsl_launch_with(DISTRO, program, None).await;
-        assert_eq!(
-            (status, body.as_str()),
-            (409, OLD_HELPER_REFUSAL),
-            "{program}"
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn under_deny_a_box_port_is_ignored_and_the_listener_keeps_its_shape() {
-    let relay = Arc::new(FakeRelay::new(Ok(relay_address())));
-    let h = Harness::start(Setup {
-        egress: agentdesktop_core::config::ContainmentEgress::Deny,
-        launch_relay: Some(relay.clone()),
-        ..wsl_setup()
-    })
-    .await;
-    for box_port in [None, Some(BOX_PORT)] {
-        let (status, body) = h.wsl_launch_with(DISTRO, "claude-code", box_port).await;
-        assert_eq!(status, 200, "{box_port:?}: {body}");
-        let grant: WslLaunchGrant = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            grant.egress,
-            agentdesktop_core::config::ContainmentEgress::Deny
-        );
-        assert_eq!(grant.relay.as_deref(), Some(RELAY_ADDRESS));
-    }
-    // Under `deny` the listener is the one of the Linux box: the gateway
-    // address of the box's network under the listener's own port, no peer
-    // check, whatever the port field says.
-    for spec in relay.specs.lock().unwrap().iter() {
-        assert_eq!(spec.alias, "10.0.2.2:0".parse().unwrap());
-        assert!(matches!(spec.peer, crate::llm_proxy::peer::PeerRule::None));
     }
 }
 
@@ -1180,4 +746,141 @@ async fn a_request_without_the_channel_or_the_box_port_is_refused_with_409_and_r
             "{egress:?}"
         );
     }
+}
+
+// ============================================================ the channel host
+
+/// What the daemon handed to the launch's channel, for the one launch granted.
+fn channel_host(h: &Harness) -> Arc<dyn crate::launch::wsl_channel::ChannelHost> {
+    let channels = h.fake_wsl().channels.lock().unwrap();
+    assert_eq!(channels.len(), 1, "one channel per launch");
+    channels[0].host.clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_channel_is_served_for_the_launch_and_its_client() {
+    let h = Harness::start(wsl_setup()).await;
+    let grant = h.wsl_grant().await;
+    let channels = h.fake_wsl().channels.lock().unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].launch_id, grant.launch_id);
+    assert_eq!(channels[0].client_pid, CLIENT_PID);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pipe_name_that_exists_refuses_the_launch_with_500_and_revokes_its_session() {
+    let h = Harness::start(Setup {
+        wsl: Some(FakeWsl {
+            pipe_error: Some(std::io::ErrorKind::PermissionDenied),
+            ..FakeWsl::new()
+        }),
+        ..wsl_setup()
+    })
+    .await;
+    let (status, body) = h.wsl_launch(DISTRO, "claude-code").await;
+    assert_eq!(
+        (status, body.as_str()),
+        (500, "the launch's channel pipe exists already")
+    );
+    assert_eq!(h.live_sessions(), 0, "the session is revoked");
+    assert!(h.listed().await.is_empty(), "nothing is recorded");
+}
+
+#[tokio::test(start_paused = true)]
+async fn started_on_the_channel_sets_the_cwd_and_the_managed_settings_fields() {
+    let h = Harness::start(wsl_setup()).await;
+    let _ = h.wsl_grant().await;
+    channel_host(&h).started(WslLaunchStarted {
+        cwd: PathBuf::from("/home/dev/app"),
+        managed_settings_source: Some(ManagedSettingsSource::File),
+        managed_hooks_locked: true,
+        managed_mcp_locked: true,
+    });
+    let launch = h.only_launch().await;
+    assert_eq!(launch.cwd, PathBuf::from("/home/dev/app"));
+    assert_eq!(
+        launch.managed_settings_source,
+        Some(ManagedSettingsSource::File)
+    );
+    assert!(launch.managed_hooks_locked);
+    assert!(launch.managed_mcp_locked);
+    assert_eq!(launch.status, LaunchStatus::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ended_on_the_channel_records_the_code_and_the_drift_and_revokes_the_session() {
+    let h = Harness::start(wsl_setup()).await;
+    let grant = h.wsl_grant().await;
+    channel_host(&h).ended(WslLaunchEnded {
+        exit_code: Some(7),
+        integrity_drift: false,
+        drift_paths: vec!["/home/dev/ws/.git/config".to_owned()],
+        message: Some("the box ended".to_owned()),
+        drift_paths_total: Some(40),
+    });
+    past_two_poll_intervals().await;
+
+    let launch = h.only_launch().await;
+    assert_eq!(launch.status, LaunchStatus::Exited);
+    assert_eq!(launch.exit_code, Some(7));
+    assert!(
+        launch.integrity_drift,
+        "changed paths alone record the drift"
+    );
+    assert_eq!(h.live_sessions(), 0, "the session is revoked");
+    assert!(
+        h.sessions
+            .authorize(&grant.pairing, h.credentials.clock.now())
+            .is_none(),
+        "the pairing no longer authorizes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_lost_without_ended_exits_the_launch_without_a_code() {
+    let h = Harness::start(wsl_setup()).await;
+    let _ = h.wsl_grant().await;
+    let host = channel_host(&h);
+    assert!(host.session_live());
+    host.lost();
+    assert!(!host.session_live(), "the session is revoked at once");
+    past_two_poll_intervals().await;
+
+    let launch = h.only_launch().await;
+    assert_eq!(launch.status, LaunchStatus::Exited);
+    assert_eq!(launch.exit_code, None);
+    assert_eq!(h.live_sessions(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_channel_sees_the_session_revoked() {
+    let h = Harness::start(wsl_setup()).await;
+    let grant = h.wsl_grant().await;
+    let host = channel_host(&h);
+    assert!(host.session_live());
+    assert!(h.sessions.revoke(&grant.session_id));
+    assert!(!host.session_live());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_started_and_ended_routes_are_gone() {
+    let h = Harness::start(wsl_setup()).await;
+    let grant = h.wsl_grant().await;
+    let base = format!("/v1/launch/wsl/{}", grant.launch_id);
+    let (status, _) = h
+        .wsl_call(reqwest::Method::GET, &format!("{base}/wait"), None, None)
+        .await;
+    assert_eq!(status, 404);
+    for route in ["started", "ended"] {
+        let (status, _) = h
+            .wsl_call(
+                reqwest::Method::POST,
+                &format!("{base}/{route}"),
+                Some(serde_json::json!({})),
+                None,
+            )
+            .await;
+        assert_eq!(status, 404, "{route}");
+    }
+    assert_eq!(h.only_launch().await.status, LaunchStatus::Running);
 }
