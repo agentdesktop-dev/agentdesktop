@@ -828,6 +828,8 @@ pub(crate) mod windows {
     }
 
     /// Lets a process that was created suspended run: resumes its threads.
+    /// Every thread found must resume, so a process is never left half
+    /// suspended and reported as started.
     fn resume_process(pid: u32) -> std::io::Result<()> {
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -845,6 +847,7 @@ pub(crate) mod windows {
         let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
         let mut resumed = 0;
+        let mut failed = 0;
         // SAFETY: valid snapshot handle and entry buffer.
         if unsafe { Thread32First(snapshot.0, &mut entry) } != 0 {
             loop {
@@ -852,12 +855,13 @@ pub(crate) mod windows {
                     // SAFETY: plain system call with a thread id from the snapshot.
                     let thread =
                         unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                    if !thread.is_null() {
-                        let thread = Handle(thread);
-                        // SAFETY: the handle is open with the right to resume.
-                        if unsafe { ResumeThread(thread.0) } != u32::MAX {
+                    let thread = (!thread.is_null()).then(|| Handle(thread));
+                    // SAFETY: the handle is open with the right to resume.
+                    match thread {
+                        Some(thread) if unsafe { ResumeThread(thread.0) } != u32::MAX => {
                             resumed += 1;
                         }
+                        _ => failed += 1,
                     }
                 }
                 // SAFETY: valid snapshot handle and entry buffer.
@@ -866,9 +870,9 @@ pub(crate) mod windows {
                 }
             }
         }
-        if resumed == 0 {
+        if resumed == 0 || failed > 0 {
             return Err(std::io::Error::other(format!(
-                "no thread of process {pid} could be resumed"
+                "process {pid} could not be resumed ({resumed} threads resumed, {failed} not)"
             )));
         }
         Ok(())
@@ -909,22 +913,25 @@ pub(crate) mod windows {
             return;
         }
         let processes = process_list().unwrap_or_default();
-        let mut tree = vec![pid];
+        // Each with its creation time: a child is younger than its parent.
+        let mut tree = vec![(pid, start_time)];
         let mut next = 0;
         while next < tree.len() {
-            let parent = tree[next];
+            let (parent, parent_created) = tree[next];
             next += 1;
             for (child, parent_pid) in &processes {
-                if *parent_pid != parent || tree.contains(child) {
+                if *parent_pid != parent || tree.iter().any(|(pid, _)| pid == child) {
                     continue;
                 }
                 let created = open_process(*child).and_then(|process| creation_time(process.0));
-                if created.is_ok_and(|created| created >= start_time) {
-                    tree.push(*child);
+                if let Ok(created) = created
+                    && created >= parent_created
+                {
+                    tree.push((*child, created));
                 }
             }
         }
-        for pid in tree {
+        for (pid, _) in tree {
             // SAFETY: plain system call with valid arguments.
             let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
             if handle.is_null() {

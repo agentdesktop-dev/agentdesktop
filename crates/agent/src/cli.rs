@@ -649,9 +649,10 @@ pub(crate) const RUN_WAIT_POLL: std::time::Duration = std::time::Duration::from_
 /// output is unchanged):
 /// - the launch reaches `exited`: no output, exit `exitCode`, or 1 when null;
 /// - the POST is refused (transport error, any non-2xx): exit 1, one line;
-/// - the launch id is absent from a later poll (evicted, or the daemon
-///   restarted): `"launch <id> is no longer known to the daemon"`, exit 1;
-/// - the daemon becomes unreachable while waiting: exit 1.
+/// - a poll is answered with an error status: exit 1, one line;
+/// - the daemon stays unreachable for three polls, or a later poll does not
+///   list the launch (a restarted daemon): the launch ended with its daemon;
+///   one line that says so, exit 3.
 pub(crate) async fn run_and_wait(
     socket: &Path,
     request: &LaunchRequest,
@@ -1171,6 +1172,22 @@ mod tests {
             assert_eq!(code, 1);
             assert!(line.is_some());
             assert!(!marker.exists(), "the sentinel claude.exe was executed");
+        }
+
+        #[tokio::test]
+        async fn a_poll_the_daemon_answers_with_an_error_is_not_a_stopped_daemon() {
+            let running = launch_json(LaunchStatus::Running, None);
+            let daemon = fake_daemon(
+                "poll-error",
+                (201, running.clone()),
+                vec![(200, format!("[{running}]")), (500, "boom".to_owned())],
+            );
+            let (code, line) =
+                run_and_wait(&daemon.socket, &request(), Duration::from_millis(1)).await;
+            assert_eq!(code, 1);
+            let line = line.unwrap();
+            assert!(line.contains("daemon returned 500"), "{line}");
+            assert!(!line.contains("session was ended"), "{line}");
         }
 
         #[tokio::test]

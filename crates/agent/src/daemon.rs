@@ -623,8 +623,8 @@ where
                 .as_ref()
                 .expect("user mode has a daemon SID above"),
         );
-        // Launch directories a previous daemon left behind: secrets go now, the
-        // directory of a box that still runs stays until it exits. The sweep
+        // Launch directories a previous daemon left behind: secrets go now, a
+        // box that still runs is ended, and the directories go. The sweep
         // runs only after bind succeeds, so a duplicate daemon mutates nothing.
         let state_dir = args.state_dir.clone();
         Some(bind_then_sweep(&socket, &sddl, || {

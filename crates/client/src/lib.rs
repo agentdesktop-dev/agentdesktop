@@ -271,10 +271,7 @@ where
         .to_bytes();
 
     if !status.is_success() {
-        bail!(
-            "daemon returned {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
+        return Err(status_error(status, &body));
     }
 
     serde_json::from_slice(&body).context("decode daemon response")

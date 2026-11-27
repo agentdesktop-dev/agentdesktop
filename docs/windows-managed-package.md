@@ -322,8 +322,8 @@ the box opens in its own console window. Notes:
   own. The daemon's launch list is bounded and running launches are never
   evicted; only an exited record can be dropped, when more launches exit
   than the list keeps before the waiter's next poll. The exit code is then
-  lost: the wait ends with the one-line "no longer known to the daemon"
-  message and exit 1, never with a native fallback.
+  lost: the wait ends like a session whose daemon stopped (one line, exit 3),
+  never with a native fallback.
 - **Workspace rules**: the working directory must be a real workspace. The
   home directory itself, drive and share roots, AppData, system directories
   and the daemon's own directories are refused; `cd` into a project first.
