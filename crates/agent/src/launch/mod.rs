@@ -2196,6 +2196,12 @@ async fn launch(
                 )
             })?
             .map_err(|reason| {
+                // The client shows the 409; the daemon log keeps why too.
+                tracing::warn!(
+                    program = ?request.program,
+                    %reason,
+                    "gateway launch refused: the executor does not confine the box to its proxy"
+                );
                 (
                     StatusCode::CONFLICT,
                     format!("egress: gateway needs an executor that confines the box to its proxy: {reason}"),

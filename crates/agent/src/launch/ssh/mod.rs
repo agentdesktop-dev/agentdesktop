@@ -862,6 +862,13 @@ pub(crate) fn relay_leg_authority(index: usize) -> String {
     format!("{RELAY_LEG_PREFIX}{index}{RELAY_LEG_DOMAIN}:22")
 }
 
+/// Whether `host` is under `.invalid`, the relay's own names: such a name
+/// is a leg or nothing, and never a destination for the egress gateway.
+pub(crate) fn is_relay_reserved_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "invalid" || host.ends_with(".invalid")
+}
+
 /// What a `CONNECT` target on a launch listener with legs names.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RelayLegTarget {
@@ -876,11 +883,6 @@ pub(crate) enum RelayLegTarget {
 impl RelaySshLegs {
     /// The legs of one launch, in `git.ssh.hosts` order.
     pub(crate) fn new(hosts: Vec<String>, launch_id: String) -> Self {
-        Self::with_port(hosts, launch_id, 22)
-    }
-
-    /// `new`, dialling `port` instead of 22.
-    pub(crate) fn with_port(hosts: Vec<String>, launch_id: String, port: u16) -> Self {
         let budgets = hosts
             .iter()
             .map(|_| ConnectionBudget::new(MAX_LEG_CONNECTIONS))
@@ -889,7 +891,16 @@ impl RelaySshLegs {
             hosts,
             budgets,
             launch_id,
+            port: 22,
+        }
+    }
+
+    /// `new`, dialling `port` instead of 22 (a stand-in ssh host).
+    #[cfg(test)]
+    pub(crate) fn with_port(hosts: Vec<String>, launch_id: String, port: u16) -> Self {
+        Self {
             port,
+            ..Self::new(hosts, launch_id)
         }
     }
 
@@ -903,10 +914,8 @@ impl RelaySshLegs {
     pub(crate) fn target(&self, authority: &str) -> RelayLegTarget {
         let host = authority
             .rsplit_once(':')
-            .map_or(authority, |(host, _)| host)
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if host != "invalid" && !host.ends_with(".invalid") {
+            .map_or(authority, |(host, _)| host);
+        if !is_relay_reserved_host(host) {
             return RelayLegTarget::Egress;
         }
         (0..self.hosts.len())

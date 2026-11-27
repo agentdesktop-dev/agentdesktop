@@ -226,10 +226,11 @@ pub(crate) const WINDOWS_GATEWAY_TIER: &str = "base-container";
 /// proxy, which a `gateway` request sets.
 pub(crate) const WINDOWS_GATEWAY_PROBE: &str = "baseContainerSupportsIngressHostLoopbackAllow";
 
-/// Reads the Windows executor's `--probe` answer: `Ok` when it runs boxes on
-/// the `base-container` tier and that tier allows host loopback ingress;
+/// Reads the Windows executor's `--probe` answer: `Ok` with the report's
+/// `warnings` (they do not refuse the launch) when it runs boxes on the
+/// `base-container` tier and that tier allows host loopback ingress;
 /// otherwise the reason, naming what the executor reported.
-pub(crate) fn windows_probe_allows_gateway(probe: &[u8]) -> Result<(), String> {
+pub(crate) fn windows_probe_allows_gateway(probe: &[u8]) -> Result<Vec<String>, String> {
     let report: serde_json::Value = serde_json::from_slice(probe)
         .map_err(|error| format!("the executor's probe report is not JSON: {error}"))?;
     match report.get("tier") {
@@ -250,7 +251,15 @@ pub(crate) fn windows_probe_allows_gateway(probe: &[u8]) -> Result<(), String> {
         .get("probes")
         .and_then(|probes| probes.get(WINDOWS_GATEWAY_PROBE))
     {
-        Some(serde_json::Value::Bool(true)) => Ok(()),
+        Some(serde_json::Value::Bool(true)) => Ok(report["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|warning| match warning {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .collect()),
         Some(found) => Err(format!(
             "the executor reports probes.{WINDOWS_GATEWAY_PROBE} = {found}"
         )),

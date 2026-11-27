@@ -66,6 +66,14 @@ fn not_supported() -> ProxyError {
     )
 }
 
+fn reserved_name() -> ProxyError {
+    ProxyError::new(
+        StatusCode::FORBIDDEN,
+        "egress_refused",
+        "agentdesktop proxy: names under .invalid are not reachable through the egress gateway",
+    )
+}
+
 fn bad_target() -> ProxyError {
     ProxyError::new(
         StatusCode::BAD_REQUEST,
@@ -280,24 +288,39 @@ pub(super) async fn handle(
     let Some(binding) = &config.bound else {
         return Err(not_supported());
     };
+    // Read-only lookup for a refused request: the line still says whose
+    // request it was, and the session is not kept alive by it.
+    let refuse =
+        |log: &mut RequestLog, refusal: ProxyError| -> Result<Response<ProxyBody>, ProxyError> {
+            let Some(session) = config
+                .sessions
+                .list(now_unix())
+                .into_iter()
+                .find(|session| *session.id == *binding.session)
+            else {
+                return Err(ProxyError::session_invalid());
+            };
+            if let Some(sandbox) = log.sandbox.as_mut() {
+                sandbox.session = Some(session.id);
+                sandbox.client_id = Some(session.client_id);
+            }
+            Err(refusal)
+        };
+    // A name under `.invalid` is the relay's own (an ssh leg is reached only
+    // by a `CONNECT` on a listener that has legs): it never resolves, so
+    // handing it to the gateway could only leak the name.
+    if request
+        .uri()
+        .host()
+        .is_some_and(crate::launch::ssh::is_relay_reserved_host)
+    {
+        return refuse(log, reserved_name());
+    }
     // No credential on the request: the listener is the session's. Only a
     // request that can go out keeps the session alive; one that is refused
     // for the policy must not, or a box could hold its session open forever.
     let Some(gateway) = &config.egress else {
-        // Read-only lookup: the line still says whose request it was.
-        let Some(session) = config
-            .sessions
-            .list(now_unix())
-            .into_iter()
-            .find(|session| *session.id == *binding.session)
-        else {
-            return Err(ProxyError::session_invalid());
-        };
-        if let Some(sandbox) = log.sandbox.as_mut() {
-            sandbox.session = Some(session.id);
-            sandbox.client_id = Some(session.client_id);
-        }
-        return Err(not_supported());
+        return refuse(log, not_supported());
     };
     let session = config
         .sessions

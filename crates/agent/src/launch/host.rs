@@ -271,9 +271,14 @@ pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
         let mut bytes = Vec::new();
         let _ = sender.send(io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes));
     });
-    let too_late = |mut child: Child| {
+    // Every early return stops and reaps the child first: an executor left
+    // running would outlive the refused launch.
+    let stop = |child: &mut Child| {
         let _ = child.kill();
         let _ = child.wait();
+    };
+    let too_late = |child: &mut Child| {
+        stop(child);
         Err(format!(
             "{} --probe did not answer within {}s",
             executor.display(),
@@ -283,22 +288,38 @@ pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
     let stdout = match receiver
         .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
     {
-        Ok(read) => read.map_err(run_error)?,
-        Err(_) => return too_late(child),
+        Ok(Ok(read)) => read,
+        Ok(Err(error)) => {
+            stop(&mut child);
+            return Err(run_error(error));
+        }
+        Err(_) => return too_late(&mut child),
     };
     // A process that closed its output but keeps running must not hold the
     // launch either: the same deadline bounds its exit.
     let status = loop {
-        match child.try_wait().map_err(run_error)? {
-            Some(status) => break status,
-            None if std::time::Instant::now() >= deadline => return too_late(child),
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => return too_late(&mut child),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                stop(&mut child);
+                return Err(run_error(error));
+            }
         }
     };
     if !status.success() {
         return Err(format!("{} --probe failed ({status})", executor.display()));
     }
-    super::engine::mxc::windows_probe_allows_gateway(&stdout)
+    let warnings = super::engine::mxc::windows_probe_allows_gateway(&stdout)?;
+    if !warnings.is_empty() {
+        tracing::warn!(
+            executor = %executor.display(),
+            warnings = %warnings.join("; "),
+            "the executor accepts gateway launches but reports warnings"
+        );
+    }
+    Ok(())
 }
 
 /// Runs the executor on a request file (`wxc-exec.exe <request.json>` on

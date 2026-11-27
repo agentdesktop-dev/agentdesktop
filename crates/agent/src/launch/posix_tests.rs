@@ -329,7 +329,7 @@ const WXC_PROBE: &str = include_str!("testdata/wxc-probe-base-container.json");
 #[test]
 fn the_windows_probe_report_decides_whether_a_box_can_be_confined_to_its_proxy() {
     use super::engine::mxc::windows_probe_allows_gateway as allows;
-    assert_eq!(allows(WXC_PROBE.as_bytes()), Ok(()));
+    assert_eq!(allows(WXC_PROBE.as_bytes()), Ok(Vec::new()));
 
     let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
         let mut report: serde_json::Value = serde_json::from_str(WXC_PROBE).unwrap();
@@ -365,6 +365,61 @@ fn the_windows_probe_report_decides_whether_a_box_can_be_confined_to_its_proxy()
         assert!(allows(empty).is_err(), "{empty:?}");
     }
     assert!(allows(b"").unwrap_err().contains("not JSON"));
+}
+
+#[test]
+fn an_accepted_windows_probe_report_hands_back_its_warnings() {
+    use super::engine::mxc::windows_probe_allows_gateway as allows;
+    let mut report: serde_json::Value = serde_json::from_str(WXC_PROBE).unwrap();
+    report["warnings"] = serde_json::json!(["bfscfg missing", 7]);
+    assert_eq!(
+        allows(&serde_json::to_vec(&report).unwrap()),
+        Ok(vec!["bfscfg missing".to_owned(), "7".to_owned()])
+    );
+    // A refused report stays refused whatever warnings it carries.
+    report["tier"] = "isolation-session".into();
+    assert!(allows(&serde_json::to_vec(&report).unwrap()).is_err());
+}
+
+/// The executor's warnings on an accepted probe reach the daemon log, with
+/// the executor that gave them; the launch is still allowed.
+#[cfg(unix)]
+#[test]
+fn an_executor_probe_with_warnings_is_accepted_and_its_warnings_are_logged() {
+    use std::os::unix::fs::PermissionsExt;
+    super::tests::pin_tracing_dispatchers();
+    let (logs, _guard) = super::tests::capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let mut report: serde_json::Value = serde_json::from_str(WXC_PROBE).unwrap();
+    report["warnings"] = serde_json::json!(["bfscfg missing", "second"]);
+    let probe = dir.path().join("probe.json");
+    std::fs::write(&probe, serde_json::to_vec(&report).unwrap()).unwrap();
+    let executor = dir.path().join("warning");
+    std::fs::write(
+        &executor,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --probe ] || exit 2; cat '{}'\n",
+            probe.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(host::proxy_enforcement(&executor), Ok(()));
+    let text = logs.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("reports warnings"))
+        .unwrap_or_else(|| panic!("no warning line: {text}"));
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains("bfscfg missing; second"), "{line}");
+    assert!(line.contains(&executor.display().to_string()), "{line}");
+
+    // No warnings, no line.
+    std::fs::write(&probe, WXC_PROBE).unwrap();
+    let before = logs.text().len();
+    assert_eq!(host::proxy_enforcement(&executor), Ok(()));
+    assert!(!logs.text()[before..].contains("reports warnings"));
 }
 
 #[test]

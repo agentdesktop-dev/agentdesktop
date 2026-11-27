@@ -8166,6 +8166,61 @@ async fn a_reserved_name_that_is_not_a_configured_leg_is_refused_and_a_lookalike
 }
 
 #[tokio::test]
+async fn a_proxy_form_request_for_a_leg_name_is_refused_and_no_leg_is_dialled() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let relay = leg_relay(BOX_SID).await;
+        let target = crate::launch::ssh::relay_leg_authority(0);
+        let (status, text) = raw_http(
+            relay.proxy,
+            format!("GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "egress_refused", "{text}");
+        assert_eq!(relay.dialled(), 0);
+        // The leg itself is still served by its CONNECT.
+        let _stream = relay.open_leg(0).await;
+        assert_eq!(relay.dialled(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_names_on_a_listener_without_legs_are_refused_before_the_gateway() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stub = gateway_stub(vec![StubReply::Tunnel]).await;
+        let relay = bound_relay(RelayState::Oidc, Some(stub.address), None).await;
+        for target in [
+            "ssh-leg-0.agentdesktop.invalid:22",
+            "anything.invalid:443",
+            "ANYTHING.INVALID.:443",
+            "invalid:80",
+        ] {
+            let (status, code, _) = exchange(relay.proxy, &connect_request(target, ""))
+                .await
+                .error()
+                .await;
+            assert_eq!((status, code.as_str()), (403, "egress_refused"), "{target}");
+        }
+        let (status, text) = raw_http(
+            relay.proxy,
+            "GET http://ssh-leg-0.agentdesktop.invalid:22/ HTTP/1.1\r\nHost: ssh-leg-0.agentdesktop.invalid:22\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, 403, "{text}");
+        assert_eq!(raw_error_code(&text), "egress_refused");
+        assert_eq!(stub.connections(), 0, "nothing was sent to the gateway");
+        // A name outside `.invalid` still goes to the gateway.
+        let reply = exchange(relay.proxy, &connect_request("invalid.example.com:443", "")).await;
+        assert_eq!(reply.status, 200, "{}", reply.head);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_leg_connect_from_outside_the_box_is_closed_without_a_response() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let relay = leg_relay(OTHER_SID).await;

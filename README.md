@@ -1065,13 +1065,16 @@ above; `daemon.containment.egress: allow` opts out); under `deny` and `allow`
 the box can reach every loopback listener on this machine and its LAN address
 (host loopback is allowed so it can reach the local LLM proxy), under
 `gateway` only its own relay port (see **Egress through a gateway**), and the
-clipboard is off in the box. The daemon's TLS client (to the LLM gateway, the
-egress gateway and git remotes) trusts the roots it reads at start: on
-Windows the current user's Trusted Root Certification Authorities store,
-which includes the machine's (`LocalMachine\Root`), so a private CA
-installed there is trusted; on Linux the system CA bundle found in the usual
-OpenSSL locations (for example `/etc/ssl/certs`). `SSL_CERT_FILE` or
-`SSL_CERT_DIR` in the daemon's environment replace these roots on both.
+clipboard is off in the box. The relay's connections to the LLM gateway
+and to the egress gateway trust the roots it reads when a listener starts
+(the daemon's listener at daemon start, each launch's relay listener at that
+launch): on Windows the current user's Trusted Root Certification
+Authorities store, which includes the machine's (`LocalMachine\Root`), so a
+private CA installed there is trusted; on Linux the system CA bundle found in
+the usual OpenSSL locations (for example `/etc/ssl/certs`). `SSL_CERT_FILE`
+or `SSL_CERT_DIR` in the daemon's environment replace these roots on both.
+Sign-in requests use another HTTP client, which verifies certificates with
+the operating system's verifier (`rustls-platform-verifier`) instead.
 
 The box gets no pipe to the daemon, no sign-in and no gateway credential.
 Each `run` registers a session with the local LLM proxy and gives the box only

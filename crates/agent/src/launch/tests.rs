@@ -32,9 +32,9 @@ use super::*;
 // --- Log capture helper for session logging test (AC 2)
 
 #[derive(Clone, Default)]
-struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
 
-struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for LogWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -56,7 +56,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
 }
 
 impl LogCapture {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 
@@ -73,7 +73,7 @@ impl LogCapture {
     }
 }
 
-fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
     let capture = LogCapture::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(capture.clone())
@@ -8142,9 +8142,21 @@ async fn a_windows_launch_under_gateway_is_refused_when_the_executor_does_not_co
         ..Setup::default()
     })
     .await;
+    let (logs, _guard) = capture_logs();
     let (status, body) = h.launch(&h.body()).await;
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("cannot confine a box"), "{body}");
+    // The refusal and its reason are in the daemon log too.
+    let text = logs.wait_for_text("gateway launch refused").await;
+    let line = text
+        .lines()
+        .find(|line| line.contains("gateway launch refused"))
+        .unwrap_or_else(|| panic!("no refusal line: {text}"));
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains("the processcontainer backend cannot confine a box"),
+        "{line}"
+    );
     assert!(relay.opened.lock().unwrap().is_empty());
     h.assert_untouched();
 
