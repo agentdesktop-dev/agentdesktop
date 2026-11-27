@@ -1633,3 +1633,319 @@ async fn a_result_without_an_answer_still_lists_the_watched_paths_and_keeps_the_
     assert_eq!(claude.paths[0].path, CLAUDE);
     assert_eq!(claude.violations, 1);
 }
+
+// --- Untrusted answers: bounds, and one distro's answer stays its own.
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_larger_than_the_limit_gives_failed_even_when_it_is_valid_json() {
+    let mut text = answer(vec![proc_json(10, 100, CLAUDE, 1000, false)]);
+    text.push_str(&" ".repeat(MAX_SCAN_ANSWER_BYTES));
+    let mut rig = Rig::one(text);
+    rig.tick(T0).await;
+    let result = rig.distro("Ubuntu");
+    assert_eq!(result.scanner, WslScannerState::Failed);
+    assert!(result.error.unwrap().contains("larger"));
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_just_within_the_limit_is_read() {
+    let mut text = answer(vec![proc_json(10, 100, CLAUDE, 1000, false)]);
+    text.push_str(&" ".repeat(MAX_SCAN_ANSWER_BYTES - text.len()));
+    assert_eq!(text.len(), MAX_SCAN_ANSWER_BYTES);
+    let mut rig = Rig::one(text);
+    rig.tick(T0).await;
+    assert_eq!(rig.distro("Ubuntu").scanner, WslScannerState::Ok);
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_more_processes_than_the_limit_gives_failed() {
+    let processes = (0..=MAX_SCANNED_PROCESSES as u32)
+        .map(|pid| proc_json(pid, 1, CLAUDE, 1000, false))
+        .collect();
+    let mut rig = Rig::one(answer(processes));
+    rig.tick(T0).await;
+    assert_eq!(rig.distro("Ubuntu").scanner, WslScannerState::Failed);
+    assert_eq!(rig.program("Ubuntu", "claude-code").violations, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_without_a_version_gives_failed() {
+    let text = serde_json::json!({
+        "agentdesktopVersion": "0.9.0",
+        "processes": [proc_json(10, 100, CLAUDE, 1000, false)],
+        "errors": [],
+    })
+    .to_string();
+    let mut rig = Rig::one(text);
+    rig.tick(T0).await;
+    let result = rig.distro("Ubuntu");
+    assert_eq!(result.scanner, WslScannerState::Failed);
+    assert!(result.error.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_overlong_image_or_version_from_the_scanner_is_dropped_or_cut() {
+    let long = format!("/{}", "a".repeat(MAX_PATH_BYTES));
+    let text = serde_json::json!({
+        "version": 1,
+        "agentdesktopVersion": format!("1.0\n{}", "x".repeat(10_000)),
+        "processes": [proc_json(10, 100, &long, 1000, false), proc_json(11, 101, CLAUDE, 1000, false)],
+        "errors": ["e".repeat(100_000)],
+    })
+    .to_string();
+    let mut rig = Rig::one(text);
+    rig.launch_paths.record("Ubuntu", "claude-code", &long);
+    rig.tick(T0).await;
+    let result = rig.distro("Ubuntu");
+    assert_eq!(result.scanner, WslScannerState::Ok);
+    let version = result.agentdesktop_version.unwrap();
+    assert!(
+        version.len() <= 200 && !version.contains('\n'),
+        "{version:?}"
+    );
+    // The overlong path is neither watched nor counted.
+    let claude = rig.program("Ubuntu", "claude-code");
+    assert_eq!(claude.violations, 1);
+    assert!(claude.paths.iter().all(|path| path.path != long));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bad_answer_from_one_distro_leaves_the_result_of_another_alone() {
+    let mut rig = Rig::new(&[("Ubuntu", 2), ("Debian", 2)]);
+    rig.runner.running(&["Ubuntu", "Debian"]);
+    rig.runner.scanner(
+        "Ubuntu",
+        Scanner::Stdout(answer(vec![proc_json(10, 100, CLAUDE, 1000, false)])),
+    );
+    // Debian's scanner names Ubuntu and a launcher of its own.
+    rig.runner.scanner(
+        "Debian",
+        Scanner::Stdout(answer_with(
+            vec![],
+            Some(serde_json::json!({
+                "programs": {"claude-code": {"path": "/x", "isWslLauncher": true, "executable": OTHER_CLAUDE}},
+                "paths": {},
+                "Ubuntu": {"violations": 99},
+            })),
+        )),
+    );
+    rig.tick(T0).await;
+    let ubuntu = rig.distro("Ubuntu");
+    rig.runner.scanner(
+        "Debian",
+        Scanner::Raw(vec![b'{'; MAX_SCAN_ANSWER_BYTES + 1]),
+    );
+    rig.tick(T0 + 60).await;
+    assert_eq!(rig.distro("Debian").scanner, WslScannerState::Failed);
+    // Ubuntu's own second scan moves its times on and changes nothing else.
+    let mut later = rig.distro("Ubuntu");
+    assert_eq!(later.scanned_at_unix_seconds, T0 + 60);
+    later.scanned_at_unix_seconds = T0;
+    let claude = later.programs.get_mut("claude-code").unwrap();
+    assert_eq!(claude.last_violation_unix_seconds, Some(T0 + 60));
+    claude.last_violation_unix_seconds = Some(T0);
+    assert_eq!(later, ubuntu);
+    assert!(
+        ubuntu.programs["claude-code"]
+            .paths
+            .iter()
+            .all(|path| path.path != OTHER_CLAUDE)
+    );
+}
+
+// --- How a call without an answer is told apart.
+
+fn failed_call(exit_code: Option<i32>, stderr: &[u8]) -> (WslScannerState, Option<String>) {
+    match classify(&WslOutput {
+        exit_code,
+        stdout: Vec::new(),
+        stderr: stderr.to_vec(),
+    }) {
+        CallResult::Answer(_) => panic!("an answer from a failed call"),
+        CallResult::NoAnswer(state, error) => (state, Some(error)),
+    }
+}
+
+#[test]
+fn a_missing_exec_target_as_wsl_reports_it_is_missing_and_anything_unclear_is_failed() {
+    let missing = b"<3>WSL (12) ERROR: CreateProcessCommon:640: execvpe(/usr/bin/agentdesktop) failed: No such file or directory\r\n";
+    assert_eq!(failed_call(Some(1), missing).0, WslScannerState::Missing);
+    let mut wide = Vec::new();
+    for unit in String::from_utf8_lossy(missing).encode_utf16() {
+        wide.extend(unit.to_le_bytes());
+    }
+    assert_eq!(failed_call(Some(1), &wide).0, WslScannerState::Missing);
+    for (code, stderr) in [
+        (
+            Some(1),
+            &b"execvpe(/usr/bin/agentdesktop) failed: Permission denied"[..],
+        ),
+        (Some(1), &b"No such file or directory"[..]),
+        (Some(1), &b""[..]),
+        (None, &missing[..]),
+        (Some(-1), &b"\xff\xfe\x00"[..]),
+    ] {
+        assert_eq!(
+            failed_call(code, stderr).0,
+            WslScannerState::Failed,
+            "{stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn a_scanner_that_does_not_know_the_subcommand_or_the_request_version_is_too_old() {
+    let unknown =
+        b"error: unrecognized subcommand 'wsl-scan'\n\nUsage: agentdesktop [OPTIONS] <COMMAND>\n";
+    assert_eq!(failed_call(Some(2), unknown).0, WslScannerState::TooOld);
+    // The same words with another exit code are no clap refusal.
+    assert_eq!(failed_call(Some(1), unknown).0, WslScannerState::Failed);
+    let refused = format!("{VERSION_REFUSAL} 2 (this scanner speaks version 1)\n");
+    assert_eq!(
+        failed_call(Some(2), refused.as_bytes()).0,
+        WslScannerState::TooOld
+    );
+}
+
+#[test]
+fn the_error_of_a_failed_call_is_short_and_has_no_control_characters() {
+    let mut stderr = b"\n\n  first\tline\x1b[31m".to_vec();
+    stderr.extend(vec![b'x'; 10_000]);
+    let (_, error) = failed_call(Some(7), &stderr);
+    let error = error.unwrap();
+    assert!(error.starts_with("exit code 7: first"), "{error}");
+    assert!(error.chars().count() <= 200, "{}", error.len());
+    assert!(!error.chars().any(char::is_control), "{error:?}");
+}
+
+// --- The production runner.
+
+#[test]
+fn the_runner_starts_the_program_with_the_arguments_and_environment_as_given() {
+    let command = build_command(
+        Path::new("wsl.exe"),
+        &scan_command("Ubuntu", AGENTDESKTOP, b"{}\n".to_vec()),
+    );
+    assert_eq!(command.get_program(), "wsl.exe");
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(
+        args,
+        [
+            "-d",
+            "Ubuntu",
+            "-u",
+            "root",
+            "--exec",
+            AGENTDESKTOP,
+            "wsl-scan"
+        ]
+    );
+    assert_eq!(command.get_envs().count(), 0);
+    let list = build_command(Path::new("wsl.exe"), &list_command());
+    let envs: Vec<_> = list.get_envs().collect();
+    assert_eq!(
+        envs,
+        [(
+            std::ffi::OsStr::new("WSL_UTF8"),
+            Some(std::ffi::OsStr::new("1"))
+        )]
+    );
+}
+
+#[cfg(unix)]
+mod os_runner {
+    use super::*;
+
+    fn shell(script: &str, stdin: Option<&[u8]>) -> WslCommand {
+        WslCommand {
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: vec![("WSL_UTF8".to_owned(), "1".to_owned())],
+            stdin: stdin.map(<[u8]>::to_vec),
+        }
+    }
+
+    fn runner() -> OsWslRunner {
+        OsWslRunner::new(PathBuf::from("/bin/sh"))
+    }
+
+    #[tokio::test]
+    async fn the_input_is_written_and_closed_and_the_outputs_and_code_come_back() {
+        let output = runner()
+            .run(shell(
+                r#"cat; printf '%s' "$WSL_UTF8" >&2; exit 3"#,
+                Some(b"{\"version\":1}\n"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"{\"version\":1}\n");
+        assert_eq!(output.stderr, b"1");
+        assert_eq!(output.exit_code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn without_input_the_process_reads_end_of_file() {
+        let output = runner().run(shell("cat; echo done", None)).await.unwrap();
+        assert_eq!(output.stdout, b"done\n");
+        assert_eq!(output.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn an_output_over_the_limit_stops_the_process_and_is_cut_after_the_limit() {
+        let started = std::time::Instant::now();
+        let output = runner()
+            .run(shell("while :; do printf 'xxxxxxxxxxxxxxxx'; done", None))
+            .await
+            .unwrap();
+        assert_eq!(output.stdout.len(), MAX_SCAN_ANSWER_BYTES + 1);
+        assert_ne!(output.exit_code, Some(0));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(matches!(
+            classify(&WslOutput {
+                exit_code: Some(0),
+                ..output
+            }),
+            CallResult::NoAnswer(WslScannerState::Failed, _)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_large_standard_error_does_not_block_the_call() {
+        let output = runner()
+            .run(shell("head -c 1000000 /dev/zero >&2; echo ok", None))
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"ok\n");
+        assert_eq!(output.stderr.len(), MAX_STDERR_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_at_its_timeout_kills_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let runner = runner();
+        let call =
+            tokio::time::timeout(Duration::from_millis(500), runner.run(shell(&script, None)));
+        assert!(call.await.is_err(), "the call ended on its own");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        // Gone, or a zombie until the runtime reaps it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(&stat) {
+                Err(_) => break,
+                Ok(text)
+                    if text
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('Z')) =>
+                {
+                    break;
+                }
+                Ok(_) if std::time::Instant::now() > deadline => panic!("the process still runs"),
+                Ok(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+}

@@ -213,7 +213,7 @@ pub struct WslContainmentConfig {
     /// configured, because `daemon.containment` needs it.
     pub executor: String,
     /// Absolute path of `agentdesktop` inside the distros, the program the
-    /// violation scan runs there. Default: [`DEFAULT_WSL_AGENTDESKTOP`].
+    /// violation scan runs there as root. Default: `/usr/bin/agentdesktop`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agentdesktop: Option<String>,
 }
@@ -225,8 +225,9 @@ pub const DEFAULT_WSL_AGENTDESKTOP: &str = "/usr/bin/agentdesktop";
 impl WslContainmentConfig {
     /// The path of `agentdesktop` inside the distros.
     pub fn agentdesktop_path(&self) -> &str {
-        // Not implemented yet: the configured path, else the default.
-        ""
+        self.agentdesktop
+            .as_deref()
+            .unwrap_or(DEFAULT_WSL_AGENTDESKTOP)
     }
 }
 
@@ -404,6 +405,14 @@ pub fn validate_containment_startup(
         if !wsl.executor.starts_with('/') || wsl.executor.chars().any(char::is_control) {
             return Err(
                 "daemon.containment.wsl.executor must be an absolute path inside the distro (starting with /, no control characters)"
+                    .to_owned(),
+            );
+        }
+        if let Some(agentdesktop) = &wsl.agentdesktop
+            && (!agentdesktop.starts_with('/') || agentdesktop.chars().any(char::is_control))
+        {
+            return Err(
+                "daemon.containment.wsl.agentdesktop must be an absolute path inside the distro (starting with /, no control characters)"
                     .to_owned(),
             );
         }

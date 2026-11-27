@@ -383,6 +383,16 @@ async fn daemon_info(State(state): State<AppState>) -> Json<DaemonInfo> {
             }
         }
     }
+    // What the violation scan found in the WSL distros; empty (and absent
+    // from the answer) until a scan ran, so without `daemon.containment.wsl`.
+    if let Some(ledger) = state.violation_ledger.as_ref()
+        && let Some(containment) = info.containment.as_mut()
+    {
+        containment.wsl_distros = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wsl_distros();
+    }
     Json(info)
 }
 

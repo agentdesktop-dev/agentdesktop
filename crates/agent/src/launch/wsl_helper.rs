@@ -640,7 +640,14 @@ async fn run_launch(
 
     let launch_dir = launches.join(&launch_id);
     let prepared = prepare_box(&env, &grant, profile, args, &launch_dir, forwarder_address);
-    let (executor, request_path, integrity_check, posture, cwd) = match prepared {
+    let PreparedBox {
+        executor,
+        request_path,
+        integrity_check,
+        posture,
+        cwd,
+        program_executable,
+    } = match prepared {
         Ok(prepared) => prepared,
         Err(message) => {
             super::remove_denied_stubs(&launch_dir);
@@ -660,6 +667,7 @@ async fn run_launch(
     let answers_owed = usize::from(
         mux.report(serde_json::json!({"started": {
             "cwd": cwd,
+            "executable": program_executable,
             "managedSettingsSource": posture.source,
             "managedHooksLocked": posture.hooks_locked,
             "managedMcpLocked": posture.mcp_locked,
@@ -900,10 +908,22 @@ fn resolve_executable(
     }
 }
 
+/// What [`prepare_box`] leaves for the run.
+#[cfg(target_os = "linux")]
+struct PreparedBox {
+    executor: PathBuf,
+    request_path: PathBuf,
+    integrity_check: super::IntegrityCheck,
+    posture: crate::provider::claude_code::managed::ManagedSettingsPosture,
+    /// The workspace.
+    cwd: PathBuf,
+    /// The program the box runs, as resolved: reported to the daemon, whose
+    /// violation scan watches it.
+    program_executable: PathBuf,
+}
+
 /// Builds the launch in the distro: the steps a Linux daemon runs for a
-/// launch, in its order, without the ssh broker. Returns the executor, the
-/// request file, the integrity baseline, the managed-settings state and the
-/// workspace.
+/// launch, in its order, without the ssh broker.
 #[cfg(target_os = "linux")]
 fn prepare_box(
     env: &HelperEnv,
@@ -912,16 +932,7 @@ fn prepare_box(
     args: Vec<String>,
     launch_dir: &Path,
     relay: std::net::SocketAddr,
-) -> Result<
-    (
-        PathBuf,
-        PathBuf,
-        super::IntegrityCheck,
-        crate::provider::claude_code::managed::ManagedSettingsPosture,
-        PathBuf,
-    ),
-    String,
-> {
+) -> Result<PreparedBox, String> {
     use super::engine::Engine;
     use super::plan::PathStyle;
     use super::{LaunchHost, host::HostEnvironment};
@@ -985,7 +996,7 @@ fn prepare_box(
             style: PathStyle::Posix,
             host_proxy: Some(relay),
             launch_id: grant.launch_id.clone(),
-            executable,
+            executable: executable.clone(),
             client_exe_dir: host.client_exe_dir(),
             cwd: cwd.clone(),
             args,
@@ -1039,7 +1050,14 @@ fn prepare_box(
     } else {
         crate::provider::claude_code::managed::ManagedSettingsPosture::default()
     };
-    Ok((executor, request_path, integrity_check, posture, cwd))
+    Ok(PreparedBox {
+        executor,
+        request_path,
+        integrity_check,
+        posture,
+        cwd,
+        program_executable: executable,
+    })
 }
 
 #[cfg(test)]

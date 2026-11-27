@@ -1550,7 +1550,6 @@ pub(crate) struct WslState {
     pub(crate) channels: Arc<dyn wsl_channel::ChannelPipes>,
     /// The executables the launches in each distro used; the violation scan
     /// watches them.
-    #[allow(dead_code)] // read by the channel host and the scan once they are wired
     pub(crate) launch_paths: wsl_scan::WslLaunchPaths,
 }
 
@@ -1606,6 +1605,11 @@ const WSL_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(600
 struct WslChannelHost {
     launch_id: String,
     session_id: String,
+    /// The distro and program of the launch: where the executable its
+    /// helper reports is watched.
+    distro: String,
+    program: &'static str,
+    launch_paths: wsl_scan::WslLaunchPaths,
     registry: LaunchRegistry,
     sessions: crate::llm_proxy::sessions::SessionRegistry,
     host: Arc<dyn LaunchHost>,
@@ -1614,6 +1618,11 @@ struct WslChannelHost {
 
 impl wsl_channel::ChannelHost for WslChannelHost {
     fn started(&self, started: WslLaunchStarted) {
+        // The helper's word, from the distro: kept only as an absolute path.
+        if let Some(executable) = started.executable.as_deref() {
+            self.launch_paths
+                .record(&self.distro, self.program, executable);
+        }
         self.registry.set_started(
             &self.launch_id,
             started.cwd,
@@ -1941,6 +1950,9 @@ fn grant_wsl_launch(
         host: Arc::new(WslChannelHost {
             launch_id: launch_id.clone(),
             session_id: session.id.clone(),
+            distro: distro.clone(),
+            program: profile.program,
+            launch_paths: wsl.launch_paths.clone(),
             registry: state.registry.clone(),
             sessions: state.sessions.clone(),
             host: state.host.clone(),

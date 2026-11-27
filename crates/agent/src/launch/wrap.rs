@@ -208,12 +208,75 @@ pub(crate) const VIOLATION_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Debug, Default)]
 pub(crate) struct ViolationLedger {
     programs: BTreeMap<String, ProgramViolations>,
+    /// The WSL distros scanned, by name.
+    wsl: BTreeMap<String, WslDistroLedger>,
+}
+
+/// The last scan of one WSL distro and its counts.
+#[derive(Debug)]
+struct WslDistroLedger {
+    last: super::wsl_scan::WslScanRecord,
+    scanned_at_unix_seconds: u64,
+    /// By program.
+    counts: BTreeMap<String, WslProgramCount>,
+    /// The `(pid, startTicks)` counted and still seen by the last scan that
+    /// answered: a process is counted once while it runs.
+    seen: BTreeSet<(u32, u64)>,
+}
+
+#[derive(Debug, Default)]
+struct WslProgramCount {
+    violations: u64,
+    last_unix_seconds: Option<u64>,
 }
 
 #[derive(Debug, Default)]
 struct ProgramViolations {
     seen: BTreeSet<(u32, u64)>,
     last_unix_seconds: Option<u64>,
+}
+
+impl WslDistroLedger {
+    fn posture(&self) -> agentdesktop_core::model::WslDistroPosture {
+        use agentdesktop_core::model::{WslDistroPosture, WslProgramPosture};
+
+        let mut programs = BTreeMap::new();
+        for (program, facts) in &self.last.programs {
+            let count = self.counts.get(program);
+            programs.insert(
+                program.clone(),
+                WslProgramPosture {
+                    watched: facts.watched,
+                    paths: facts.paths.clone(),
+                    launcher_present: facts.launcher_present,
+                    launcher_names_executable: facts.launcher_names_executable,
+                    violations: count.map_or(0, |count| count.violations),
+                    last_violation_unix_seconds: count.and_then(|count| count.last_unix_seconds),
+                },
+            );
+        }
+        // A program counted before and no longer watched keeps its count.
+        for (program, count) in &self.counts {
+            programs
+                .entry(program.clone())
+                .or_insert_with(|| WslProgramPosture {
+                    watched: false,
+                    paths: Vec::new(),
+                    launcher_present: None,
+                    launcher_names_executable: None,
+                    violations: count.violations,
+                    last_violation_unix_seconds: count.last_unix_seconds,
+                });
+        }
+        WslDistroPosture {
+            wsl_version: self.last.wsl_version,
+            scanned_at_unix_seconds: self.scanned_at_unix_seconds,
+            scanner: self.last.scanner,
+            error: self.last.error.clone(),
+            agentdesktop_version: self.last.agentdesktop_version.clone(),
+            programs,
+        }
+    }
 }
 
 impl ViolationLedger {
@@ -242,23 +305,54 @@ impl ViolationLedger {
     /// the scan by `(distro, pid, startTicks)`. Returns the violations that
     /// were not counted before. A result without an answer from the scanner
     /// keeps the counts. The counts of [`Self::count`] are not touched.
-    #[allow(dead_code)] // consumer: the WSL scan
+    #[cfg_attr(not(windows), allow(dead_code))] // scan consumer: the Windows daemon (and tests)
     pub(crate) fn record_wsl_scan(
         &mut self,
-        _distro: &str,
-        _scan: super::wsl_scan::WslScanRecord,
-        _now_unix_seconds: u64,
+        distro: &str,
+        scan: super::wsl_scan::WslScanRecord,
+        now_unix_seconds: u64,
     ) -> Vec<super::wsl_scan::WslViolation> {
-        todo!("count the violations of a WSL scan")
+        let answered = scan.scanner == agentdesktop_core::model::WslScannerState::Ok;
+        let entry = self
+            .wsl
+            .entry(distro.to_owned())
+            .or_insert_with(|| WslDistroLedger {
+                last: scan.clone(),
+                scanned_at_unix_seconds: now_unix_seconds,
+                counts: BTreeMap::new(),
+                seen: BTreeSet::new(),
+            });
+        let mut new = Vec::new();
+        let mut current = BTreeSet::new();
+        for violation in &scan.violations {
+            let key = (violation.pid, violation.start_ticks);
+            current.insert(key);
+            let count = entry.counts.entry(violation.program.clone()).or_default();
+            if entry.seen.insert(key) {
+                count.violations += 1;
+                new.push(violation.clone());
+            }
+            count.last_unix_seconds = Some(now_unix_seconds);
+        }
+        // A process the scanner no longer reports has ended: its key need
+        // not be kept. Without an answer nothing is known, so all are kept.
+        if answered {
+            entry.seen.retain(|key| current.contains(key));
+        }
+        entry.last = scan;
+        entry.scanned_at_unix_seconds = now_unix_seconds;
+        new
     }
 
     /// The last result of every WSL distro scanned, with the violation
     /// counts: the `wslDistros` of daemon-info. Empty until a scan ran.
-    #[allow(dead_code)] // consumer: daemon-info
     pub(crate) fn wsl_distros(
         &self,
     ) -> BTreeMap<String, agentdesktop_core::model::WslDistroPosture> {
-        todo!("the results of the WSL scans")
+        self.wsl
+            .iter()
+            .map(|(distro, entry)| (distro.clone(), entry.posture()))
+            .collect()
     }
 
     /// Distinct violations counted for `program` since daemon start.
@@ -329,7 +423,7 @@ fn canonical_executable(configured: PathBuf) -> PathBuf {
 }
 
 /// The profiled programs a `containment` policy can name, in posture order.
-fn wrap_programs() -> [&'static ProgramProfile; 3] {
+pub(super) fn wrap_programs() -> [&'static ProgramProfile; 3] {
     [&profile::CLAUDE_CODE, &profile::OPENCODE, &profile::COPILOT]
 }
 

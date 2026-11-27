@@ -871,6 +871,40 @@ where
         programs: Some(program_control),
         violation_ledger: violation_ledger.clone(),
     };
+    // The executables WSL launches used, by distro and program: the channel
+    // hosts record them, the WSL scan watches them.
+    let wsl_launch_paths = launch::wsl_scan::WslLaunchPaths::default();
+    // Runs of a wrap-mode program outside a box in a running WSL 2 distro:
+    // a report-only scan every WSL_VIOLATION_INTERVAL in a Windows user
+    // daemon with `daemon.containment.wsl`. It never starts a stopped
+    // distro on purpose: only the distros `wsl.exe` lists as running are
+    // called.
+    #[cfg(windows)]
+    if let (Some(ledger), Some(wsl)) = (
+        violation_ledger.clone(),
+        args.containment
+            .as_ref()
+            .and_then(|containment| containment.wsl.as_ref()),
+    ) {
+        let scan = launch::wsl_scan::WslScan::new(launch::wsl_scan::WslScanParts {
+            agentdesktop: wsl.agentdesktop_path().to_owned(),
+            runner: Arc::new(launch::wsl_scan::OsWslRunner::system()),
+            registry: Arc::new(launch::wsl_scan::WindowsLxss),
+            ledger,
+            launch_paths: wsl_launch_paths.clone(),
+        });
+        tokio::spawn(launch::wsl_scan::wsl_scan_loop(
+            state.config.clone(),
+            state.state_dir.clone(),
+            scan,
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0)
+            },
+        ));
+    }
     // Native runs of a wrap-mode program's managed executable become posture
     // violations: a report-only scan every VIOLATION_SCAN_INTERVAL, reading
     // the applied configuration once per tick.
@@ -998,7 +1032,7 @@ where
                 channels: Arc::new(launch::wsl_channel::OsChannelPipes {
                     daemon_sid: daemon_sid.clone(),
                 }),
-                launch_paths: launch::wsl_scan::WslLaunchPaths::default(),
+                launch_paths: wsl_launch_paths.clone(),
             }),
     };
     // Kept to tell the WSL launches' channels when the daemon stops.

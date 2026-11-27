@@ -1443,6 +1443,13 @@
       "description": "Settings for contained launches in WSL distros.",
       "type": "object",
       "properties": {
+        "agentdesktop": {
+          "description": "Absolute path of `agentdesktop` inside the distros, the program the\nviolation scan runs there as root. Default: `/usr/bin/agentdesktop`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "executor": {
           "description": "Absolute path of `lxc-exec` inside the distros; one path for every\ndistro on the machine. A WSL launch still needs the Windows executor\nconfigured, because `daemon.containment` needs it.",
           "type": "string"

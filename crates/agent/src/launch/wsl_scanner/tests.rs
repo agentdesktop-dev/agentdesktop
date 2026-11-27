@@ -579,3 +579,83 @@ mod over_a_proc_fixture {
         }
     }
 }
+
+#[cfg(unix)]
+mod beyond_the_fixture_basics {
+    use super::fixture::Host;
+    use super::*;
+
+    #[test]
+    fn a_process_whose_executable_was_replaced_while_it_runs_is_still_reported() {
+        let host = Host::new();
+        host.process(
+            110,
+            "claude",
+            &format!("{CLAUDE} (deleted)"),
+            1000,
+            5,
+            Some(OWN_NAMESPACE),
+        );
+        let answer = host.scan(&request(false, vec![watch("claude-code", &[CLAUDE])]));
+        assert_eq!(answer.processes.len(), 1);
+        assert_eq!(answer.processes[0].image, CLAUDE);
+    }
+
+    #[test]
+    fn a_process_whose_namespace_cannot_be_read_is_named_in_the_errors() {
+        let host = Host::new();
+        host.process(120, "claude", CLAUDE, 1000, 5, None);
+        host.process(121, "claude", CLAUDE, 1000, 6, Some(OWN_NAMESPACE));
+        let answer = host.scan(&request(false, vec![watch("claude-code", &[CLAUDE])]));
+        assert_eq!(answer.errors.len(), 1, "{:?}", answer.errors);
+        assert!(answer.errors[0].contains("pid 120"), "{:?}", answer.errors);
+    }
+
+    #[test]
+    fn without_its_own_namespace_the_scanner_says_so_and_counts_every_process_as_boxed() {
+        let host = Host::new();
+        std::fs::remove_file(host.proc().join("self/ns/user")).unwrap();
+        host.process(130, "claude", CLAUDE, 1000, 5, Some(OWN_NAMESPACE));
+        let answer = host.scan(&request(false, vec![watch("claude-code", &[CLAUDE])]));
+        assert!(answer.processes[0].boxed);
+        assert!(!answer.errors.is_empty());
+    }
+
+    #[test]
+    fn a_quoted_executable_in_a_launcher_is_read_without_its_quotes() {
+        let host = Host::new();
+        host.launcher(
+            "claude",
+            "#!/bin/sh\nexec \"/usr/local/bin/agentdesktop\" wsl-run --launcher \"$0\" --executable '/opt/my claude/claude' claude -- \"$@\"\n",
+        );
+        let answer = host.scan(&request(true, vec![watch("claude-code", &[])]));
+        assert_eq!(
+            answer.launchers.unwrap().programs["claude-code"]
+                .executable
+                .as_deref(),
+            Some("/opt/my claude/claude")
+        );
+    }
+
+    #[test]
+    fn a_launcher_that_names_no_absolute_executable_names_none() {
+        let host = Host::new();
+        host.launcher(
+            "claude",
+            "#!/bin/sh\nexec agentdesktop wsl-run --launcher \"$0\" --executable claude claude -- \"$@\"\n",
+        );
+        let answer = host.scan(&request(true, vec![watch("claude-code", &[])]));
+        let launcher = &answer.launchers.unwrap().programs["claude-code"];
+        assert!(launcher.is_wsl_launcher);
+        assert_eq!(launcher.executable, None);
+    }
+
+    #[test]
+    fn a_request_of_another_version_is_refused_with_the_words_the_daemon_reads() {
+        let host = Host::new();
+        let error = host
+            .line(r#"{"version":2,"posture":false,"watch":[]}"#)
+            .unwrap_err();
+        assert!(error.starts_with(VERSION_REFUSAL), "{error}");
+    }
+}
