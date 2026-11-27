@@ -234,11 +234,12 @@ impl Sim {
             for stream in [&pair.helper, &pair.daemon].into_iter().flatten() {
                 open += 1;
                 let stats = stream.stats();
+                // What this side may send and what it has queued both come
+                // out of the credit the peer granted.
                 assert!(
-                    (0..=INITIAL_CREDIT as i64).contains(&stats.send_credit),
-                    "stream {}: credit {}",
-                    pair.id,
-                    stats.send_credit
+                    stats.send_credit + stats.queued <= INITIAL_CREDIT,
+                    "stream {}: {stats:?}",
+                    pair.id
                 );
                 assert!(
                     stats.queued <= INITIAL_CREDIT,
@@ -283,6 +284,36 @@ impl Sim {
             }
             Self::settle().await;
             self.check_bounds();
+        }
+    }
+
+    /// Every stream whose ends are both still held and open moves a further
+    /// [`FLOW_CHECK`] bytes each way within a time limit: credit that was
+    /// not returned somewhere in the run stalls it.
+    async fn flow_check(&mut self) {
+        Self::settle().await;
+        self.adopt_accepted();
+        for pair in &mut self.pairs {
+            if pair.reset {
+                continue;
+            }
+            let (Some(helper), Some(daemon)) = (pair.helper.as_mut(), pair.daemon.as_mut()) else {
+                continue;
+            };
+            let id = pair.id;
+            for up in [true, false] {
+                let (writer, reader, dir) = if up {
+                    (&mut *helper, &mut *daemon, &mut pair.up)
+                } else {
+                    (&mut *daemon, &mut *helper, &mut pair.down)
+                };
+                if dir.shut || dir.eof {
+                    continue;
+                }
+                let moved =
+                    tokio::time::timeout(FLOW_CHECK_LIMIT, move_more(writer, reader, dir)).await;
+                assert!(moved.is_ok(), "stream {id}: stalled, its credit leaked");
+            }
         }
     }
 
@@ -341,6 +372,40 @@ impl Sim {
     }
 }
 
+/// What [`Sim::flow_check`] moves per direction: more than the credit, so
+/// that it has to come back.
+const FLOW_CHECK: usize = 3 * INITIAL_CREDIT;
+const FLOW_CHECK_LIMIT: Duration = Duration::from_secs(10);
+
+/// Writes [`FLOW_CHECK`] more bytes of `dir` and reads everything written
+/// so far, checking each byte against the reference.
+async fn move_more(writer: &mut Stream, reader: &mut Stream, dir: &mut Direction) {
+    let chunk: Vec<u8> = (0..FLOW_CHECK)
+        .map(|at| byte_at(dir.seed, dir.written + at))
+        .collect();
+    let target = dir.written + FLOW_CHECK;
+    let (seed, mut read) = (dir.seed, dir.read);
+    let write = writer.write_all(&chunk);
+    let take = async {
+        let mut buffer = vec![0u8; 16 * 1024];
+        while read < target {
+            let n = reader
+                .read(&mut buffer)
+                .await
+                .expect("a read in the flow check");
+            assert_ne!(n, 0, "the stream ended in the flow check");
+            for (at, byte) in buffer[..n].iter().enumerate() {
+                assert_eq!(*byte, byte_at(seed, read + at), "a byte out of place");
+            }
+            read += n;
+        }
+    };
+    let (written, ()) = tokio::join!(write, take);
+    written.expect("a write in the flow check");
+    dir.written = target;
+    dir.read = read;
+}
+
 async fn simulate(seed: u64) {
     let (a, b) = tokio::io::duplex(4096);
     let mut sim = Sim {
@@ -352,6 +417,7 @@ async fn simulate(seed: u64) {
     sim.helper.ready().await.expect("the daemon's HELLO");
     let mut noise = Noise(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     sim.run_steps(&mut noise, 400).await;
+    sim.flow_check().await;
     sim.finish().await;
 }
 

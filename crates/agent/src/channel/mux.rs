@@ -53,7 +53,7 @@ pub(crate) enum Ending {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamStats {
     /// What this side may still send before the peer returns credit.
-    pub(crate) send_credit: i64,
+    pub(crate) send_credit: usize,
     /// Bytes `poll_write` took that are not on the wire yet.
     pub(crate) queued: usize,
     /// Bytes received that the consumer has not read.
@@ -123,6 +123,8 @@ struct StreamState {
     in_turn: bool,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+    /// Whoever waits for the stream's end (the task serving it).
+    end_waker: Option<Waker>,
 }
 
 impl StreamState {
@@ -147,12 +149,19 @@ impl StreamState {
             in_turn: false,
             read_waker: None,
             write_waker: None,
+            end_waker: None,
         }
     }
 
-    /// Counts under the stream limit: neither reset nor ended both ways.
+    /// Neither reset nor ended both ways.
     fn is_open(&self) -> bool {
         self.reset.is_none() && !(self.fin_sent && self.remote_fin)
+    }
+
+    /// Counts under the stream limit: open, or still held by whoever serves
+    /// it (a reset stream's task may still be at work until it lets go).
+    fn holds_a_place(&self) -> bool {
+        self.is_open() || self.handle == Handle::Live
     }
 
     fn has_frames(&self) -> bool {
@@ -174,6 +183,9 @@ impl StreamState {
         if let Some(waker) = self.write_waker.take() {
             waker.wake();
         }
+        if let Some(waker) = self.end_waker.take() {
+            waker.wake();
+        }
     }
 
     /// Ends the stream both ways at once: what is queued either way goes.
@@ -192,7 +204,7 @@ impl StreamState {
     #[cfg(test)]
     fn stats(&self) -> StreamStats {
         StreamStats {
-            send_credit: self.send_credit as i64,
+            send_credit: self.send_credit,
             queued: self.queued,
             received: self.received,
         }
@@ -240,6 +252,7 @@ struct State {
 }
 
 impl State {
+    #[cfg(test)]
     fn open_count(&self) -> usize {
         self.streams
             .values()
@@ -341,6 +354,8 @@ impl State {
                 }
                 if self.acks_in.len() < MAX_PENDING_ACKS {
                     self.acks_in.push_back(value);
+                } else {
+                    tracing::warn!(launch_id = %self.launch_id, "WSL channel: an answer was dropped, too many are waiting");
                 }
                 if let Some(waker) = self.ack_waker.take() {
                     waker.wake();
@@ -370,7 +385,12 @@ impl State {
                     2 => StreamKind::Agent,
                     _ => return Ok(self.refuse(id, RstReason::Refused)),
                 };
-                if self.open_count() >= MAX_STREAMS {
+                let places = self
+                    .streams
+                    .values()
+                    .filter(|stream| stream.holds_a_place())
+                    .count();
+                if places >= MAX_STREAMS {
                     return Ok(self.refuse(id, RstReason::Limit));
                 }
                 self.streams
@@ -848,9 +868,9 @@ impl Mux {
     }
 
     /// The next stream the peer opened and this side admitted (daemon).
-    #[cfg_attr(not(windows), allow(dead_code))]
     /// `None` once the channel has ended. Streams over the limit or of an
     /// unknown kind are answered with `RST` and never appear here.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) async fn accept(&self) -> Option<(StreamKind, Stream)> {
         std::future::poll_fn(|cx| {
             let mut state = self.shared.lock();
@@ -892,7 +912,9 @@ impl Mux {
         }
         if state.control_out.len() >= MAX_PENDING_CONTROL {
             tracing::warn!(launch_id = %state.launch_id, "WSL channel: the peer reads nothing; an answer was not sent");
-            return Err(Ending::Protocol(Rule::Length));
+            // Not a rule the peer broke: the queue is full because it does
+            // not read.
+            return Err(Ending::Io(std::io::ErrorKind::WouldBlock));
         }
         state.control_out.push_back(bytes);
         drop(state);
@@ -915,6 +937,13 @@ impl Mux {
             Poll::Pending
         })
         .await
+    }
+
+    /// A report already received and not yet taken (daemon), without
+    /// waiting.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn queued_report(&self) -> Option<serde_json::Value> {
+        self.shared.lock().reports_in.pop_front()
     }
 
     /// Answers a report (daemon).
@@ -1025,6 +1054,25 @@ impl Stream {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn id(&self) -> u32 {
         self.id
+    }
+
+    /// Resolves once the stream is reset or the channel has ended: from then
+    /// on nobody can be answered on it, so its server can stop at once
+    /// instead of when it next touches the stream.
+    pub(crate) fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        let shared = self.shared.clone();
+        let id = self.id;
+        std::future::poll_fn(move |cx| {
+            let mut state = shared.lock();
+            let ended = state.ending.is_some();
+            match state.streams.get_mut(&id) {
+                Some(stream) if stream.reset.is_none() && !ended => {
+                    stream.end_waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+                _ => Poll::Ready(()),
+            }
+        })
     }
 
     /// A handle that reads the counters of this stream while the stream

@@ -354,6 +354,14 @@ impl RelayEntry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// The connection tasks still running.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn live_connections(&self) -> usize {
+        let mut connections = self.connections();
+        while connections.try_join_next().is_some() {}
+        connections.len()
+    }
 }
 
 impl crate::launch::wsl_channel::StreamServer for RelayEntry {
@@ -378,9 +386,15 @@ impl crate::launch::wsl_channel::StreamServer for RelayEntry {
         let mut connections = self.connections();
         // Reap what has ended, so the set holds live connections only.
         while connections.try_join_next().is_some() {}
-        connections.spawn(serve_relay_connection(
-            stream, state, config, cache, outbound,
-        ));
+        let ended = stream.ended();
+        connections.spawn(async move {
+            // A reset stream has nobody left to answer: the request in
+            // flight, or the tunnel, stops now and its place is free.
+            tokio::select! {
+                () = serve_relay_connection(stream, state, config, cache, outbound) => {}
+                () = ended => {}
+            }
+        });
     }
 }
 
@@ -499,8 +513,8 @@ impl LaunchRelay for LaunchListeners {
 }
 
 /// The uid launch listeners of Linux boxes accept connections from: the
-/// daemon's own. `None` off Linux, where boxes are told apart otherwise
-/// (by AppContainer SID or by the WSL preface).
+/// daemon's own. `None` off Linux, where boxes are told apart otherwise (by
+/// AppContainer SID; a WSL launch's streams are admitted by their pipe).
 pub(crate) fn own_uid() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {

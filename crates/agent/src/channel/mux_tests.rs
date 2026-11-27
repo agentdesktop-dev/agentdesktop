@@ -180,6 +180,21 @@ async fn a_frame_before_hello_ends_the_channel() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_frame_before_hello_gets_no_goaway_and_the_pipe_closes_without_a_byte() {
+    // Nothing goes before the daemon's HELLO, which would tell the helper
+    // the channel works: it sees the pipe end and builds no box.
+    let (mux, mut raw) = with_raw(Role::Daemon);
+    raw.send(&wire::open(1, 1)).await;
+    let mut sent = Vec::new();
+    tokio::time::timeout(5 * SECOND, raw.io.read_to_end(&mut sent))
+        .await
+        .expect("the pipe stayed open")
+        .unwrap();
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(mux.closed().await, Ending::Protocol(Rule::Order));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_second_hello_ends_the_channel() {
     daemon_ends_with(Rule::Order, vec![wire::hello_helper()]).await;
 }
@@ -336,6 +351,41 @@ async fn a_stream_that_ended_frees_its_place_under_the_limit() {
         held.push(mux.accept().await.expect("a stream").1);
     }
     assert_eq!(held.last().unwrap().id(), 2 * MAX_STREAMS as u32 + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_stream_still_held_by_its_server_keeps_its_place_under_the_limit() {
+    let (mux, mut raw) = daemon_after_hello().await;
+    let opens: Vec<Vec<u8>> = (0..MAX_STREAMS as u32)
+        .map(|n| wire::open(2 * n + 1, 1))
+        .collect();
+    raw.send(&joined(&opens)).await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_STREAMS {
+        held.push(mux.accept().await.expect("a stream").1);
+    }
+    let resets: Vec<Vec<u8>> = (0..MAX_STREAMS as u32)
+        .map(|n| wire::rst(2 * n + 1, 5))
+        .collect();
+    raw.send(&joined(&resets)).await;
+    let next = 2 * MAX_STREAMS as u32 + 1;
+    raw.send(&wire::open(next, 1)).await;
+    let rst = raw
+        .until(5 * SECOND, |got| got.frame_type == 5)
+        .await
+        .expect("no RST")
+        .pop()
+        .unwrap();
+    assert_eq!((rst.stream, rst.payload), (next, vec![2]), "reason limit");
+
+    // Once the servers let go, the places are free.
+    drop(held);
+    raw.send(&wire::open(next + 2, 1)).await;
+    let (_, admitted) = tokio::time::timeout(5 * SECOND, mux.accept())
+        .await
+        .expect("no stream admitted")
+        .unwrap();
+    assert_eq!(admitted.id(), next + 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -668,6 +718,44 @@ async fn a_stream_dropped_on_the_daemon_resets_the_helper_end() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn data_for_a_stream_shut_down_and_dropped_returns_its_credit_and_the_others_flow() {
+    let (mux, mut raw) = daemon_after_hello().await;
+    raw.send(&joined(&[wire::open(1, 1), wire::open(3, 1)]))
+        .await;
+    let (_, mut gone) = mux.accept().await.unwrap();
+    let (_, mut other) = mux.accept().await.unwrap();
+    gone.shutdown().await.unwrap();
+    drop(gone);
+    // 300 KiB for the dropped stream: more than its credit, so the peer
+    // can send it all only if the credit comes back.
+    let chunk = vec![5u8; MAX_PAYLOAD];
+    let mut credit = INITIAL_CREDIT;
+    let mut sent = 0;
+    while sent < 300 * 1024 {
+        while credit < chunk.len() {
+            let window = raw
+                .until(5 * SECOND, |got| got.frame_type == 3 && got.stream == 1)
+                .await
+                .expect("the credit of the dropped stream did not come back")
+                .pop()
+                .unwrap();
+            credit += u32::from_be_bytes(window.payload[..4].try_into().unwrap()) as usize;
+        }
+        raw.send(&wire::data(1, &chunk)).await;
+        credit -= chunk.len();
+        sent += chunk.len();
+    }
+    raw.send(&wire::data(3, b"still here")).await;
+    let mut got = [0u8; 10];
+    tokio::time::timeout(5 * SECOND, other.read_exact(&mut got))
+        .await
+        .expect("the other stream did not flow")
+        .unwrap();
+    assert_eq!(&got, b"still here");
+    assert!(tokio::time::timeout(SECOND, mux.closed()).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn revoking_resets_every_open_stream_and_then_says_goaway_revoked() {
     let (daemon, mut raw) = daemon_after_hello().await;
     raw.send(&joined(&[wire::open(1, 1), wire::open(3, 2)]))
@@ -882,8 +970,16 @@ async fn a_stream_that_is_never_read_does_not_hold_the_others_and_stays_within_i
         .await
         .expect("the other streams were held up by the stuck one");
 
-    // Let the stuck stream settle, then look at what it holds.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Let the stuck stream settle: all its credit's worth has arrived, and
+    // as nobody read it none can come back.
+    let settled = async {
+        while daemon_side.stats().received < INITIAL_CREDIT {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), settled)
+        .await
+        .expect("the stuck stream's data did not arrive");
     assert_eq!(
         taken.load(Ordering::SeqCst),
         INITIAL_CREDIT,
@@ -891,7 +987,7 @@ async fn a_stream_that_is_never_read_does_not_hold_the_others_and_stays_within_i
     );
     let sender = stuck_helper_side.stats();
     assert!(sender.queued <= INITIAL_CREDIT, "{sender:?}");
-    assert!(sender.send_credit >= 0, "{sender:?}");
+    assert_eq!(sender.send_credit, 0, "credit came back unread: {sender:?}");
     let receiver = daemon_side.stats();
     assert!(receiver.received <= INITIAL_CREDIT, "{receiver:?}");
     assert!(

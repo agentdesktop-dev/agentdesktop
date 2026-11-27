@@ -8531,3 +8531,93 @@ async fn a_second_entry_has_tunnels_of_its_own() {
     .await
     .unwrap();
 }
+
+/// An upstream that takes requests and never answers them; counts them.
+async fn silent_upstream() -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = asked.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (socket, _) = upstream.accept().await.unwrap();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(move |_: Request<Incoming>| {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::future::pending::<Result<Response<Full<Bytes>>, Infallible>>()
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    (address, asked, task)
+}
+
+#[tokio::test]
+async fn a_stream_reset_while_its_request_waits_upstream_ends_its_serving_task() {
+    use crate::channel::{MAX_STREAMS, Mux, Role, StreamKind, wire::LAUNCH};
+    use crate::launch::wsl_channel::StreamServer;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (upstream, asked, upstream_task) = silent_upstream().await;
+        let (listeners, session, _dir) = listeners_for(upstream).await;
+        let entry = listeners.relay_entry(&session.id, entry_spec()).unwrap();
+        let (helper_end, daemon_end) = tokio::io::duplex(1 << 20);
+        let helper = Mux::start(helper_end, Role::Helper, LAUNCH);
+        let daemon = Mux::start(daemon_end, Role::Daemon, LAUNCH);
+        let serving = {
+            let entry = entry.clone();
+            tokio::spawn(async move {
+                while let Some((kind, stream)) = daemon.accept().await {
+                    entry.serve(kind, stream);
+                }
+            })
+        };
+        helper.ready().await.unwrap();
+        // Kept alive, as a box's client does.
+        let request = entry_model_request(
+            Some(&session.pairing),
+            &format!("10.0.2.2:{ENTRY_BOX_PORT}"),
+        )
+        .replace("Connection: close\r\n", "");
+        // More than the stream limit: each one's place must come free.
+        for n in 0..MAX_STREAMS + 50 {
+            let mut stream = helper.open(StreamKind::Relay).unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            while asked.load(Ordering::SeqCst) <= n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Dropped without a shutdown: the stream is reset.
+            drop(stream);
+        }
+        let drained = async {
+            while entry.live_connections() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), drained)
+            .await
+            .is_err()
+        {
+            panic!(
+                "{} serving tasks outlived their reset streams",
+                entry.live_connections()
+            );
+        }
+        serving.abort();
+        upstream_task.abort();
+    })
+    .await
+    .expect("a stream past the limit was not served");
+}

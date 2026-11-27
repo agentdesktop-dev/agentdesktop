@@ -304,8 +304,9 @@ pub struct WslLaunchRequest {
     pub distro: String,
     /// Program ID: `claude-code`, `opencode` or `copilot`.
     pub program: String,
-    /// The distro-side port of the helper's forwarder. Needed under
-    /// `egress: gateway`; absent from an older helper and ignored under `deny`.
+    /// The distro-side port of the helper's forwarder, the box's relay under
+    /// every policy. The daemon refuses a request without it, or with 0; an
+    /// older helper does not send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_port: Option<u16>,
     /// The version of the channel the helper speaks over its pipes. The

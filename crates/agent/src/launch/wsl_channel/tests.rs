@@ -630,3 +630,81 @@ async fn bytes_of_a_stream_reach_its_server_and_come_back() {
         .unwrap();
     assert_eq!(data.payload, b"ping");
 }
+
+fn ended_with_drift(code: i32) -> serde_json::Value {
+    serde_json::json!({"ended": {
+        "exitCode": code,
+        "integrityDrift": true,
+        "driftPaths": ["/home/dev/.claude/settings.json"],
+    }})
+}
+
+/// The helper sends `ended` followed at once by `then` and closes its end;
+/// the exit and the drift are recorded however the channel ended.
+async fn ended_then(then: &[u8]) -> (ChannelEnd, Arc<FakeHost>) {
+    let mut s = served(1 << 16).await;
+    s.raw
+        .send(&[wire::report(&ended_with_drift(7)), then.to_vec()].concat())
+        .await;
+    drop(s.raw);
+    let end = tokio::time::timeout(5 * SECOND, s.end)
+        .await
+        .expect("the channel did not end")
+        .unwrap();
+    (end, s.host)
+}
+
+fn assert_recorded(host: &FakeHost, round: usize) {
+    let ended = host.ended.lock().unwrap();
+    assert_eq!(ended.len(), 1, "round {round}: ended was not recorded");
+    assert_eq!(ended[0].exit_code, Some(7), "round {round}");
+    assert!(ended[0].integrity_drift, "round {round}");
+    assert_eq!(ended[0].drift_paths.len(), 1, "round {round}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ended_followed_at_once_by_the_end_of_input_is_always_recorded() {
+    for round in 0..200 {
+        let (end, host) = ended_then(&[]).await;
+        assert_recorded(&host, round);
+        assert_eq!(end, ChannelEnd::Ended, "round {round}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ended_followed_at_once_by_a_broken_frame_is_still_recorded() {
+    for round in 0..50 {
+        // A frame of a type that does not exist.
+        let (_, host) = ended_then(&wire::raw(9, 0, 0, b"")).await;
+        assert_recorded(&host, round);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_after_ended_is_answered_with_an_error_before_the_goaway() {
+    let mut s = served(1 << 16).await;
+    s.raw
+        .send(
+            &[
+                wire::report(&ended_report(7)),
+                wire::report(&started_report()),
+            ]
+            .concat(),
+        )
+        .await;
+    let frames = s
+        .raw
+        .until(5 * SECOND, |got| got.frame_type == 8)
+        .await
+        .expect("no GOAWAY");
+    let kinds: Vec<u8> = frames.iter().map(|got| got.frame_type).collect();
+    assert_eq!(kinds, vec![7, 7, 8], "{frames:?}");
+    assert_eq!(frames[0].json(), serde_json::json!({"ok": true}));
+    assert!(frames[1].json()["error"].is_string(), "{:?}", frames[1]);
+    assert_eq!(frames[2].json()["reason"], "ended");
+    assert!(
+        s.host.started.lock().unwrap().is_empty(),
+        "a report after ended changed something"
+    );
+    assert_eq!(s.end.await.unwrap(), ChannelEnd::Ended);
+}

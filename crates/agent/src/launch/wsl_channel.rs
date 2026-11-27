@@ -179,6 +179,18 @@ where
     let mut reports = Reports::new(launch_id);
     let end = loop {
         tokio::select! {
+            // Reports first: one that arrived just before the pipe ended is
+            // still applied.
+            biased;
+            report = mux.next_report() => {
+                let Some(report) = report else { break None };
+                if reports.handle(report, &mux, host.as_ref()) {
+                    // What came behind `ended` is answered before the GOAWAY.
+                    reports.take_queued(&mux, host.as_ref());
+                    mux.goaway(GoawayReason::Ended);
+                    break Some(ChannelEnd::Ended);
+                }
+            }
             stop = &mut stopping, if stop_armed => {
                 if stop.is_ok() {
                     mux.goaway(GoawayReason::Stopping);
@@ -186,13 +198,6 @@ where
                 }
                 // Nobody will ask any more.
                 stop_armed = false;
-            }
-            report = mux.next_report() => {
-                let Some(report) = report else { break None };
-                if reports.handle(report, &mux, host.as_ref()) {
-                    mux.goaway(GoawayReason::Ended);
-                    break Some(ChannelEnd::Ended);
-                }
             }
             accepted = mux.accept() => {
                 let Some((kind, stream)) = accepted else { break None };
@@ -207,9 +212,16 @@ where
             }
         }
     };
+    // Reports received before the channel ended count, however it ended: an
+    // `ended` among them records the exit.
+    let ended = reports.take_queued(&mux, host.as_ref());
     // The pipe is closed once this returns, even when the peer reads nothing.
     let ending = mux.closed().await;
-    let end = end.unwrap_or(ChannelEnd::Lost(ending));
+    let end = end.unwrap_or(if ended {
+        ChannelEnd::Ended
+    } else {
+        ChannelEnd::Lost(ending)
+    });
     match &end {
         ChannelEnd::Ended => {}
         ChannelEnd::Lost(ending) => {
@@ -229,6 +241,7 @@ where
 struct Reports {
     launch_id: String,
     started: bool,
+    ended: bool,
     agent_use_second: Option<tokio::time::Instant>,
     agent_use_logged: u32,
     agent_use_skipped: u32,
@@ -239,6 +252,7 @@ impl Reports {
         Self {
             launch_id: launch_id.to_owned(),
             started: false,
+            ended: false,
             agent_use_second: None,
             agent_use_logged: 0,
             agent_use_skipped: 0,
@@ -249,6 +263,10 @@ impl Reports {
     /// recorded.
     fn handle(&mut self, report: serde_json::Value, mux: &Mux, host: &dyn ChannelHost) -> bool {
         let refuse = |message: &str| mux.ack(serde_json::json!({"error": message}));
+        if self.ended {
+            refuse("the launch has ended already");
+            return false;
+        }
         if let Some(started) = report.get("started") {
             if self.started {
                 refuse("started was reported already");
@@ -267,6 +285,7 @@ impl Reports {
         if let Some(ended) = report.get("ended") {
             return match serde_json::from_value::<WslLaunchEnded>(ended.clone()) {
                 Ok(ended) => {
+                    self.ended = true;
                     host.ended(ended);
                     mux.ack(serde_json::json!({"ok": true}));
                     true
@@ -283,6 +302,16 @@ impl Reports {
         }
         tracing::debug!(launch_id = %self.launch_id, "WSL channel: a report of an unknown kind was ignored");
         false
+    }
+
+    /// Applies the reports already received, without waiting for more.
+    /// Returns whether `ended` was among them.
+    fn take_queued(&mut self, mux: &Mux, host: &dyn ChannelHost) -> bool {
+        let mut ended = false;
+        while let Some(report) = mux.queued_report() {
+            ended |= self.handle(report, mux, host);
+        }
+        ended
     }
 
     /// Logs `agentUse` at a bounded rate, counting what it does not log.
