@@ -1777,9 +1777,12 @@ impl LaunchChild for RemoteChild {
     }
 }
 
-/// A WSL distro name: 1 to 64 characters of `A-Z a-z 0-9 . _ -`.
+/// A WSL distro name: 1 to 64 characters of `A-Z a-z 0-9 . _ -`, not
+/// starting with `-`, so that it is never read as an option where it is an
+/// argument (`wsl.exe -d <name>`).
 pub(crate) fn wsl_distro_name_ok(name: &str) -> bool {
     (1..=64).contains(&name.len())
+        && !name.starts_with('-')
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -1805,7 +1808,8 @@ async fn wsl_launch(
     };
     if !wsl_distro_name_ok(&request.distro) {
         return Err(bad_request(
-            "distro must be 1 to 64 characters of A-Z a-z 0-9 . _ -".to_owned(),
+            "distro must be 1 to 64 characters of A-Z a-z 0-9 . _ - and not start with -"
+                .to_owned(),
         ));
     }
     let forbidden = |message: &str| (StatusCode::FORBIDDEN, message.to_owned());

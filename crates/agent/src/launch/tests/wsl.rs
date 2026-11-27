@@ -177,6 +177,14 @@ fn a_distro_name_that_is_empty_too_long_or_has_other_characters_is_refused() {
     }
 }
 
+#[test]
+fn a_distro_name_that_starts_with_a_hyphen_is_refused() {
+    for name in ["-", "-d", "--help", "-Ubuntu"] {
+        assert!(!wsl_distro_name_ok(name), "{name:?}");
+    }
+    assert!(wsl_distro_name_ok("Ubuntu-"));
+}
+
 // ================================================================ refusals
 
 #[tokio::test(start_paused = true)]
