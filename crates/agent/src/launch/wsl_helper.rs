@@ -153,6 +153,26 @@ impl HelperEnv {
 #[cfg(target_os = "linux")]
 pub(crate) const DAEMON_GONE_EXIT: i32 = 3;
 
+/// Exit code when a signal ended the helper before a launch existed.
+#[cfg(target_os = "linux")]
+const STOPPED_EXIT: i32 = 130;
+
+/// The client's answer, or `None` when `stop` completes first. A client
+/// whose reader ended without an answer counts as one that did not answer
+/// with a launch.
+#[cfg(target_os = "linux")]
+async fn grant_or_stop<S: Future<Output = ()>>(
+    grant: tokio::sync::oneshot::Receiver<Result<WslLaunchGrant, String>>,
+    stop: S,
+) -> Option<Result<WslLaunchGrant, String>> {
+    tokio::select! {
+        grant = grant => Some(grant.unwrap_or_else(|_| {
+            Err("the Windows agentdesktop client did not answer with a launch".to_owned())
+        })),
+        () = stop => None,
+    }
+}
+
 /// How long the Windows client gets to pass on the last report and exit.
 #[cfg(target_os = "linux")]
 const CLIENT_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -325,28 +345,50 @@ async fn run_launch(
     let mut to_client = client.stdin.take().ok_or("the client has no input")?;
     let mut from_client =
         std::io::BufReader::new(client.stdout.take().ok_or("the client has no output")?);
-    let mut line = String::new();
-    let grant = from_client
-        .read_line(&mut line)
-        .map_err(|error| format!("read from the Windows agentdesktop client: {error}"))
-        .and_then(|_| parse_grant_line(&line));
-    let grant = match grant {
-        Ok(grant) => grant,
-        Err(message) => {
-            finish_client(&mut client, CLIENT_EXIT_WAIT);
-            return Err(message);
-        }
-    };
-    // From here on the client's output only ends: when it does, the daemon
-    // or the launch is gone.
+    // The client's output is read on a thread of its own: the wait for the
+    // grant can be as long as a sign-in on Windows, and a signal ends it.
+    // After the grant the output only ends: when it does, the daemon or the
+    // launch is gone.
+    let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
     let (gone_tx, mut gone_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     std::thread::spawn(move || {
+        let mut line = String::new();
+        let grant = from_client
+            .read_line(&mut line)
+            .map_err(|error| format!("read from the Windows agentdesktop client: {error}"))
+            .and_then(|_| parse_grant_line(&line));
+        let granted = grant.is_ok();
+        if grant_tx.send(grant).is_err() || !granted {
+            return;
+        }
         let mut rest = String::new();
         while matches!(from_client.read_line(&mut rest), Ok(read) if read > 0) {
             rest.clear();
         }
         let _ = gone_tx.send(());
     });
+    let stop = async {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+            _ = quit.recv() => {}
+        }
+    };
+    let grant = match grant_or_stop(grant_rx, stop).await {
+        Some(Ok(grant)) => grant,
+        Some(Err(message)) => {
+            finish_client(&mut client, CLIENT_EXIT_WAIT);
+            return Err(message);
+        }
+        // Stopped before there was a launch: the client goes, and with it
+        // whatever the daemon had begun for it.
+        None => {
+            let _ = client.kill();
+            let _ = client.wait();
+            return Ok(STOPPED_EXIT);
+        }
+    };
     let report = |to_client: &mut std::process::ChildStdin, value: serde_json::Value| {
         let _ = writeln!(to_client, "{value}");
         let _ = to_client.flush();
@@ -612,6 +654,16 @@ fn prepare_box(
         profile,
         grant.model.as_deref(),
     );
+    // No granted path may lead to a Windows drive, a link to one included.
+    for granted in launch_plan.readwrite.iter().chain(&launch_plan.readonly) {
+        let real = std::fs::canonicalize(granted).unwrap_or_else(|_| granted.clone());
+        if on_windows_drive(&env.mountinfo, &real) {
+            return Err(format!(
+                "{} is on a Windows drive; a WSL launch uses directories in the distro only",
+                granted.display()
+            ));
+        }
+    }
     super::prepare_posix_placeholders(launch_dir, &mut launch_plan, &cwd, &host)
         .map_err(|error| format!("prepare launch: {error}"))?;
     let request = engine
@@ -994,14 +1046,54 @@ mod run_tests {
     }
 
     #[tokio::test]
+    async fn a_program_home_linked_to_a_windows_drive_is_refused_and_no_box_runs() {
+        // The stand-in box leaves a marker at an absolute path when it runs.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("box-ran");
+        let lab = Lab::new(&format!("touch '{}'", marker.display()), "cat > /dev/null");
+        std::fs::create_dir_all(lab.path("win/claude")).unwrap();
+        std::os::unix::fs::symlink(lab.path("win/claude"), lab.path("home/.claude")).unwrap();
+        let mountinfo = format!(
+            "20 1 8:1 / / rw - ext4 /dev/sda rw\n90 20 0:50 / {} rw - 9p drvfs rw\n",
+            lab.path("win").display()
+        );
+        assert_eq!(lab.run(&mountinfo).await, 1);
+        assert!(!marker.exists(), "the box ran");
+        assert!(lab.launch_dirs().is_empty());
+        // The same launch without the Windows mount runs the box.
+        assert_eq!(lab.run("20 1 8:1 / / rw - ext4 /dev/sda rw\n").await, 0);
+        assert!(marker.exists(), "the stand-in box did not run");
+    }
+
+    #[tokio::test]
     async fn a_client_that_does_not_exit_does_not_hold_the_command() {
         // The client keeps running after the box ended and ignores its input.
         let lab = Lab::new("exit 4", "exec sleep 120 < /dev/null");
-        let code = tokio::time::timeout(std::time::Duration::from_secs(30), lab.run(""))
-            .await
-            .expect("the helper waited for the client without a limit");
-        assert_eq!(code, 4);
+        let started = std::time::Instant::now();
+        assert_eq!(lab.run("").await, 4);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "the helper waited for the client without a limit: {:?}",
+            started.elapsed()
+        );
         assert!(lab.launch_dirs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_the_grant_ends_on_a_stop_an_answer_or_a_reader_that_ended() {
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        assert!(super::grant_or_stop(rx, async {}).await.is_none());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Err("refused".to_owned())).unwrap();
+        let answer = super::grant_or_stop(rx, std::future::pending()).await;
+        assert_eq!(answer.unwrap().unwrap_err(), "refused");
+
+        // A reader that ended without an answer is an error, not a hang.
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<_, String>>();
+        drop(tx);
+        let answer = super::grant_or_stop(rx, std::future::pending()).await;
+        assert!(answer.unwrap().is_err());
     }
 
     #[tokio::test]

@@ -1663,9 +1663,10 @@ impl LaunchChild for RemoteChild {
         0
     }
 
-    /// Ends a launch that has not reported its end by ending its client,
-    /// which stops the box. After the report the client is on its way out
-    /// and is left to finish.
+    /// Ends the client of a launch that has not reported its end. The box
+    /// is stopped by the helper, which sees the client or its `wait` request
+    /// end. After the report the client is on its way out and is left to
+    /// finish.
     fn kill(&mut self) -> io::Result<()> {
         let reported = self
             .state
