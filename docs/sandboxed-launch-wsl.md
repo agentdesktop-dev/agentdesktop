@@ -67,6 +67,21 @@ On Windows:
 
   `wsl.executor` is the path of `lxc-exec` inside the distros; it is one path
   for every distro on the machine.
+- The managed program for each harness, in the `containment` policy (local
+  config or delivered by the controller):
+
+  ```yaml
+  containment:
+    programs:
+      claudeCode:
+        linuxExecutable: /opt/anthropic/claude-code/claude
+  ```
+
+  The launcher is installed under the harness's own name ahead of the vendor
+  binary on PATH. Without this entry the helper looks the program up on PATH,
+  finds the launcher, and the launch ends with "refusing to launch ... from
+  inside an agentdesktop box". A Windows native launch of the same program
+  additionally needs `executable` in that entry.
 - WSL2 with mirrored networking, in `%USERPROFILE%\.wslconfig`:
 
   ```ini
