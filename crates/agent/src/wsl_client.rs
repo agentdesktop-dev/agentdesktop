@@ -67,6 +67,39 @@ where
     }
 }
 
+/// Opens the launch's pipe with `open` and keeps it only when the process
+/// serving it, as `server_pid` reads it, is `daemon_pid`: the daemon that
+/// granted the launch. Another process (one that took the name while the
+/// daemon rebound it) gets no byte; the pipe is dropped at once.
+pub(crate) async fn open_from_daemon<P, F, Fut, S>(
+    open: F,
+    daemon_pid: Option<u32>,
+    server_pid: S,
+) -> std::io::Result<P>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = std::io::Result<P>>,
+    S: FnOnce(&P) -> std::io::Result<u32>,
+{
+    let pipe = open().await?;
+    let Some(daemon_pid) = daemon_pid else {
+        return Err(std::io::Error::other(
+            "the process id of the daemon is unknown; its pipe cannot be checked",
+        ));
+    };
+    match server_pid(&pipe) {
+        Ok(pid) if pid == daemon_pid => Ok(pipe),
+        Ok(pid) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("the pipe is served by process {pid}, not by the daemon ({daemon_pid})"),
+        )),
+        Err(error) => Err(std::io::Error::new(
+            error.kind(),
+            format!("the process serving the pipe is unknown: {error}"),
+        )),
+    }
+}
+
 /// Moves bytes between `stdin` and `pipe`, and `pipe` and `stdout`, until
 /// one side ends; returns the exit code: 0 when stdin ended (what was read
 /// is written to the pipe first, then the pipe is closed; the stdout thread
@@ -276,6 +309,25 @@ fn raw_stdio() -> std::io::Result<(std::fs::File, std::fs::File)> {
     Ok(files)
 }
 
+/// The process at the server end of the launch's pipe
+/// (`GetNamedPipeServerProcessId`).
+#[cfg(windows)]
+fn pipe_server_pid(
+    pipe: &tokio::net::windows::named_pipe::NamedPipeClient,
+) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    let mut pid = 0u32;
+    // SAFETY: the handle is a connected client pipe; `pid` is a valid
+    // out-parameter.
+    let ok = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as _, &mut pid) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(pid)
+}
+
 /// The `wsl-launch` command: asks the daemon at `socket` for the grant and
 /// pumps the channel. Returns 0 when stdin ended, 1 when the launch was
 /// refused or has no pipe, 3 when the pipe ended.
@@ -285,9 +337,17 @@ pub(crate) async fn run(
 ) -> i32 {
     // The terminal's Ctrl+C belongs to the helper and its box.
     crate::launch::console::ignore_ctrl_c();
-    let request_grant = || async move {
+    // The daemon that granted the launch: the launch's pipe must be its.
+    let daemon_pid = std::sync::OnceLock::new();
+    let request_grant = || async {
         crate::cli::request_wsl_grant(socket, &request)
             .await
+            .map(|(grant, pid)| {
+                if let Some(pid) = pid {
+                    let _ = daemon_pid.set(pid);
+                }
+                grant
+            })
             .map_err(|(status, message)| GrantFailure { status, message })
     };
     #[cfg(windows)]
@@ -299,7 +359,14 @@ pub(crate) async fn run(
                 return 1;
             }
         };
-        launch(request_grant, open_channel_pipe, stdin, stdout).await
+        let open_pipe = |launch_id: String| {
+            open_from_daemon(
+                || open_channel_pipe(launch_id),
+                daemon_pid.get().copied(),
+                pipe_server_pid,
+            )
+        };
+        launch(request_grant, open_pipe, stdin, stdout).await
     }
     #[cfg(not(windows))]
     {

@@ -565,13 +565,15 @@ fn wsl_launch_request(
     }
 }
 
-/// Asks the daemon for the grant of a launch in a WSL distro. A refusal is
-/// the status (0 without one) and the message the helper is shown.
+/// Asks the daemon for the grant of a launch in a WSL distro, with the
+/// process id of the daemon that answered (where the transport has one). A
+/// refusal is the status (0 without one) and the message the helper is
+/// shown.
 pub(crate) async fn request_wsl_grant(
     socket: &Path,
     request: &agentdesktop_core::model::WslLaunchRequest,
-) -> Result<agentdesktop_core::model::WslLaunchGrant, (u16, String)> {
-    client::post_json_response(socket, "/v1/launch/wsl", request)
+) -> Result<(agentdesktop_core::model::WslLaunchGrant, Option<u32>), (u16, String)> {
+    client::post_json_response_with_server_pid(socket, "/v1/launch/wsl", request)
         .await
         .map_err(|error| {
             let status = error

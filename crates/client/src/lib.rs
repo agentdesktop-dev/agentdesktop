@@ -366,6 +366,15 @@ async fn exchange(
     json: Option<Vec<u8>>,
 ) -> anyhow::Result<(hyper::StatusCode, Bytes)> {
     let stream = connect(endpoint).await?;
+    exchange_on(stream, method, path, json).await
+}
+
+async fn exchange_on(
+    stream: LocalStream,
+    method: &str,
+    path: &str,
+    json: Option<Vec<u8>>,
+) -> anyhow::Result<(hyper::StatusCode, Bytes)> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .context("start HTTP connection")?;
@@ -417,6 +426,49 @@ where
         return Err(status_error(status, &body));
     }
     serde_json::from_slice(&body).context("decode daemon response")
+}
+
+/// [`post_json_response`], with the process id of the daemon that answered:
+/// the server end of the pipe the request went over, so that the caller can
+/// tell whether another pipe is served by the same process. `None` where the
+/// transport has no such id (a Unix socket).
+pub async fn post_json_response_with_server_pid<B, T>(
+    endpoint: &Path,
+    path: &str,
+    body: &B,
+) -> anyhow::Result<(T, Option<u32>)>
+where
+    B: Serialize,
+    T: DeserializeOwned,
+{
+    let json = serde_json::to_vec(body).context("encode request body")?;
+    let stream = connect(endpoint).await?;
+    let server_pid = server_pid(&stream);
+    let (status, body) = exchange_on(stream, "POST", path, Some(json)).await?;
+    if !status.is_success() {
+        return Err(status_error(status, &body));
+    }
+    let value = serde_json::from_slice(&body).context("decode daemon response")?;
+    Ok((value, server_pid))
+}
+
+#[cfg(unix)]
+fn server_pid(_stream: &LocalStream) -> Option<u32> {
+    None
+}
+
+/// The process at the server end of a connected pipe
+/// (`GetNamedPipeServerProcessId`); `None` when it cannot be read.
+#[cfg(windows)]
+fn server_pid(stream: &LocalStream) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    let mut pid = 0u32;
+    // SAFETY: the handle is a connected client pipe; `pid` is a valid
+    // out-parameter.
+    let ok = unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle() as _, &mut pid) };
+    (ok != 0).then_some(pid)
 }
 
 /// Sends a DELETE; any 2xx is success and the body is not decoded. A non-2xx

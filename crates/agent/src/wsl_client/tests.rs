@@ -369,6 +369,52 @@ async fn a_refused_request_prints_the_status_and_message_and_opens_no_pipe() {
     drop(tx);
 }
 
+#[tokio::test]
+async fn a_pipe_served_by_another_process_than_the_daemon_gets_no_byte_and_no_grant() {
+    const DAEMON: u32 = 4242;
+    for (daemon_pid, served_by, admitted) in [
+        (Some(DAEMON), Ok(DAEMON), true),
+        (Some(DAEMON), Ok(DAEMON + 1), false),
+        (Some(DAEMON), Err(std::io::ErrorKind::NotFound), false),
+        (None, Ok(DAEMON), false),
+    ] {
+        let log = Log::default();
+        let out = FakeStdout::new(&log);
+        let (tx, input) = stdin();
+        let (client, mut server) = pipe();
+        let running = tokio::spawn(launch(
+            || async { Ok(grant(Some(1), None)) },
+            move |_| {
+                open_from_daemon(
+                    || async { Ok(client) },
+                    daemon_pid,
+                    move |_: &DuplexStream| served_by.map_err(std::io::Error::from),
+                )
+            },
+            input,
+            out.clone(),
+        ));
+        let case = format!("{daemon_pid:?} {served_by:?}");
+        if admitted {
+            assert!(out.has(1).await, "{case}");
+            let printed: WslLaunchGrant = serde_json::from_value(the_line(&out)).unwrap();
+            assert_eq!(printed.channel, Some(1), "{case}");
+            drop(tx);
+            assert_eq!(within(5, running).await.unwrap(), 0, "{case}");
+            continue;
+        }
+        assert_eq!(within(5, running).await.unwrap(), 1, "{case}");
+        let line = the_line(&out);
+        assert!(line["error"]["message"].is_string(), "{case}: {line}");
+        assert!(line.get("pairing").is_none(), "{case}: {line}");
+        // The process at the other end got nothing, and its pipe closed.
+        let mut got = Vec::new();
+        within(2, server.read_to_end(&mut got)).await.unwrap();
+        assert!(got.is_empty(), "{case}: {got:?}");
+        drop(tx);
+    }
+}
+
 // --- Opening the pipe.
 
 fn busy() -> std::io::Error {
