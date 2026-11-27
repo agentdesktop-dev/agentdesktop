@@ -351,6 +351,7 @@ fn process(pid: u32, ticks: u64, image: &str, uid: u32, boxed: bool) -> ScannedP
         image: image.to_owned(),
         uid,
         boxed,
+        matched: None,
     }
 }
 

@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 /// The version of the request and the answer.
 pub(crate) const SCAN_VERSION: u32 = 1;
 
+/// How the scanner starts its message when it cannot see the processes.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const BLIND_REFUSAL: &str = "wsl-scan: cannot scan the processes";
+
 /// How the scanner starts its message when it refuses a request of another
 /// version: the daemon reads it as a scanner older than itself.
 pub(crate) const VERSION_REFUSAL: &str = "wsl-scan: unsupported request version";
@@ -72,6 +76,11 @@ pub(crate) struct ScannedProcess {
     /// The process is in another user namespace than the scanner: it is in
     /// a box. A process whose namespace cannot be read counts as boxed.
     pub boxed: bool,
+    /// The watched path the image matched through when the image is that
+    /// path's resolved form (a link, or `..` in the path) and not the path
+    /// as it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -126,14 +135,31 @@ const LAUNCHER_READ_LIMIT: u64 = 64 * 1024;
 #[cfg(target_os = "linux")]
 const REQUEST_READ_LIMIT: u64 = 1024 * 1024;
 
+/// The most watched paths one request is scanned for; the rest are left out.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+const MAX_WATCHED_PATHS: usize = 256;
+
+/// How long the subcommand may run before it ends itself: shorter than the
+/// time the daemon gives the call, so that a scanner that hangs does not
+/// outlive the call by long.
+#[cfg(target_os = "linux")]
+pub(crate) const SCANNER_DEADLINE_SECONDS: u32 = 10;
+
 /// What `readlink` on `/proc/<pid>/exe` appends when the file was replaced
 /// or removed while the process runs (an update of the program).
 #[cfg(any(target_os = "linux", all(test, unix)))]
 const DELETED_SUFFIX: &str = " (deleted)";
 
 /// Scans for the processes and, when asked, the posture.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(all(test, unix))]
 pub(crate) fn scan(request: &ScanRequest, env: &ScanEnv) -> ScanAnswer {
+    scan_and_blindness(request, env).0
+}
+
+/// [`scan`], and why its answer would say nothing about the processes: the
+/// scanner cannot read the process list or its own user namespace.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn scan_and_blindness(request: &ScanRequest, env: &ScanEnv) -> (ScanAnswer, Option<String>) {
     let mut errors = Vec::new();
     let launchers: BTreeMap<String, LauncherInfo> = request
         .watch
@@ -154,14 +180,20 @@ pub(crate) fn scan(request: &ScanRequest, env: &ScanEnv) -> ScanAnswer {
         .flat_map(|program| program.paths.iter().cloned())
         .chain(launcher_paths)
     {
+        if watched.len() >= MAX_WATCHED_PATHS {
+            errors.push(format!(
+                "more than {MAX_WATCHED_PATHS} watched paths; the rest are not scanned"
+            ));
+            break;
+        }
         if !watched.contains(&path) {
             watched.push(path);
         }
     }
-    let processes = if watched.is_empty() {
-        Vec::new()
+    let (processes, blind) = if watched.is_empty() {
+        (Vec::new(), None)
     } else {
-        scan_processes(env.proc_root, &watched, &mut errors)
+        scan_processes(env.proc_root, &match_targets(&watched), &mut errors)
     };
     let launchers = request.posture.then(|| LauncherPosture {
         paths: watched
@@ -170,38 +202,63 @@ pub(crate) fn scan(request: &ScanRequest, env: &ScanEnv) -> ScanAnswer {
             .collect(),
         programs: launchers,
     });
-    ScanAnswer {
+    let answer = ScanAnswer {
         version: SCAN_VERSION,
         agentdesktop_version: env.agentdesktop_version.to_owned(),
         processes,
         launchers,
         errors,
-    }
+    };
+    (answer, blind)
 }
 
-/// The processes under `proc_root` whose executable is one of `watched`.
-/// A process that cannot be identified (no executable, no start time, no
-/// uid) is skipped: it is gone or a kernel thread.
+/// What an image is compared with: each watched path as it was asked for,
+/// then the resolved form of each one that resolves to another path, with
+/// the path it came from. Resolved once per request.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn match_targets(watched: &[String]) -> Vec<(String, Option<String>)> {
+    let mut targets: Vec<(String, Option<String>)> =
+        watched.iter().map(|path| (path.clone(), None)).collect();
+    for path in watched {
+        let Ok(resolved) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        let Some(resolved) = resolved.to_str() else {
+            continue;
+        };
+        if resolved != path && !targets.iter().any(|(target, _)| target == resolved) {
+            targets.push((resolved.to_owned(), Some(path.clone())));
+        }
+    }
+    targets
+}
+
+/// The processes under `proc_root` whose executable is one of `targets`,
+/// and why the scan is blind when it is. A process that cannot be
+/// identified (no executable, no start time, no uid) is skipped: it is gone
+/// or a kernel thread.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn scan_processes(
     proc_root: &Path,
-    watched: &[String],
+    targets: &[(String, Option<String>)],
     errors: &mut Vec<String>,
-) -> Vec<ScannedProcess> {
+) -> (Vec<ScannedProcess>, Option<String>) {
     let entries = match std::fs::read_dir(proc_root) {
         Ok(entries) => entries,
         Err(error) => {
-            errors.push(format!("read {}: {error}", proc_root.display()));
-            return Vec::new();
+            let message = format!("read {}: {error}", proc_root.display());
+            errors.push(message.clone());
+            return (Vec::new(), Some(message));
         }
     };
-    let own_namespace = match std::fs::read_link(proc_root.join("self/ns/user")) {
-        Ok(namespace) => Some(namespace),
+    let (own_namespace, blind) = match std::fs::read_link(proc_root.join("self/ns/user")) {
+        Ok(namespace) => (Some(namespace), None),
         Err(error) => {
             // Without its own namespace the scanner cannot tell a box from
             // the distro: every process counts as boxed, and that is said.
-            errors.push(format!("read the scanner's own user namespace: {error}"));
-            None
+            let message = format!("read the scanner's own user namespace: {error}");
+            errors.push(message.clone());
+            (None, Some(message))
         }
     };
     let mut processes = Vec::new();
@@ -220,9 +277,9 @@ fn scan_processes(
         };
         let exe = exe.to_string_lossy();
         let image = exe.strip_suffix(DELETED_SUFFIX).unwrap_or(&exe);
-        if !watched.iter().any(|path| path == image) {
+        let Some((_, matched)) = targets.iter().find(|(target, _)| target == image) else {
             continue;
-        }
+        };
         let Some(start_ticks) = std::fs::read_to_string(dir.join("stat"))
             .ok()
             .and_then(|stat| start_ticks(&stat))
@@ -252,10 +309,11 @@ fn scan_processes(
             image: image.to_owned(),
             uid,
             boxed,
+            matched: matched.clone(),
         });
     }
     processes.sort_by_key(|process| process.pid);
-    processes
+    (processes, blind)
 }
 
 /// Field 22 of `/proc/<pid>/stat`, read after the last `)` so that a
@@ -285,17 +343,31 @@ fn real_uid(status: &str) -> Option<u32> {
 fn launcher_info(program: &str, launcher_dir: &Path) -> Option<LauncherInfo> {
     use std::io::Read;
 
+    use std::os::unix::fs::OpenOptionsExt;
+
     let profile = super::profile::program_profile(program)?;
     let path = launcher_dir.join(profile.exe_name.trim_end_matches(".exe"));
-    let file = std::fs::File::open(&path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    // Looked at before it is opened: a FIFO would block the open, and a
+    // device can act on it. Only a regular file is a launcher.
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
         return None;
     }
-    let mut bytes = Vec::new();
-    let read = file.take(LAUNCHER_READ_LIMIT).read_to_end(&mut bytes);
-    let (is_wsl_launcher, executable) = match read {
-        Ok(_) => wsl_launcher(&String::from_utf8_lossy(&bytes)),
-        Err(_) => (false, None),
+    let (is_wsl_launcher, executable) = if metadata.len() > LAUNCHER_READ_LIMIT {
+        (false, None)
+    } else {
+        // Non-blocking, in case the file was swapped since it was looked at.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&path)
+            .ok()
+            .filter(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()));
+        let mut bytes = Vec::new();
+        match file.map(|file| file.take(LAUNCHER_READ_LIMIT).read_to_end(&mut bytes)) {
+            Some(Ok(_)) => wsl_launcher(&String::from_utf8_lossy(&bytes)),
+            _ => (false, None),
+        }
     };
     Some(LauncherInfo {
         path: path.to_string_lossy().into_owned(),
@@ -400,8 +472,9 @@ fn path_state(path: &Path) -> PathState {
 }
 
 /// One request line to one answer line (without the newline). An error is a
-/// line that is no request this scanner knows; the caller prints it to
-/// standard error and exits non-zero.
+/// line that is no request this scanner knows, or a scan that cannot see the
+/// processes (an answer would read as "nothing found"); the caller prints it
+/// to standard error and exits non-zero.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) fn answer_line(input: &str, env: &ScanEnv) -> Result<String, String> {
     let request: ScanRequest = serde_json::from_str(input.trim_end_matches(['\r', '\n']))
@@ -412,23 +485,33 @@ pub(crate) fn answer_line(input: &str, env: &ScanEnv) -> Result<String, String> 
             request.version
         ));
     }
-    serde_json::to_string(&scan(&request, env))
-        .map_err(|error| format!("wsl-scan: encode the answer: {error}"))
+    let (answer, blind) = scan_and_blindness(&request, env);
+    if let Some(reason) = blind {
+        return Err(format!("{BLIND_REFUSAL}: {reason}"));
+    }
+    serde_json::to_string(&answer).map_err(|error| format!("wsl-scan: encode the answer: {error}"))
 }
 
-/// The `wsl-scan` subcommand: reads one line from standard input, writes the
-/// answer to standard output and returns the exit code.
+/// The `wsl-scan` subcommand: ends itself after
+/// [`SCANNER_DEADLINE_SECONDS`], refuses to run from a binary that is not
+/// root-owned or that others can write, reads one line from standard input,
+/// writes the answer to standard output and returns the exit code.
 #[cfg(target_os = "linux")]
 pub(crate) fn run_stdio() -> i32 {
-    use std::io::{BufRead, Read, Write};
+    use std::io::Write;
 
-    let mut line = String::new();
-    let stdin = std::io::stdin();
-    let mut input = std::io::BufReader::new(stdin.lock().take(REQUEST_READ_LIMIT));
-    if let Err(error) = input.read_line(&mut line) {
-        eprintln!("wsl-scan: read the request: {error}");
-        return 2;
+    arm_deadline(SCANNER_DEADLINE_SECONDS);
+    if let Err(message) = own_binary_check() {
+        eprintln!("{message}");
+        return 1;
     }
+    let line = match read_request() {
+        Ok(line) => line,
+        Err(error) => {
+            eprintln!("wsl-scan: read the request: {error}");
+            return 2;
+        }
+    };
     let env = ScanEnv {
         proc_root: Path::new("/proc"),
         launcher_dir: Path::new("/usr/local/bin"),
@@ -447,9 +530,72 @@ pub(crate) fn run_stdio() -> i32 {
         }
         Err(message) => {
             eprintln!("{message}");
-            2
+            if message.starts_with(BLIND_REFUSAL) {
+                1
+            } else {
+                2
+            }
         }
     }
+}
+
+/// `SIGALRM` after `seconds`: its default action ends the process, also
+/// one blocked in a read.
+#[cfg(target_os = "linux")]
+fn arm_deadline(seconds: u32) {
+    // SAFETY: alarm has no preconditions.
+    unsafe {
+        libc::alarm(seconds);
+    }
+}
+
+/// The one request line from standard input, at most
+/// [`REQUEST_READ_LIMIT`] bytes.
+#[cfg(target_os = "linux")]
+fn read_request() -> std::io::Result<String> {
+    use std::io::{BufRead, Read};
+
+    let mut line = String::new();
+    let stdin = std::io::stdin();
+    let mut input = std::io::BufReader::new(stdin.lock().take(REQUEST_READ_LIMIT));
+    input.read_line(&mut line)?;
+    Ok(line)
+}
+
+/// The scanner runs as root in the distro: its own binary must be owned by
+/// root and writable by nobody else.
+#[cfg(target_os = "linux")]
+fn own_binary_check() -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = std::env::current_exe()
+        .map_err(|error| format!("{OWNER_REFUSAL}: find its own executable: {error}"))?;
+    let metadata = std::fs::metadata(&path)
+        .map_err(|error| format!("{OWNER_REFUSAL}: {}: {error}", path.display()))?;
+    binary_owner_ok(&path, metadata.uid(), metadata.mode())
+}
+
+/// How the scanner starts its message when its own binary is not safe to
+/// run as root.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) const OWNER_REFUSAL: &str = "wsl-scan: refusing to run as root";
+
+/// Whether a binary of owner `uid` and permission `mode` may run as root.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn binary_owner_ok(path: &Path, uid: u32, mode: u32) -> Result<(), String> {
+    if uid != 0 {
+        return Err(format!(
+            "{OWNER_REFUSAL}: {} is not owned by root (install agentdesktop at a root-owned path such as /usr/bin/agentdesktop)",
+            path.display()
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "{OWNER_REFUSAL}: {} is writable by group or others",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

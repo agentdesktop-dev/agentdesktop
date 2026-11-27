@@ -52,6 +52,7 @@ fn the_request_and_the_answer_use_camel_case_and_ignore_fields_they_do_not_know(
             image: CLAUDE.to_owned(),
             uid: 1000,
             boxed: false,
+            matched: None,
         }],
         launchers: None,
         errors: vec![],
@@ -204,6 +205,7 @@ mod over_a_proc_fixture {
                 image: CLAUDE.to_owned(),
                 uid: 1000,
                 boxed: false,
+                matched: None,
             }]
         );
     }
@@ -658,4 +660,181 @@ mod beyond_the_fixture_basics {
             .unwrap_err();
         assert!(error.starts_with(VERSION_REFUSAL), "{error}");
     }
+}
+
+#[cfg(unix)]
+mod what_the_scanner_must_not_do {
+    use super::fixture::Host;
+    use super::*;
+
+    #[test]
+    fn a_scanner_without_its_own_namespace_answers_no_line_but_an_error() {
+        let host = Host::new();
+        std::fs::remove_file(host.proc().join("self/ns/user")).unwrap();
+        host.process(140, "claude", CLAUDE, 1000, 5, Some(OWN_NAMESPACE));
+        let error = host
+            .line(&format!(
+                r#"{{"version":1,"watch":[{{"program":"claude-code","paths":["{CLAUDE}"]}}]}}"#
+            ))
+            .unwrap_err();
+        assert!(error.starts_with(BLIND_REFUSAL), "{error}");
+        assert!(error.contains("own user namespace"), "{error}");
+    }
+
+    #[test]
+    fn a_scanner_that_cannot_read_the_process_list_answers_no_line_but_an_error() {
+        let host = Host::new();
+        let missing = host.dir.path().join("no-proc");
+        let launchers = host.launchers();
+        let error = answer_line(
+            &format!(
+                r#"{{"version":1,"watch":[{{"program":"claude-code","paths":["{CLAUDE}"]}}]}}"#
+            ),
+            &ScanEnv {
+                proc_root: &missing,
+                launcher_dir: &launchers,
+                agentdesktop_version: "0.9.0",
+            },
+        )
+        .unwrap_err();
+        assert!(error.starts_with(BLIND_REFUSAL), "{error}");
+    }
+
+    #[test]
+    fn a_watched_path_that_is_a_link_matches_the_image_it_resolves_to() {
+        let host = Host::new();
+        let real = host.dir.path().join("opt/claude");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"x").unwrap();
+        let link = host.dir.path().join("bin/claude");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = std::fs::canonicalize(&real).unwrap();
+        let real = real.to_str().unwrap();
+        let link = link.to_str().unwrap();
+        host.process(150, "claude", real, 1000, 5, Some(OWN_NAMESPACE));
+        let answer = host.scan(&request(false, vec![watch("claude-code", &[link])]));
+        assert_eq!(answer.processes.len(), 1, "{answer:?}");
+        assert_eq!(answer.processes[0].image, real);
+        assert_eq!(answer.processes[0].matched.as_deref(), Some(link));
+        // Asked for as it is, the image matches as itself.
+        let direct = host.scan(&request(false, vec![watch("claude-code", &[real])]));
+        assert_eq!(direct.processes[0].matched, None);
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_a_launcher_is_no_launcher_and_does_not_block() {
+        let host = Host::new();
+        let fifo =
+            std::ffi::CString::new(host.launchers().join("claude").to_str().unwrap()).unwrap();
+        // SAFETY: the path is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let proc = host.proc();
+        let launchers = host.launchers();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = scan(
+                &request(true, vec![watch("claude-code", &[])]),
+                &ScanEnv {
+                    proc_root: &proc,
+                    launcher_dir: &launchers,
+                    agentdesktop_version: "0.9.0",
+                },
+            );
+            let _ = done.send(answer);
+        });
+        let answer = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the scan blocked on the FIFO");
+        assert!(
+            !answer
+                .launchers
+                .unwrap()
+                .programs
+                .contains_key("claude-code")
+        );
+    }
+
+    #[test]
+    fn a_launcher_file_larger_than_the_read_limit_is_no_launcher() {
+        let host = Host::new();
+        let mut text = CLAUDE_LAUNCHER.to_owned();
+        text.push_str(&"#".repeat(LAUNCHER_READ_LIMIT as usize));
+        host.launcher("claude", &text);
+        let answer = host.scan(&request(true, vec![watch("claude-code", &[])]));
+        let launcher = &answer.launchers.unwrap().programs["claude-code"];
+        assert!(!launcher.is_wsl_launcher);
+        assert_eq!(launcher.executable, None);
+    }
+
+    #[test]
+    fn only_a_root_owned_binary_that_nobody_else_can_write_may_scan() {
+        let path = Path::new("/usr/bin/agentdesktop");
+        assert_eq!(binary_owner_ok(path, 0, 0o100755), Ok(()));
+        assert_eq!(binary_owner_ok(path, 0, 0o100555), Ok(()));
+        for (uid, mode) in [
+            (1000, 0o100755),
+            (0, 0o100775),
+            (0, 0o100757),
+            (1000, 0o100700),
+        ] {
+            let error = binary_owner_ok(path, uid, mode).unwrap_err();
+            assert!(error.starts_with(OWNER_REFUSAL), "{error}");
+        }
+    }
+}
+
+/// The deadline ends a scanner that blocks on its input.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scanner_blocked_on_its_input_ends_itself_at_its_deadline() {
+    assert!(
+        std::time::Duration::from_secs(u64::from(SCANNER_DEADLINE_SECONDS))
+            < crate::launch::wsl_scan::WSL_SCAN_TIMEOUT
+    );
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: the child only rearranges descriptors, arms the alarm, reads
+    // and exits; it never returns into the test harness.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        // SAFETY: both descriptors are valid in the child.
+        unsafe {
+            libc::dup2(fds[0], 0);
+            libc::close(fds[1]);
+        }
+        arm_deadline(1);
+        let _ = read_request();
+        // SAFETY: _exit ends the child without running the harness's code.
+        unsafe { libc::_exit(0) };
+    }
+    // The write end stays open: the child's read never sees end of input.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut status = 0;
+    loop {
+        // SAFETY: `status` receives the child's status.
+        let done = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        if done == child {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            // SAFETY: the child is ours.
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, &mut status, 0);
+                libc::close(fds[1]);
+            }
+            panic!("the scanner did not end at its deadline");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // SAFETY: the descriptors are ours.
+    unsafe {
+        libc::close(fds[0]);
+        libc::close(fds[1]);
+    }
+    assert!(libc::WIFSIGNALED(status), "status {status}");
+    assert_eq!(libc::WTERMSIG(status), libc::SIGALRM);
 }
