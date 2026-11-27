@@ -1327,9 +1327,9 @@ caller (same user, same session) and starts a hidden `console-attach` helper
 that attaches to the console and spawns the executor with the console's
 handles inherited, so no second window appears, Ctrl+C reaches the boxed
 program (the client keeps waiting), and `--wait` returns the program's own
-exit code. A caller without a console (a scheduled task, redirected stdio),
-an elevated terminal the daemon may not attach to, or a launch with
-`git.ssh.hosts` configured gets the **windowed fallback**: the box opens in
+exit code. A caller without a console (a scheduled task, redirected stdio)
+or an elevated terminal the daemon may not attach to gets the **windowed
+fallback**: the box opens in
 its own console window, Ctrl+C stops only the waiting client, and the
 recorded exit code is the executor's, not the program's, so a script in that
 case must not branch on it to detect program failures. Both forms report the

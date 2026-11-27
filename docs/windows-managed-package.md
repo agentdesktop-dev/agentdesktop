@@ -289,8 +289,8 @@ From a console (Windows Terminal, the classic console host, PowerShell, Git
 Bash in a terminal) the boxed program runs in that **same terminal**: the
 launcher hands its console to the daemon, which hosts the box on it, so no
 second window appears. A caller **without** a console (a scheduled task,
-redirected stdio) or one the daemon may not attach to (an elevated terminal,
-or a launch with `git.ssh.hosts` configured) gets the **windowed fallback**:
+redirected stdio) or one the daemon may not attach to (an elevated terminal)
+gets the **windowed fallback**:
 the box opens in its own console window. Notes:
 
 - **Exit code**: in the same-terminal case `--wait` returns the program's own

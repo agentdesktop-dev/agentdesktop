@@ -260,7 +260,7 @@ Windows), and the generated `ssh_config` sends each host in `git.ssh.hosts`
 through its socket with `ProxyCommand`; the daemon connects to the host's port
 22. The daemon needs `SSH_AUTH_SOCK` in its own environment (the user's
 agent); without it a launch with ssh hosts fails. Terminal mode stays on with
-ssh hosts, unlike on Windows.
+ssh hosts, as on Windows.
 
 `.git/commondir`: git fails on anything there that is not a valid pointer, so
 an absent one is not denied. If the box creates one, the daemon removes it
