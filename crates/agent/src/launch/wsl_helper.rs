@@ -649,18 +649,23 @@ async fn run_launch(
                 &mux,
                 &mut client,
                 serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
+                0,
             )
             .await;
             return Err(message);
         }
     };
-    // Not waited for: the box starts whatever the daemon answers.
-    let _ = mux.report(serde_json::json!({"started": {
-        "cwd": cwd,
-        "managedSettingsSource": posture.source,
-        "managedHooksLocked": posture.hooks_locked,
-        "managedMcpLocked": posture.mcp_locked,
-    }}));
+    // Not waited for: the box starts whatever the daemon answers. Its answer
+    // comes before the one to `ended`, which is waited for.
+    let answers_owed = usize::from(
+        mux.report(serde_json::json!({"started": {
+            "cwd": cwd,
+            "managedSettingsSource": posture.source,
+            "managedHooksLocked": posture.hooks_locked,
+            "managedMcpLocked": posture.mcp_locked,
+        }}))
+        .is_ok(),
+    );
 
     // The box, on this terminal. It dies with this process.
     let terminal = super::console::save_terminal();
@@ -688,6 +693,7 @@ async fn run_launch(
                 &mux,
                 &mut client,
                 serde_json::json!({"ended": {"integrityDrift": false, "message": message}}),
+                answers_owed,
             )
             .await;
             return Err(message);
@@ -765,7 +771,13 @@ async fn run_launch(
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
-    end_launch(&mux, &mut client, ended_report(exit_code, &drift)).await;
+    end_launch(
+        &mux,
+        &mut client,
+        ended_report(exit_code, &drift),
+        answers_owed,
+    )
+    .await;
     Ok(exit_code.unwrap_or(1))
 }
 
@@ -805,17 +817,26 @@ async fn read_grant_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader.take(GRANT_LINE_LIMIT).read_line(line).await
 }
 
-/// Reports the end, waits for the daemon's answer (at most
+/// Reports the end, waits for the daemon's answer to it (at most
 /// [`ENDED_ACK_WAIT`]), closes the channel, which closes the client's stdin,
-/// and lets the client exit.
+/// and lets the client exit. The daemon answers reports in order, so the
+/// answers it owes for `answers_owed` earlier reports come first.
 #[cfg(target_os = "linux")]
 async fn end_launch(
     mux: &crate::channel::Mux,
     client: &mut tokio::process::Child,
     report: serde_json::Value,
+    answers_owed: usize,
 ) {
     if mux.report(report).is_ok() {
-        let _ = tokio::time::timeout(ENDED_ACK_WAIT, mux.next_ack()).await;
+        let answers = async {
+            for _ in 0..=answers_owed {
+                if mux.next_ack().await.is_none() {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(ENDED_ACK_WAIT, answers).await;
     }
     mux.close();
     finish_client(client, CLIENT_EXIT_WAIT).await;
@@ -1572,6 +1593,8 @@ mod run_tests {
         to_helper: Option<std::fs::File>,
         from_helper: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
         pending: Vec<u8>,
+        /// Answers `started` as soon as it reads it, as the daemon does.
+        answers_started: bool,
     }
 
     fn mkfifo(path: &std::path::Path) {
@@ -1644,6 +1667,7 @@ mod run_tests {
                     to_helper: Some(to_helper),
                     from_helper,
                     pending: Vec::new(),
+                    answers_started: true,
                 },
             )
         }
@@ -1669,11 +1693,20 @@ mod run_tests {
                     let length = u32::from_be_bytes(self.pending[..4].try_into().unwrap()) as usize;
                     if self.pending.len() >= 10 + length {
                         let frame: Vec<u8> = self.pending.drain(..10 + length).collect();
-                        return Some(Got {
+                        let got = Got {
                             frame_type: frame[4],
                             stream: u32::from_be_bytes(frame[6..10].try_into().unwrap()),
                             payload: frame[10..].to_vec(),
-                        });
+                        };
+                        // As the daemon does: `started` is answered at once.
+                        if self.answers_started
+                            && got.frame_type == 6
+                            && got.json().get("started").is_some()
+                            && self.to_helper.is_some()
+                        {
+                            self.send(&wire::ack_ok());
+                        }
+                        return Some(got);
                     }
                 }
                 let left = end.saturating_duration_since(tokio::time::Instant::now());
@@ -1800,6 +1833,9 @@ mod run_tests {
     #[tokio::test]
     async fn the_helper_says_hello_with_its_launch_id_and_reports_started_and_ended_as_frames() {
         let (lab, mut daemon) = Lab::channel("exit 7", serde_json::json!({}));
+        // `started` is answered only after the box has ended: the helper
+        // does not wait for it.
+        daemon.answers_started = false;
         let task = running(&lab);
         let hello = daemon.handshake().await;
         assert_eq!(hello.frame_type, 0);
@@ -1807,7 +1843,6 @@ mod run_tests {
             hello.json(),
             serde_json::json!({"version": 1, "launchId": "0123456789abcdef"})
         );
-        // `started` is not answered by this daemon: the helper does not wait.
         let seen = daemon.report("ended").await;
         let started = seen
             .iter()
@@ -1820,6 +1855,8 @@ mod run_tests {
         let ended = seen.last().unwrap().json();
         assert_eq!(ended["ended"]["exitCode"], 7);
         assert_eq!(ended["ended"]["integrityDrift"], false);
+        // The answers, in the order of the reports.
+        daemon.send(&wire::ack_ok());
         daemon.send(&wire::ack_ok());
         assert_eq!(finished(task, 20).await, 7);
         assert!(lab.launch_dirs().is_empty(), "{:?}", lab.launch_dirs());
@@ -1847,6 +1884,30 @@ mod run_tests {
             lab.path("stdin-closed").exists(),
             "stdin was not closed after the ACK"
         );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_exit_does_not_hold_the_command() {
+        // The client keeps running after its stdin closed, and ignores it.
+        let (lab, mut daemon) = Lab::channel("exit 4", serde_json::json!({}));
+        let script = std::fs::read_to_string(lab.path("client")).unwrap();
+        let body = script
+            .strip_prefix("#!/bin/sh\n")
+            .and_then(|body| body.trim_end().strip_suffix("exit 0"))
+            .expect("the stand-in client ends with exit 0");
+        lab.script("client", &format!("{body}exec sleep 120 < /dev/null"));
+        let started = std::time::Instant::now();
+        let task = running(&lab);
+        daemon.handshake().await;
+        daemon.report("ended").await;
+        daemon.send(&wire::ack_ok());
+        assert_eq!(finished(task, 60).await, 4);
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the helper waited for the client without a limit: {:?}",
+            started.elapsed()
+        );
+        assert!(lab.launch_dirs().is_empty());
     }
 
     #[tokio::test]
@@ -2229,6 +2290,41 @@ mod channel_forwarder_tests {
             .expect("the response did not end")
             .unwrap();
         assert_eq!(got, response);
+    }
+
+    #[tokio::test]
+    async fn the_owner_is_asked_for_the_whole_connection_not_the_peer_port_alone() {
+        // The box's socket is bound before it connects, so the table can
+        // hold the one row of that connection: (peer, forwarder) is the
+        // helper's; any other pair, the same peer port included, is root's.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = socket.local_addr().unwrap();
+        let forwarder = Arc::new(std::sync::OnceLock::<SocketAddr>::new());
+        let table = forwarder.clone();
+        let mut f = start(move |asked_peer, asked_local| {
+            if asked_peer == peer && Some(&asked_local) == table.get() {
+                Some(UID)
+            } else {
+                Some(0)
+            }
+        })
+        .await;
+        forwarder.set(f.address).unwrap();
+
+        let mut client = socket.connect(f.address).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        assert!(
+            f.raw
+                .until(5 * SECOND, |got| got.frame_type == 1)
+                .await
+                .is_some(),
+            "the connection's own row was not found"
+        );
+        // Another connection of the same table: not its row, closed.
+        let mut other = TcpStream::connect(f.address).await.unwrap();
+        let _ = other.write_all(b"x").await;
+        assert!(ends_within(&mut other, 2 * SECOND).await, "stays open");
     }
 
     #[tokio::test]
