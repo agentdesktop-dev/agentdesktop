@@ -882,6 +882,13 @@ On Windows, `gateway` changes the box's network for native launches:
   Node.js `fetch` (unless `NODE_USE_ENV_PROXY=1` is set), PowerShell
   `Invoke-WebRequest` and `WebClient`, and anything else that reads the
   system proxy instead. `curl.exe` and `git` use the variables.
+- Git over ssh (`git.ssh.hosts`) goes through the relay port too: the
+  generated `ssh_config` makes the agentdesktop executable the
+  `ProxyCommand`, which asks the relay port for the host's leg with a
+  `CONNECT` to a reserved name (`ssh-leg-<n>.agentdesktop.invalid:22`). The
+  relay serves it as a leg (listed hosts only, port 22, dialled by the
+  daemon, same budget and log line); no leg port is opened, and any other
+  name under `.invalid` is refused (`403`).
 - Under `deny` and `allow` nothing changes: the box uses the daemon listener
   and reaches every loopback listener of the machine.
 
@@ -923,7 +930,9 @@ in the box; configure `git.credentials` for private remotes.
 
 **Git over ssh** (`daemon.containment.git.ssh`, Windows OpenSSH agent
 required): for each host in `git.ssh.hosts` (bare hostnames, port 22) the
-daemon binds a loopback leg and writes a per-launch `ssh_config` and
+daemon binds a loopback leg (under `egress: gateway`, the box reaches the
+leg through its relay port instead, see **Egress through a gateway**) and
+writes a per-launch `ssh_config` and
 `known_hosts` (seeded from your `known_hosts` via `ssh-keygen -F`; unknown
 hosts are accepted on first use, per launch); the box gets `GIT_SSH`, a
 one-line launcher script that Git for Windows runs with the agentdesktop
@@ -955,7 +964,8 @@ Posture:
   `git.pushAllow` prefixes do not apply to ssh. Use https remotes where
   per-repository push control matters.
 - The loopback legs are machine-wide while the launch runs: any local
-  process can use them (the same caveat as the relay). A leg is a TCP pump to
+  process can use them (the same caveat as the relay). Under `gateway` there
+  are no leg ports; only the box reaches a leg, through its relay port. A leg is a TCP pump to
   `host:22`, so plain `ssh <host>` sessions through it work too.
 - With `egressUpstream` set the daemon refuses a non-empty `git.ssh.hosts`
   (the egress endpoint is L7 https only).

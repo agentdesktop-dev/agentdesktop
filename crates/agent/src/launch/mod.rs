@@ -1865,6 +1865,7 @@ fn wsl_listener_spec(
     crate::llm_proxy::ListenerSpec {
         alias: std::net::SocketAddr::from(([10, 0, 2, 2], port)),
         peer,
+        ssh_legs: None,
     }
 }
 
@@ -2444,7 +2445,8 @@ struct StartInput {
 ///
 /// The third element is the identity the listener checks its peers against:
 /// `Some` for a Windows box under `egress: gateway`, whose SID the launch
-/// sets once the box runs.
+/// sets once the box runs. Such a box reaches its ssh legs (`ssh_legs`)
+/// through that listener too.
 fn relay_addresses(
     engine: &dyn engine::Engine,
     style: plan::PathStyle,
@@ -2452,6 +2454,7 @@ fn relay_addresses(
     launch_relay: Option<&dyn crate::llm_proxy::LaunchRelay>,
     session_id: &str,
     egress: ContainmentEgress,
+    ssh_legs: Option<Arc<ssh::RelaySshLegs>>,
 ) -> std::io::Result<(
     std::net::SocketAddr,
     Option<std::net::SocketAddr>,
@@ -2478,6 +2481,7 @@ fn relay_addresses(
             ListenerSpec {
                 alias: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
                 peer: PeerRule::AppContainer(identity.clone()),
+                ssh_legs,
             },
         )?;
         return Ok((host_relay, Some(host_relay), Some(identity)));
@@ -2493,6 +2497,7 @@ fn relay_addresses(
         ListenerSpec {
             alias: std::net::SocketAddr::from(([10, 0, 2, 2], 0)),
             peer,
+            ssh_legs: None,
         },
     )?;
     Ok((engine.box_relay(style, host_relay), Some(host_relay), None))
@@ -2545,6 +2550,18 @@ async fn start_launch(
     // gets a relay listener of its own, bound to this launch's session: its
     // programs' outbound requests carry no credential, so the port is what
     // tells the relay whose they are.
+    // A Windows box under `gateway` reaches nothing but its launch listener,
+    // so its ssh legs are served there instead of on ports of their own.
+    let relay_ssh_legs = state
+        .git
+        .as_ref()
+        .and_then(|git| git.ssh.as_ref())
+        .filter(|ssh| {
+            !ssh.hosts.is_empty()
+                && style == plan::PathStyle::Windows
+                && state.egress == ContainmentEgress::Gateway
+        })
+        .map(|ssh| Arc::new(ssh::RelaySshLegs::new(ssh.hosts.clone(), launch_id.clone())));
     let (box_relay, host_proxy, box_identity) = match relay_addresses(
         state.engine.as_ref(),
         style,
@@ -2552,6 +2569,7 @@ async fn start_launch(
         state.launch_relay.as_deref(),
         &session_id,
         state.egress,
+        relay_ssh_legs.clone(),
     ) {
         Ok(addresses) => addresses,
         Err(error) => {
@@ -2660,11 +2678,12 @@ async fn start_launch(
         // AC 5: one loopback leg per ssh host, bound BEFORE spawn so the
         // assigned ports go into the generated ssh_config.
         let mut legs = Vec::new();
-        let ssh_hosts_for_tcp: &[String] = if style == plan::PathStyle::Posix {
-            &[]
-        } else {
-            &ssh.hosts
-        };
+        let ssh_hosts_for_tcp: &[String] =
+            if style == plan::PathStyle::Posix || relay_ssh_legs.is_some() {
+                &[]
+            } else {
+                &ssh.hosts
+            };
         for ssh_host in ssh_hosts_for_tcp {
             let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
                 Ok(listener) => listener,
@@ -2690,11 +2709,23 @@ async fn start_launch(
             .iter()
             .map(|(ssh_host, _, port)| (ssh_host.clone(), *port))
             .collect();
-        if style == plan::PathStyle::Windows
-            && let Err(error) =
-                generate_ssh_files(&launch_dir, &leg_ports, &seeds, &host.client_exe_name())
-        {
-            return fail(&launch_dir, format!("prepare launch: {error:#}"));
+        if style == plan::PathStyle::Windows {
+            let config = match (&relay_ssh_legs, host_proxy) {
+                (Some(legs), Some(listener)) => relay_ssh_config_contents(
+                    &launch_dir,
+                    legs.hosts(),
+                    &host
+                        .client_exe_dir()
+                        .join(format!("{}.exe", host.client_exe_name())),
+                    listener,
+                ),
+                _ => ssh_config_contents(&launch_dir, &leg_ports),
+            };
+            if let Err(error) =
+                generate_ssh_files(&launch_dir, &config, &seeds, &host.client_exe_name())
+            {
+                return fail(&launch_dir, format!("prepare launch: {error:#}"));
+            }
         }
         // The leg tasks hold the session registry and die with the session
         // (D7): every existing stop path revokes it, including the `fail`
@@ -2884,7 +2915,8 @@ async fn start_launch(
                     session_id.clone(),
                     session_clock(&host),
                 )
-                .await?;
+                .await
+                .context("ssh agent proxy setup")?;
             }
             anyhow::Ok(())
         }
@@ -2906,9 +2938,6 @@ async fn start_launch(
                         EARLY_EXIT_WATCH.as_secs(),
                         log_tail(&log_path)
                     ),
-                    None if windows_ssh.is_some() => {
-                        format!("ssh agent proxy setup: {error:#}")
-                    }
                     None => format!("{error:#}"),
                 };
                 stop_executor(child.as_mut(), &launch_id);
@@ -3618,6 +3647,11 @@ pub(crate) const POSIX_SSH_AGENT_SOCKET: &str = "agent.sock";
 /// a Unix socket: the box's ssh reaches a leg through it (`ProxyCommand`).
 pub const BOX_SSH_CONNECT_ARG: &str = "--box-ssh-connect";
 
+/// The argument that makes the agentdesktop executable a stdio connector to
+/// an ssh leg through the launch listener (`<listener> <leg>`): a Windows box
+/// under `egress: gateway` reaches its legs only that way (`ProxyCommand`).
+pub const BOX_SSH_RELAY_ARG: &str = "--box-ssh-relay";
+
 /// File name of the per-launch `known_hosts` the generated `ssh_config`
 /// points at.
 pub(crate) const KNOWN_HOSTS_FILE: &str = "known_hosts";
@@ -3807,6 +3841,31 @@ pub(crate) fn ssh_config_contents(launch_dir: &Path, legs: &[(String, u16)]) -> 
     contents
 }
 
+/// The ssh client configuration of a Windows launch under `egress:
+/// gateway`: the box reaches only its launch listener (`listener`), so each
+/// host is reached through it with a `CONNECT` for the host's leg, made by
+/// the agentdesktop executable (`connector`) as `ProxyCommand`. Host keys
+/// are checked in the box as with a leg port.
+pub(crate) fn relay_ssh_config_contents(
+    launch_dir: &Path,
+    hosts: &[String],
+    connector: &Path,
+    listener: std::net::SocketAddr,
+) -> String {
+    let known_hosts = format!("\"{}\\{KNOWN_HOSTS_FILE}\"", win(launch_dir));
+    // ssh expands `%` tokens in `ProxyCommand`.
+    let connector = win(connector).replace('%', "%%");
+    let mut contents =
+        String::from("# Generated by agentdesktop for one sandboxed launch; do not edit.\n");
+    for (index, host) in hosts.iter().enumerate() {
+        contents.push_str(&format!(
+            "Host {host}\n\tProxyCommand \"{connector}\" {BOX_SSH_RELAY_ARG} {listener} {}\n\tHostKeyAlias {host}\n\tUserKnownHostsFile {known_hosts}\n\tStrictHostKeyChecking accept-new\n\tIdentitiesOnly no\n",
+            ssh::relay_leg_authority(index),
+        ));
+    }
+    contents
+}
+
 /// Writes the per-launch `ssh_config` (granted read-only, exactly the file),
 /// `known_hosts` (granted read-write so `accept-new` persists within the
 /// launch) and git's ssh launcher script (granted read-only, exactly the
@@ -3822,7 +3881,7 @@ pub(crate) fn ssh_config_contents(launch_dir: &Path, legs: &[(String, u16)]) -> 
 /// space, so a name with whitespace is refused.
 pub(crate) fn generate_ssh_files(
     launch_dir: &Path,
-    legs: &[(String, u16)],
+    ssh_config: &str,
     seeds: &[String],
     client_exe_name: &str,
 ) -> anyhow::Result<()> {
@@ -3836,12 +3895,8 @@ pub(crate) fn generate_ssh_files(
         client_exe_name.len()
     );
     let config = launch_dir.join(SSH_CONFIG_FILE);
-    secure_fs::atomic_write(
-        &config,
-        ssh_config_contents(launch_dir, legs).as_bytes(),
-        0o600,
-    )
-    .with_context(|| format!("write {}", config.display()))?;
+    secure_fs::atomic_write(&config, ssh_config.as_bytes(), 0o600)
+        .with_context(|| format!("write {}", config.display()))?;
     let mut known = seeds.join("\n");
     if !known.is_empty() {
         known.push('\n');

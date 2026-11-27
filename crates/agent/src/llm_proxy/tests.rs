@@ -335,6 +335,7 @@ fn default_config() -> ProxyConfig {
         box_aliases: Arc::from(Vec::new()),
         bound: None,
         egress: None,
+        ssh_legs: None,
     }
 }
 
@@ -6149,6 +6150,7 @@ fn linux_spec() -> ListenerSpec {
     ListenerSpec {
         alias: "10.0.2.2:0".parse().unwrap(),
         peer: PeerRule::Uid(own_uid()),
+        ssh_legs: None,
     }
 }
 
@@ -7913,6 +7915,7 @@ async fn an_opened_listener_is_known_by_the_alias_of_its_spec() {
                 ListenerSpec {
                     alias: "127.0.0.1:0".parse().unwrap(),
                     peer: PeerRule::None,
+                    ssh_legs: None,
                 },
             )
             .unwrap();
@@ -7929,6 +7932,7 @@ async fn an_opened_listener_is_known_by_the_alias_of_its_spec() {
                 ListenerSpec {
                     alias: "10.0.2.2:41999".parse().unwrap(),
                     peer: PeerRule::None,
+                    ssh_legs: None,
                 },
             )
             .unwrap();
@@ -7952,6 +7956,7 @@ async fn an_opened_listener_applies_the_peer_rule_of_its_spec() {
                 ListenerSpec {
                     alias: "10.0.2.2:41998".parse().unwrap(),
                     peer: PeerRule::Preface,
+                    ssh_legs: None,
                 },
             )
             .unwrap();
@@ -7981,6 +7986,7 @@ async fn an_opened_listener_applies_the_peer_rule_of_its_spec() {
                 ListenerSpec {
                     alias: "127.0.0.1:0".parse().unwrap(),
                     peer: PeerRule::AppContainer(identity),
+                    ssh_legs: None,
                 },
             )
             .unwrap();
@@ -7998,6 +8004,238 @@ async fn an_opened_listener_applies_the_peer_rule_of_its_spec() {
         assert!(is_unserved(&response), "{:?}", String::from_utf8_lossy(&response));
         assert!(seen.lock().unwrap().is_empty());
         upstream_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+// --- ssh legs through a Windows box's launch listener.
+
+/// A launch listener with one ssh leg whose host is a stand-in for port 22
+/// (it greets, then echoes), for a box whose connections carry `sid`.
+struct LegRelay {
+    proxy: SocketAddr,
+    session: sessions::Session,
+    sessions: SessionRegistry,
+    dialled: Arc<std::sync::atomic::AtomicUsize>,
+    _dir: tempfile::TempDir,
+}
+
+const STAND_IN_BANNER: &[u8] = b"SSH-2.0-stand-in\r\n";
+
+async fn leg_relay(sid: &str) -> LegRelay {
+    let (upstream, _seen, _upstream_task) = recording_upstream().await;
+    let (listeners, session, dir) = listeners_for(upstream).await;
+    let sessions = listeners.config.sessions.clone();
+    let stand_in = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = stand_in.local_addr().unwrap().port();
+    let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = dialled.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = stand_in.accept().await.unwrap();
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = socket.write_all(STAND_IN_BANNER).await;
+                let (mut read, mut write) = socket.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    let peers = FakePeers::new(Some(BOX_PID), &[(BOX_PID, sid)]);
+    let identity = Arc::new(BoxIdentity::new(peers, Duration::from_secs(5)));
+    identity.set_sid(BOX_SID.to_owned());
+    let legs = crate::launch::ssh::RelaySshLegs::with_port(
+        vec!["127.0.0.1".to_owned()],
+        "00c0ffee00c0ffee".to_owned(),
+        port,
+    );
+    let proxy = listeners
+        .open(
+            &session.id,
+            ListenerSpec {
+                alias: "127.0.0.1:0".parse().unwrap(),
+                peer: PeerRule::AppContainer(identity),
+                ssh_legs: Some(Arc::new(legs)),
+            },
+        )
+        .unwrap();
+    LegRelay {
+        proxy,
+        session,
+        sessions,
+        dialled,
+        _dir: dir,
+    }
+}
+
+impl LegRelay {
+    fn dialled(&self) -> usize {
+        self.dialled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A stream through leg `index`, its `200` and the stand-in's banner read.
+    async fn open_leg(&self, index: usize) -> TcpStream {
+        let mut stream = TcpStream::connect(self.proxy).await.unwrap();
+        let target = crate::launch::ssh::relay_leg_authority(index);
+        stream
+            .write_all(connect_request(&target, "").as_bytes())
+            .await
+            .unwrap();
+        let head = tokio::time::timeout(Duration::from_secs(5), read_head_bytes(&mut stream))
+            .await
+            .expect("no response in time")
+            .expect("the connection was closed");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let mut banner = vec![0u8; STAND_IN_BANNER.len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut banner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(banner, STAND_IN_BANNER);
+        stream
+    }
+}
+
+#[tokio::test]
+async fn a_leg_connect_from_the_box_is_pumped_to_the_ssh_host_and_logged_as_a_leg() {
+    let (logs, _guard) = capture_logs();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let relay = leg_relay(BOX_SID).await;
+        let mut stream = relay.open_leg(0).await;
+        echo_through(&mut stream, b"\0\x01\r\n\xff binary").await;
+        assert_eq!(relay.dialled(), 1);
+        drop(stream);
+        let line = loop {
+            if let Some(line) = logs
+                .text()
+                .lines()
+                .find(|line| line.contains("ssh leg connection"))
+            {
+                break line.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(log_field(&line, "host"), "127.0.0.1", "{line}");
+        assert_eq!(log_field(&line, "session"), relay.session.id, "{line}");
+        assert_eq!(log_field(&line, "launch_id"), "00c0ffee00c0ffee", "{line}");
+        // Not an egress request: no relay request line for it.
+        assert!(
+            !logs.text().contains("LLM proxy sandbox request"),
+            "{}",
+            logs.text()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reserved_name_that_is_not_a_configured_leg_is_refused_and_a_lookalike_is_egress() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let relay = leg_relay(BOX_SID).await;
+        for target in [
+            "ssh-leg-1.agentdesktop.invalid:22",
+            "ssh-leg-00.agentdesktop.invalid:22",
+            "ssh-leg-+0.agentdesktop.invalid:22",
+            "SSH-LEG-0.agentdesktop.invalid:22",
+            "ssh-leg-0.agentdesktop.invalid:23",
+            "ssh-leg-0.agentdesktop.invalid.:22",
+            "ssh-leg-127.0.0.1.agentdesktop.invalid:22",
+            "127.0.0.1.agentdesktop.invalid:22",
+            "anything.invalid:22",
+        ] {
+            let (status, text) = raw_http(relay.proxy, connect_request(target, "")).await;
+            assert_eq!(status, 403, "{target}: {text}");
+            assert!(text.contains("ssh_leg_unknown"), "{target}: {text}");
+        }
+        // Not under `.invalid`: an ordinary egress target (refused here, as
+        // the listener has no egress gateway), never a leg.
+        for target in [
+            "ssh-leg-0.agentdesktop.invalid.example.com:22",
+            "127.0.0.1:22",
+        ] {
+            let (status, text) = raw_http(relay.proxy, connect_request(target, "")).await;
+            assert_eq!(status, 403, "{target}: {text}");
+            assert!(!text.contains("ssh_leg_unknown"), "{target}: {text}");
+        }
+        assert_eq!(relay.dialled(), 0, "no leg was dialled");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_leg_connect_from_outside_the_box_is_closed_without_a_response() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let relay = leg_relay(OTHER_SID).await;
+        let target = crate::launch::ssh::relay_leg_authority(0);
+        let response = answer_to(
+            relay.proxy,
+            connect_request(&target, "").as_bytes(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            is_unserved(&response),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(relay.dialled(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_leg_through_the_listener_has_the_leg_connection_budget() {
+    use crate::launch::ssh::MAX_LEG_CONNECTIONS;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let relay = leg_relay(BOX_SID).await;
+        let mut open = Vec::new();
+        for index in 0..MAX_LEG_CONNECTIONS {
+            open.push(relay.open_leg(0).await);
+            assert_eq!(relay.dialled(), index + 1);
+        }
+        let target = crate::launch::ssh::relay_leg_authority(0);
+        let (status, text) = raw_http(relay.proxy, connect_request(&target, "")).await;
+        assert_eq!(status, 429, "{text}");
+        assert!(text.contains("ssh_leg_over_cap"), "{text}");
+        assert_eq!(relay.dialled(), MAX_LEG_CONNECTIONS);
+        // A closed leg frees its place.
+        drop(open.pop());
+        let mut reopened = None;
+        for _ in 0..100 {
+            let mut stream = TcpStream::connect(relay.proxy).await.unwrap();
+            stream
+                .write_all(connect_request(&target, "").as_bytes())
+                .await
+                .unwrap();
+            let head = read_head_bytes(&mut stream).await.unwrap_or_default();
+            if head.starts_with("HTTP/1.1 200") {
+                reopened = Some(stream);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reopened.is_some(), "a place came free");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn revoking_the_session_ends_a_leg_through_the_listener() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let relay = leg_relay(BOX_SID).await;
+        let mut stream = relay.open_leg(0).await;
+        relay.sessions.revoke(&relay.session.id);
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut rest))
+            .await
+            .expect("the leg ends with its session")
+            .ok();
+        assert!(rest.is_empty(), "{rest:?}");
     })
     .await
     .unwrap();

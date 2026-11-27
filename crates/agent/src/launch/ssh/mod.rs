@@ -783,8 +783,9 @@ pub(crate) async fn serve_leg(
     }
 }
 
-/// Dials `host:22` (connect timeout [`LEG_CONNECT_TIMEOUT`]; failure closes
-/// the client side) and pumps until EOF or revocation.
+/// Dials `host:port` (connect timeout [`LEG_CONNECT_TIMEOUT`]; failure
+/// closes the client side) and pumps until EOF or revocation. `port` is 22
+/// for every leg; only tests dial elsewhere.
 pub(crate) async fn serve_leg_connection<C>(
     client: C,
     permit: ConnectionPermit,
@@ -799,7 +800,7 @@ pub(crate) async fn serve_leg_connection<C>(
     let started = tokio::time::Instant::now();
     let upstream = tokio::time::timeout(
         LEG_CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect((host, 22u16)),
+        tokio::net::TcpStream::connect((host, port)),
     )
     .await;
     match upstream {
@@ -826,6 +827,130 @@ pub(crate) async fn serve_leg_connection<C>(
             drop(permit);
             emit_leg_line(session_id, launch_id, host, port, 0, 0, started, "complete");
         }
+    }
+}
+
+/// The legs a Windows box under `egress: gateway` reaches through its launch
+/// listener: the box can reach no other port, so its ssh connector asks that
+/// listener with a `CONNECT` for a reserved leg name instead of dialling a
+/// leg port. Each leg is the same pump to `host:22` as a TCP leg, with the
+/// same budget and log line.
+pub(crate) struct RelaySshLegs {
+    hosts: Vec<String>,
+    budgets: Vec<ConnectionBudget>,
+    launch_id: String,
+    port: u16,
+}
+
+impl std::fmt::Debug for RelaySshLegs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelaySshLegs")
+            .field("hosts", &self.hosts)
+            .field("launch_id", &self.launch_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reserved name a leg goes by in a `CONNECT`: `.invalid` never
+/// resolves (RFC 6761), so it cannot be mistaken for a destination the egress
+/// gateway could serve.
+const RELAY_LEG_DOMAIN: &str = ".agentdesktop.invalid";
+const RELAY_LEG_PREFIX: &str = "ssh-leg-";
+
+/// The `CONNECT` authority of leg `index`.
+pub(crate) fn relay_leg_authority(index: usize) -> String {
+    format!("{RELAY_LEG_PREFIX}{index}{RELAY_LEG_DOMAIN}:22")
+}
+
+/// What a `CONNECT` target on a launch listener with legs names.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RelayLegTarget {
+    /// Not a reserved name: an ordinary egress target.
+    Egress,
+    /// The configured leg at this index.
+    Leg(usize),
+    /// A reserved name that is not a configured leg.
+    Unknown,
+}
+
+impl RelaySshLegs {
+    /// The legs of one launch, in `git.ssh.hosts` order.
+    pub(crate) fn new(hosts: Vec<String>, launch_id: String) -> Self {
+        Self::with_port(hosts, launch_id, 22)
+    }
+
+    /// `new`, dialling `port` instead of 22.
+    pub(crate) fn with_port(hosts: Vec<String>, launch_id: String, port: u16) -> Self {
+        let budgets = hosts
+            .iter()
+            .map(|_| ConnectionBudget::new(MAX_LEG_CONNECTIONS))
+            .collect();
+        Self {
+            hosts,
+            budgets,
+            launch_id,
+            port,
+        }
+    }
+
+    pub(crate) fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    /// Classifies a `CONNECT` target (`host:port`). Any name under
+    /// `.invalid` is the relay's own: it is a leg only when it is exactly the
+    /// authority of a configured index; everything else there is unknown.
+    pub(crate) fn target(&self, authority: &str) -> RelayLegTarget {
+        let host = authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host != "invalid" && !host.ends_with(".invalid") {
+            return RelayLegTarget::Egress;
+        }
+        (0..self.hosts.len())
+            .find(|index| relay_leg_authority(*index) == authority)
+            .map_or(RelayLegTarget::Unknown, RelayLegTarget::Leg)
+    }
+
+    /// A slot for one connection to leg `index`, or `None` when the leg is at
+    /// its budget (logged like a TCP leg's).
+    pub(crate) fn admit(&self, index: usize, session_id: &str) -> Option<ConnectionPermit> {
+        let permit = self.budgets[index].try_acquire();
+        if permit.is_none() {
+            tracing::info!(
+                session = %session_id,
+                launch_id = %self.launch_id,
+                host = %self.hosts[index],
+                port = u64::from(self.port),
+                "ssh leg connection over the cap; closed"
+            );
+        }
+        permit
+    }
+
+    /// Pumps `client` to leg `index`'s host until EOF or revocation.
+    pub(crate) async fn serve<C>(
+        &self,
+        index: usize,
+        client: C,
+        permit: ConnectionPermit,
+        sessions: &SessionRegistry,
+        session_id: &str,
+    ) where
+        C: AsyncRead + AsyncWrite + Unpin,
+    {
+        serve_leg_connection(
+            client,
+            permit,
+            &self.hosts[index],
+            self.port,
+            sessions,
+            session_id,
+            &self.launch_id,
+        )
+        .await;
     }
 }
 

@@ -952,6 +952,7 @@ where
             .map(|proxy| llm_proxy::EgressGateway {
                 proxy: proxy.url.clone(),
             }),
+        ssh_legs: None,
     });
     let credential_cache = Arc::new(llm_proxy::CredentialCache::default());
     let launch_relay = proxy_config.clone().map(|config| {

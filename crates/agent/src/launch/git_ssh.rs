@@ -61,6 +61,10 @@ pub fn run_if_invoked() -> Option<i32> {
     if let Some(code) = connect_if_invoked() {
         return Some(code);
     }
+    #[cfg(windows)]
+    if let Some(code) = relay_if_invoked() {
+        return Some(code);
+    }
     if !cfg!(windows) {
         return None;
     }
@@ -138,17 +142,139 @@ fn connect_if_invoked() -> Option<i32> {
 }
 
 /// Copies `from` to `to` until end of stream, writing each chunk at once.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn pump(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<()> {
     let mut buffer = [0u8; 16 * 1024];
     loop {
         match from.read(&mut buffer) {
             Ok(0) => return Ok(()),
-            Ok(read) => to.write_all(&buffer[..read])?,
+            Ok(read) => {
+                to.write_all(&buffer[..read])?;
+                // Standard output buffers by line; ssh waits for every byte.
+                to.flush()?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
+}
+
+/// The launch listener and leg a relay connector invocation names, or `None`
+/// when `args` (the full argv, program first) is not one: exactly
+/// `<program> --box-ssh-relay <loopback ip:port> <leg>`.
+#[cfg(any(windows, test))]
+pub(crate) fn relay_invocation(args: &[OsString]) -> Option<(std::net::SocketAddr, String)> {
+    match args {
+        [_, flag, listener, leg] if flag == super::BOX_SSH_RELAY_ARG => {
+            let listener: std::net::SocketAddr = listener.to_str()?.parse().ok()?;
+            let leg = leg.to_str()?;
+            let plain =
+                !leg.is_empty() && !leg.contains(|c: char| c.is_whitespace() || c.is_control());
+            (listener.ip().is_loopback() && plain).then(|| (listener, leg.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// The request that asks the launch listener for a leg.
+#[cfg(any(windows, test))]
+pub(crate) fn relay_leg_request(leg: &str) -> String {
+    format!("CONNECT {leg} HTTP/1.1\r\nHost: {leg}\r\n\r\n")
+}
+
+/// The longest response head the connector reads from the launch listener.
+#[cfg(any(windows, test))]
+const RELAY_HEAD_MAX: usize = 8 * 1024;
+
+/// Asks the launch listener at `listener` for `leg` and returns the stream
+/// once it answers `200`; otherwise the reason, with the listener's status
+/// line and message. The head is read byte by byte, so nothing of the leg's
+/// own stream is consumed.
+#[cfg(any(windows, test))]
+pub(crate) fn open_relay_leg(
+    listener: std::net::SocketAddr,
+    leg: &str,
+) -> Result<std::net::TcpStream, String> {
+    use std::io::{Read, Write};
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&listener, std::time::Duration::from_secs(10))
+            .map_err(|error| format!("cannot connect the launch listener {listener}: {error}"))?;
+    stream
+        .write_all(relay_leg_request(leg).as_bytes())
+        .map_err(|error| format!("cannot ask the launch listener for {leg}: {error}"))?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= RELAY_HEAD_MAX {
+            return Err("the launch listener's answer is too long".to_owned());
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(format!(
+                    "the launch listener closed the connection for {leg} without an answer"
+                ));
+            }
+            Ok(_) => head.push(byte[0]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("cannot read the launch listener's answer: {error}")),
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let status_line = head.lines().next().unwrap_or_default();
+    let status = status_line
+        .strip_prefix("HTTP/1.")
+        .and_then(|rest| rest.get(2..5));
+    if status == Some("200") {
+        return Ok(stream);
+    }
+    // The listener explains a refusal in its body; best effort, bounded.
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(4096);
+    let mut body = vec![0u8; length];
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let message = match stream.read_exact(&mut body) {
+        Ok(()) => format!(": {}", String::from_utf8_lossy(&body).trim()),
+        Err(_) => String::new(),
+    };
+    Err(format!(
+        "the launch listener refused the ssh leg {leg}: {status_line}{message}"
+    ))
+}
+
+/// Connects standard input and output to an ssh leg through the launch
+/// listener when this process was started as a Windows box's ssh connector
+/// (`ProxyCommand` under `egress: gateway`); `None` otherwise.
+#[cfg(windows)]
+fn relay_if_invoked() -> Option<i32> {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let (listener, leg) = relay_invocation(&args)?;
+    let stream = match open_relay_leg(listener, &leg) {
+        Ok(stream) => stream,
+        Err(message) => {
+            eprintln!("agentdesktop: {message}");
+            return Some(255);
+        }
+    };
+    let Ok(mut to_socket) = stream.try_clone() else {
+        return Some(255);
+    };
+    // A pipe on both sides: the standard handles pass bytes unchanged (no
+    // console translation); `pump` flushes each chunk.
+    std::thread::spawn(move || {
+        let _ = pump(&mut std::io::stdin(), &mut to_socket);
+        let _ = to_socket.shutdown(std::net::Shutdown::Write);
+    });
+    let mut from_socket = stream;
+    Some(if pump(&mut from_socket, &mut std::io::stdout()).is_ok() {
+        0
+    } else {
+        255
+    })
 }
 
 #[cfg(test)]
@@ -252,6 +378,101 @@ mod tests {
         ] {
             assert_eq!(connect_invocation(&argv(&other)), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_relay_connector_takes_exactly_the_flag_a_loopback_listener_and_a_leg() {
+        let leg = "ssh-leg-0.agentdesktop.invalid:22";
+        assert_eq!(
+            relay_invocation(&argv(&[
+                "agentdesktop",
+                "--box-ssh-relay",
+                "127.0.0.1:51834",
+                leg
+            ])),
+            Some(("127.0.0.1:51834".parse().unwrap(), leg.to_owned()))
+        );
+        for other in [
+            vec!["agentdesktop", "--box-ssh-relay", "127.0.0.1:51834"],
+            vec!["agentdesktop", "--box-ssh-relay", "10.0.0.1:51834", leg],
+            vec!["agentdesktop", "--box-ssh-relay", "localhost:51834", leg],
+            vec!["agentdesktop", "--box-ssh-relay", "127.0.0.1:51834", ""],
+            vec!["agentdesktop", "--box-ssh-relay", "127.0.0.1:51834", "a b"],
+            vec![
+                "agentdesktop",
+                "--box-ssh-relay",
+                "127.0.0.1:51834",
+                leg,
+                "extra",
+            ],
+            vec!["agentdesktop", "--box-ssh-connect", "127.0.0.1:51834", leg],
+        ] {
+            assert_eq!(relay_invocation(&argv(&other)), None, "{other:?}");
+        }
+        assert_eq!(
+            relay_leg_request(leg),
+            "CONNECT ssh-leg-0.agentdesktop.invalid:22 HTTP/1.1\r\nHost: ssh-leg-0.agentdesktop.invalid:22\r\n\r\n"
+        );
+    }
+
+    /// A one-shot listener that answers the first request with `answer` and
+    /// returns what it read.
+    fn answering_listener(
+        answer: &'static [u8],
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut byte = [0u8; 1];
+            while !seen.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                seen.push(byte[0]);
+            }
+            if answer.is_empty() {
+                return seen;
+            }
+            stream.write_all(answer).unwrap();
+            // The leg's first bytes, right behind the head.
+            let mut rest = [0u8; 4];
+            if stream.read_exact(&mut rest).is_ok() {
+                seen.extend_from_slice(&rest);
+            }
+            seen
+        });
+        (address, served)
+    }
+
+    #[test]
+    fn the_relay_connector_sends_the_leg_request_and_keeps_the_stream_after_200() {
+        use std::io::{Read, Write};
+        let leg = "ssh-leg-1.agentdesktop.invalid:22";
+        let (address, served) = answering_listener(b"HTTP/1.1 200 OK\r\n\r\nSSH-2.0-stand-in\r\n");
+        let mut stream = open_relay_leg(address, leg).unwrap();
+        // Nothing of the leg's stream was consumed with the head.
+        let mut banner = [0u8; 18];
+        stream.read_exact(&mut banner).unwrap();
+        assert_eq!(&banner, b"SSH-2.0-stand-in\r\n");
+        stream.write_all(b"\0\x01\r\n").unwrap();
+        let seen = served.join().unwrap();
+        let mut expected = relay_leg_request(leg).into_bytes();
+        expected.extend_from_slice(b"\0\x01\r\n");
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn the_relay_connector_reports_a_refusal_with_the_listeners_answer() {
+        let (address, _served) = answering_listener(
+            b"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: 18\r\n\r\n{\"code\":\"no such\"}",
+        );
+        let error = open_relay_leg(address, "ssh-leg-7.agentdesktop.invalid:22").unwrap_err();
+        assert!(error.contains("HTTP/1.1 403 Forbidden"), "{error}");
+        assert!(error.contains("no such"), "{error}");
+
+        let (address, _served) = answering_listener(b"");
+        let error = open_relay_leg(address, "ssh-leg-0.agentdesktop.invalid:22").unwrap_err();
+        assert!(error.contains("without an answer"), "{error}");
     }
 
     #[cfg(unix)]

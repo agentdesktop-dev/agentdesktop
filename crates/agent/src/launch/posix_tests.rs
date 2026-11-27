@@ -653,6 +653,7 @@ fn a_posix_launch_gets_its_own_relay_listener() {
         Some(&fake),
         "sess-1",
         agentdesktop_core::config::ContainmentEgress::Deny,
+        None,
     )
     .unwrap();
     assert!(identity.is_none());
@@ -671,6 +672,7 @@ fn a_windows_launch_uses_the_daemon_listener_and_opens_none() {
         Some(&fake),
         "sess-1",
         agentdesktop_core::config::ContainmentEgress::Deny,
+        None,
     )
     .unwrap();
     assert!(identity.is_none());
@@ -689,6 +691,7 @@ fn a_launch_listener_that_cannot_be_bound_is_an_error() {
         Some(&fake),
         "sess-1",
         agentdesktop_core::config::ContainmentEgress::Deny,
+        None,
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "address in use");
@@ -703,6 +706,7 @@ fn a_posix_launch_without_a_launch_relay_is_an_error() {
         None,
         "sess-1",
         agentdesktop_core::config::ContainmentEgress::Deny,
+        None,
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "no launch relay is available");
@@ -720,6 +724,7 @@ fn a_windows_launch_under_gateway_opens_a_launch_listener_for_the_box_identity()
         Some(&fake),
         "sess-1",
         agentdesktop_core::config::ContainmentEgress::Gateway,
+        None,
     )
     .unwrap();
     // The box reaches the launch's own listener on host loopback.
@@ -754,6 +759,7 @@ fn a_windows_launch_under_deny_or_allow_uses_the_daemon_listener_and_opens_none(
             Some(&fake),
             "sess-1",
             egress,
+            None,
         )
         .unwrap();
         assert_eq!(box_relay, relay(), "{egress:?}");
@@ -772,6 +778,7 @@ fn a_windows_launch_under_gateway_without_a_launch_relay_is_an_error() {
         None,
         "sess-1",
         agentdesktop_core::config::ContainmentEgress::Gateway,
+        None,
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "no launch relay is available");
@@ -800,6 +807,7 @@ fn a_posix_launch_names_its_listener_under_the_gateway_address_and_checks_the_ui
             Some(&fake),
             "sess-1",
             egress,
+            None,
         )
         .unwrap();
         assert!(identity.is_none());

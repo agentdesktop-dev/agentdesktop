@@ -41,6 +41,7 @@ use agentdesktop_core::config::GitHubTokenSource;
 use crate::api::{self, AppState};
 
 pub(crate) mod sessions;
+use crate::launch::ssh::RelayLegTarget;
 use sessions::SessionRegistry;
 
 type ProxyClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -161,6 +162,9 @@ pub(crate) struct ProxyConfig {
     pub bound: Option<LaunchBinding>,
     /// Set only when the policy is `egress: gateway`.
     pub egress: Option<EgressGateway>,
+    /// The ssh legs a launch listener serves as `CONNECT` targets (a Windows
+    /// box under `gateway` with `git.ssh.hosts`); `None` everywhere else.
+    pub ssh_legs: Option<Arc<crate::launch::ssh::RelaySshLegs>>,
 }
 
 /// The session a launch listener is bound to.
@@ -309,6 +313,8 @@ pub(crate) struct ListenerSpec {
     /// listener's own port, which is not known before it is bound.
     pub alias: SocketAddr,
     pub peer: peer::PeerRule,
+    /// The ssh legs the listener serves, see `ProxyConfig::ssh_legs`.
+    pub ssh_legs: Option<Arc<crate::launch::ssh::RelaySshLegs>>,
 }
 
 /// How long a connection on a `Preface` listener has to send its preface.
@@ -346,6 +352,7 @@ impl LaunchRelay for LaunchListeners {
             session: Arc::from(session_id),
             peer: spec.peer,
         });
+        config.ssh_legs = spec.ssh_legs;
         let sessions = config.sessions.clone();
         let session_id = session_id.to_owned();
         let serve = serve_with_cache(listener, self.state.clone(), config, self.cache.clone());
@@ -1195,6 +1202,65 @@ async fn gateway_credential(
     })
 }
 
+/// A `CONNECT` for one of the launch's ssh legs: answered by the leg code
+/// on this connection, never sent to the egress gateway and not counted as
+/// an egress tunnel.
+fn ssh_leg(
+    mut request: Request<Incoming>,
+    legs: &Arc<crate::launch::ssh::RelaySshLegs>,
+    target: RelayLegTarget,
+    config: &ProxyConfig,
+    tunnel_slot: &PendingTunnel,
+) -> Result<Response<ProxyBody>, ProxyError> {
+    let RelayLegTarget::Leg(index) = target else {
+        return Err(ProxyError::new(
+            StatusCode::FORBIDDEN,
+            "ssh_leg_unknown",
+            "agentdesktop proxy: no such ssh leg; ssh hosts are those in daemon.containment.git.ssh.hosts",
+        ));
+    };
+    let Some(binding) = &config.bound else {
+        return Err(ProxyError::session_invalid());
+    };
+    if !config.sessions.live(&binding.session, now_unix()) {
+        return Err(ProxyError::session_invalid());
+    }
+    let Some(permit) = legs.admit(index, &binding.session) else {
+        return Err(ProxyError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ssh_leg_over_cap",
+            "agentdesktop proxy: too many connections to this ssh host; close some and retry",
+        ));
+    };
+    let upgrade = hyper::upgrade::on(&mut request);
+    let legs = legs.clone();
+    let sessions = config.sessions.clone();
+    let session_id = binding.session.clone();
+    let leg = async move {
+        match upgrade.await {
+            Ok(upgraded) => {
+                legs.serve(
+                    index,
+                    TokioIo::new(upgraded),
+                    permit,
+                    &sessions,
+                    &session_id,
+                )
+                .await;
+            }
+            Err(error) => tracing::debug!(%error, "ssh leg upgrade did not complete"),
+        }
+    };
+    *tunnel_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::pin(leg));
+    Ok(Response::new(
+        Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed(),
+    ))
+}
+
 async fn forward(
     mut request: Request<Incoming>,
     outbound: &egress::Outbound,
@@ -1247,6 +1313,19 @@ async fn forward(
         // On a launch listener these are the box's outbound requests; the
         // session is the listener's. On the daemon listener they are refused.
         if config.bound.is_some() {
+            if let Some(legs) = &config.ssh_legs
+                && request.method() == Method::CONNECT
+            {
+                let target = request
+                    .uri()
+                    .authority()
+                    .map_or(RelayLegTarget::Egress, |authority| {
+                        legs.target(authority.as_str())
+                    });
+                if target != RelayLegTarget::Egress {
+                    return ssh_leg(request, legs, target, config, tunnel_slot);
+                }
+            }
             return egress::handle(request, outbound, state, config, cache, tunnel_slot, log).await;
         }
         return handle_connect_request(&request, config, log);
