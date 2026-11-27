@@ -3400,24 +3400,32 @@ async fn sandbox_request_canceled_before_upstream_headers_still_logs() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = upstream.local_addr().unwrap();
-        let upstream_task = tokio::spawn(async move {
-            let (socket, _) = upstream.accept().await.unwrap();
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(
-                    TokioIo::new(socket),
-                    service_fn(move |request: Request<Incoming>| async move {
-                        let _ = request.into_body().collect().await;
-                        // Never respond: the client will be aborted first.
-                        tokio::time::sleep(Duration::from_secs(600)).await;
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .body(Full::new(Bytes::from_static(b"{}")))
-                                .unwrap(),
-                        )
-                    }),
-                )
-                .await;
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let upstream_task = tokio::spawn({
+            let reached = reached.clone();
+            async move {
+                let (socket, _) = upstream.accept().await.unwrap();
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(move |request: Request<Incoming>| {
+                            let reached = reached.clone();
+                            async move {
+                                let _ = request.into_body().collect().await;
+                                reached.notify_one();
+                                // Never respond: the client will be aborted first.
+                                tokio::time::sleep(Duration::from_secs(600)).await;
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(b"{}")))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            }
         });
         let (dir, state) = request_source_state(address).await;
         let config = default_config();
@@ -3439,8 +3447,8 @@ async fn sandbox_request_canceled_before_upstream_headers_still_logs() {
                 let _ = client.request(request).await;
             }
         });
-        // Give the request time to reach the proxy and upstream.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The request has reached the upstream, which never answers.
+        reached.notified().await;
         canceled.abort();
         let lines = logs.wait_for_lines(1).await;
         let line = &lines[0];
@@ -4850,11 +4858,16 @@ async fn revocation_aborts_inflight_git_request() {
         // in flight until revocation aborts it.
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = upstream.local_addr().unwrap();
-        let upstream_task = tokio::spawn(async move {
-            let mut held = Vec::new();
-            loop {
-                let (socket, _) = upstream.accept().await.unwrap();
-                held.push(socket);
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let upstream_task = tokio::spawn({
+            let accepted = accepted.clone();
+            async move {
+                let mut held = Vec::new();
+                loop {
+                    let (socket, _) = upstream.accept().await.unwrap();
+                    held.push(socket);
+                    accepted.notify_one();
+                }
             }
         });
         let (dir, proxy_address, sessions, session, proxy) =
@@ -4870,7 +4883,8 @@ async fn revocation_aborts_inflight_git_request() {
                 .unwrap();
             async move { client.request(request).await.unwrap() }
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The proxy has admitted the request and dialed the upstream.
+        accepted.notified().await;
         assert!(!pending.is_finished(), "the request is in flight");
         assert!(sessions.revoke(&session.id));
         let response = pending.await.unwrap();
@@ -5697,48 +5711,56 @@ async fn push_rpc_503_is_not_retried() {
     .unwrap();
 }
 
-// T14 (F6, adv minor 10): a session revoked while the request body is
-// still being collected sends nothing upstream. This pins the revocation
-// watch during body collect; the `biased` ordering itself is not
-// observable from the current-thread test runtime.
-/// A request body streamed from an mpsc channel (T14).
-type ChannelBody = StreamBody<ReceiverStream<Result<Frame<Bytes>, Infallible>>>;
-
+// A session revoked while the request body is still being collected sends
+// nothing upstream. This pins the revocation watch during body collect; the
+// `biased` ordering itself is not observable from the current-thread test
+// runtime.
 #[tokio::test]
 async fn revocation_during_body_upload_sends_nothing_upstream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (logs, _guard) = capture_logs();
     tokio::time::timeout(Duration::from_secs(10), async {
         let (up, seen, upstream_task) = recording_upstream().await;
         let (dir, proxy_address, sessions, session, proxy) =
             git_proxy(vec![format!("http://{up}/org/")], None).await;
-        let client: Client<HttpConnector, ChannelBody> =
-            Client::builder(TokioExecutor::new()).build_http();
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(format!(
-                "http://{proxy_address}{GIT_ROUTE}/{up}/org/r.git/git-upload-pack"
-            ))
-            .header(PAIRING_HEADER, &*session.pairing)
-            .body(StreamBody::new(ReceiverStream::new(rx)))
-            .unwrap();
-        let pending = tokio::spawn({
-            let client = client.clone();
-            async move { client.request(request).await.unwrap() }
-        });
-        tx.send(Ok(Frame::data(Bytes::from_static(b"0032want "))))
+        let mut socket = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+        // The request asks to be told when the proxy starts reading its body,
+        // which it does only once the request is admitted.
+        socket
+            .write_all(
+                format!(
+                    "POST {GIT_ROUTE}/{up}/org/r.git/git-upload-pack HTTP/1.1\r\n\
+                     Host: {proxy_address}\r\n\
+                     {PAIRING_HEADER}: {}\r\n\
+                     Transfer-Encoding: chunked\r\n\
+                     Expect: 100-continue\r\n\
+                     Connection: close\r\n\r\n",
+                    &*session.pairing
+                )
+                .as_bytes(),
+            )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(sessions.revoke(&session.id));
-        let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"0000")))).await;
-        drop(tx);
-        let response = pending.await.unwrap();
-        let (status, code, _) = refusal(response).await;
-        assert_eq!(
-            (status, code.as_str()),
-            (StatusCode::FORBIDDEN, "pairing_invalid")
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "the proxy closed before reading the body");
+            received.extend_from_slice(&buffer[..read]);
+        }
+        assert!(
+            received.starts_with(b"HTTP/1.1 100 Continue"),
+            "{}",
+            String::from_utf8_lossy(&received)
         );
+        socket.write_all(b"8\r\n0032want\r\n").await.unwrap();
+        assert!(sessions.revoke(&session.id));
+        let _ = socket.write_all(b"4\r\n0000\r\n0\r\n\r\n").await;
+        let mut answer = Vec::new();
+        let _ = socket.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        assert!(answer.contains("pairing_invalid"), "{answer}");
         assert_eq!(
             seen.lock().unwrap().len(),
             0,
@@ -5747,6 +5769,7 @@ async fn revocation_during_body_upload_sends_nothing_upstream() {
         let lines = logs.wait_for_lines(1).await;
         let line = lines.last().unwrap();
         assert_eq!(log_field(line, "outcome"), "canceled", "{line}");
+        assert_eq!(log_field(line, "session"), session.id, "{line}");
         proxy.abort();
         upstream_task.abort();
         drop(dir);
