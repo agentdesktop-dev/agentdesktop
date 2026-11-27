@@ -3087,7 +3087,7 @@ pub(crate) fn generate_ssh_files(
 /// is reached through its leg socket (`ProxyCommand`, the agentdesktop
 /// executable as the connector), with the per-launch `known_hosts`. The host
 /// name stays the real one, so no `HostKeyAlias` is needed.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn posix_ssh_config_contents(
     launch_dir: &Path,
     legs: &[(String, PathBuf)],

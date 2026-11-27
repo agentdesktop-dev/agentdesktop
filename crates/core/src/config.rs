@@ -4508,6 +4508,11 @@ programs:
         );
         assert_eq!(super::validate_containment_startup(&cfg, false), Ok(()));
 
+        // Parsing validates for the system it runs on; a Windows daemon
+        // refuses `gateway` (see `egress_gateway_rejected_on_windows`).
+        if cfg!(windows) {
+            return;
+        }
         let config = super::parse_local_daemon(
             "daemon:\n  containment:\n    executor: /x/wxc-exec\n    egress: gateway\n    egressProxy:\n      url: https://egress.example.com\n",
         )
@@ -4606,6 +4611,8 @@ programs:
         }
     }
 
+    // The executor path and the message are a Linux daemon's.
+    #[cfg(not(windows))]
     #[test]
     fn egress_gateway_rejected_at_parse_time_for_bad_config() {
         let err = super::parse_local_daemon(

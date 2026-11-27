@@ -503,6 +503,8 @@ fn a_posix_plan_with_ssh_points_git_and_ssh_at_the_launch_sockets() {
     );
 }
 
+// The config is written for a POSIX daemon only; its paths are POSIX paths.
+#[cfg(unix)]
 #[test]
 fn the_posix_ssh_config_reaches_each_host_through_its_socket() {
     let legs = vec![
