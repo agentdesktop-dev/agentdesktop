@@ -35,33 +35,82 @@ fn the_pipe_descriptor_is_the_user_mode_one_with_no_app_container_ace() {
 
 // --- Admission, against a pipe with a script.
 
+/// `ERROR_NO_DATA`: a client connected and closed before `connect`.
+const NO_DATA: i32 = 232;
+/// `ERROR_PIPE_NOT_CONNECTED`: what a read pending on an instance gets when
+/// the instance is disconnected.
+const NOT_CONNECTED: i32 = 233;
+/// `ERROR_BROKEN_PIPE`.
+const BROKEN_PIPE: i32 = 109;
+/// `ERROR_ACCESS_DENIED`: the name exists (first-instance flag).
+const ACCESS_DENIED: i32 = 5;
+
 enum Step {
     /// A client with this pid connects.
     Pid(u32),
+    /// A client with this pid connects and writes before it is checked.
+    PidWrites(u32),
     /// A client connects whose pid cannot be read.
     NoPid,
+    /// `connect` fails with this Windows error.
+    Fails(i32),
     /// No client comes.
     Never,
 }
 
+/// What clients do on the pipe's name, whichever instance serves it.
+type Script = Arc<Mutex<VecDeque<Step>>>;
+
+fn script(steps: Vec<Step>) -> Script {
+    Arc::new(Mutex::new(steps.into()))
+}
+
+/// One instance. Like the runtime's pipe, it starts a read as soon as a
+/// client connects, and keeps that read's outcome (the client's bytes, or
+/// the error a `disconnect` gives it) for the instance's next reader.
 struct FakePipe {
-    tag: &'static str,
-    steps: VecDeque<Step>,
+    tag: String,
+    script: Script,
     current: Option<u32>,
     pid_unreadable: bool,
+    connected_before: bool,
+    peer_wrote: bool,
+    /// What the first read on this instance returns before any new byte.
+    pending_read: Option<Result<Vec<u8>, i32>>,
     disconnect_fails: bool,
     log: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakePipe {
-    fn new(tag: &'static str, steps: Vec<Step>, log: &Arc<Mutex<Vec<String>>>) -> Self {
+    fn new(tag: &str, script: &Script, log: &Arc<Mutex<Vec<String>>>) -> Self {
         Self {
-            tag,
-            steps: steps.into(),
+            tag: tag.to_owned(),
+            script: script.clone(),
             current: None,
             pid_unreadable: false,
+            connected_before: false,
+            peer_wrote: false,
+            pending_read: None,
             disconnect_fails: false,
             log: log.clone(),
+        }
+    }
+
+    fn note(&self, event: &str) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{}:{event}", self.tag));
+    }
+
+    /// A client connected: the read starts at once.
+    fn connected(&mut self, pid: Option<u32>, writes: bool) {
+        self.connected_before = true;
+        self.current = pid;
+        self.pid_unreadable = pid.is_none();
+        self.peer_wrote = writes;
+        if writes {
+            self.pending_read = Some(Ok(b"foreign".to_vec()));
         }
     }
 }
@@ -77,21 +126,22 @@ impl Drop for FakePipe {
 #[async_trait::async_trait]
 impl PipeServer for FakePipe {
     async fn connect(&mut self) -> std::io::Result<()> {
-        self.log
-            .lock()
-            .unwrap()
-            .push(format!("{}:connect", self.tag));
-        match self.steps.pop_front() {
+        self.note("connect");
+        let step = self.script.lock().unwrap().pop_front();
+        match step {
             Some(Step::Pid(pid)) => {
-                self.current = Some(pid);
-                self.pid_unreadable = false;
+                self.connected(Some(pid), false);
+                Ok(())
+            }
+            Some(Step::PidWrites(pid)) => {
+                self.connected(Some(pid), true);
                 Ok(())
             }
             Some(Step::NoPid) => {
-                self.current = None;
-                self.pid_unreadable = true;
+                self.connected(None, false);
                 Ok(())
             }
+            Some(Step::Fails(code)) => Err(std::io::Error::from_raw_os_error(code)),
             Some(Step::Never) | None => std::future::pending().await,
         }
     }
@@ -104,11 +154,16 @@ impl PipeServer for FakePipe {
     }
 
     fn disconnect(&mut self) -> std::io::Result<()> {
-        self.log
-            .lock()
-            .unwrap()
-            .push(format!("{}:disconnect", self.tag));
+        self.note("disconnect");
+        if self.current.is_some() || self.pid_unreadable {
+            // The read started for this client ends with an error, unless
+            // it already holds the client's bytes.
+            if !self.peer_wrote {
+                self.pending_read = Some(Err(NOT_CONNECTED));
+            }
+        }
         self.current = None;
+        self.pid_unreadable = false;
         if self.disconnect_fails {
             Err(std::io::Error::other("disconnect failed"))
         } else {
@@ -124,65 +179,136 @@ fn log() -> Arc<Mutex<Vec<String>>> {
     Arc::default()
 }
 
-fn no_rebind() -> impl FnMut() -> std::io::Result<FakePipe> + Send {
-    || panic!("the instance was replaced")
+/// Binds new instances b, c, d, .. on the same script.
+fn rebinder(
+    script: &Script,
+    log: &Arc<Mutex<Vec<String>>>,
+) -> impl FnMut() -> std::io::Result<FakePipe> + Send + use<> {
+    let script = script.clone();
+    let log = log.clone();
+    let mut next = 0u32;
+    move || {
+        let tag = match char::from_u32(u32::from(b'b') + next).filter(char::is_ascii_lowercase) {
+            Some(letter) => letter.to_string(),
+            None => format!("i{next}"),
+        };
+        next += 1;
+        Ok(FakePipe::new(&tag, &script, &log))
+    }
+}
+
+/// The admitted instance is clean: the client's first read finds nothing
+/// left by an earlier connection.
+fn assert_clean(admitted: &FakePipe) {
+    assert!(
+        !admitted.connected_before || admitted.pending_read.is_none(),
+        "the admitted instance holds {:?} from an earlier connection",
+        admitted.pending_read
+    );
+    assert_eq!(admitted.current, Some(CLIENT));
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_launchs_client_is_admitted_on_the_first_connection() {
     let log = log();
-    let pipe = FakePipe::new("a", vec![Step::Pid(CLIENT)], &log);
-    let admitted = admit_client(pipe, CLIENT, no_rebind())
+    let script = script(vec![Step::Pid(CLIENT)]);
+    let pipe = FakePipe::new("a", &script, &log);
+    let admitted = admit_client(pipe, CLIENT, rebinder(&script, &log))
         .await
         .expect("admitted");
     assert_eq!(admitted.tag, "a");
+    assert_clean(&admitted);
     let seen = log.lock().unwrap().clone();
     assert_eq!(seen, vec!["a:connect"]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_process_is_disconnected_and_the_same_instance_waits_again() {
+async fn another_process_is_disconnected_and_a_new_instance_admits_the_client() {
     let log = log();
-    let pipe = FakePipe::new(
-        "a",
-        vec![Step::Pid(OTHER), Step::Pid(OTHER), Step::Pid(CLIENT)],
-        &log,
-    );
-    let admitted = admit_client(pipe, CLIENT, no_rebind())
+    let script = script(vec![Step::Pid(OTHER), Step::Pid(CLIENT)]);
+    let pipe = FakePipe::new("a", &script, &log);
+    let started = tokio::time::Instant::now();
+    let admitted = admit_client(pipe, CLIENT, rebinder(&script, &log))
         .await
         .expect("admitted");
-    assert_eq!(admitted.tag, "a");
-    // The instance is never dropped while the launch waits.
+    assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
+    assert_eq!(admitted.tag, "b");
+    assert_clean(&admitted);
     let seen = log.lock().unwrap().clone();
+    // The refused instance is disconnected before it goes, so its peer gets
+    // nothing, and the new one is bound only after.
     assert_eq!(
         seen,
-        vec![
-            "a:connect",
-            "a:disconnect",
-            "a:connect",
-            "a:disconnect",
-            "a:connect"
-        ]
+        vec!["a:connect", "a:disconnect", "a:drop", "b:connect"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn several_other_processes_in_a_row_are_refused_and_the_client_is_admitted() {
+    let log = log();
+    let mut steps: Vec<Step> = (0..20).map(|_| Step::Pid(OTHER)).collect();
+    steps.push(Step::Pid(CLIENT));
+    let script = script(steps);
+    let pipe = FakePipe::new("a", &script, &log);
+    let admitted = admit_client(pipe, CLIENT, rebinder(&script, &log))
+        .await
+        .expect("admitted");
+    assert_clean(&admitted);
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|e| e.ends_with(":disconnect")).count(),
+        20
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_refused_process_wrote_never_reaches_the_admitted_connection() {
+    let log = log();
+    let script = script(vec![Step::PidWrites(OTHER), Step::Pid(CLIENT)]);
+    let pipe = FakePipe::new("a", &script, &log);
+    let admitted = admit_client(pipe, CLIENT, rebinder(&script, &log))
+        .await
+        .expect("admitted");
+    assert_clean(&admitted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_errors_between_clients_are_tried_again_on_a_new_instance() {
+    for code in [NO_DATA, NOT_CONNECTED, BROKEN_PIPE] {
+        let log = log();
+        let script = script(vec![
+            Step::Pid(OTHER),
+            Step::Fails(code),
+            Step::Fails(code),
+            Step::Pid(CLIENT),
+        ]);
+        let pipe = FakePipe::new("a", &script, &log);
+        let admitted = admit_client(pipe, CLIENT, rebinder(&script, &log))
+            .await
+            .unwrap_or_else(|error| panic!("error {code}: {error:?}"));
+        assert_clean(&admitted);
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_client_whose_pid_cannot_be_read_is_refused_like_another_process() {
     let log = log();
-    let pipe = FakePipe::new("a", vec![Step::NoPid, Step::Pid(CLIENT)], &log);
-    let admitted = admit_client(pipe, CLIENT, no_rebind())
+    let script = script(vec![Step::NoPid, Step::Pid(CLIENT)]);
+    let pipe = FakePipe::new("a", &script, &log);
+    let admitted = admit_client(pipe, CLIENT, rebinder(&script, &log))
         .await
         .expect("admitted");
-    assert_eq!(admitted.tag, "a");
+    assert_clean(&admitted);
     assert!(log.lock().unwrap().contains(&"a:disconnect".to_owned()));
 }
 
 #[tokio::test(start_paused = true)]
 async fn no_connection_within_ten_seconds_is_a_timeout() {
     let log = log();
-    let pipe = FakePipe::new("a", vec![Step::Never], &log);
+    let script = script(vec![Step::Never]);
+    let pipe = FakePipe::new("a", &script, &log);
     let started = tokio::time::Instant::now();
-    let result = admit_client(pipe, CLIENT, no_rebind()).await;
+    let result = admit_client(pipe, CLIENT, rebinder(&script, &log)).await;
     assert_eq!(result.err(), Some(AdmitError::Timeout));
     let waited = started.elapsed();
     assert!(
@@ -196,35 +322,65 @@ async fn a_squatter_that_keeps_connecting_does_not_extend_the_wait() {
     let log = log();
     let mut steps: Vec<Step> = (0..50).map(|_| Step::Pid(OTHER)).collect();
     steps.push(Step::Never);
-    let pipe = FakePipe::new("a", steps, &log);
+    let script = script(steps);
+    let pipe = FakePipe::new("a", &script, &log);
     let started = tokio::time::Instant::now();
-    let result = admit_client(pipe, CLIENT, no_rebind()).await;
+    let result = admit_client(pipe, CLIENT, rebinder(&script, &log)).await;
     assert_eq!(result.err(), Some(AdmitError::Timeout));
     assert!(started.elapsed() < Duration::from_secs(11));
 }
 
 #[tokio::test(start_paused = true)]
-async fn when_the_instance_cannot_be_used_again_it_is_rebound_and_the_wait_goes_on() {
+async fn a_connect_that_keeps_failing_does_not_extend_the_wait() {
     let log = log();
-    let mut pipe = FakePipe::new("a", vec![Step::Pid(OTHER)], &log);
-    pipe.disconnect_fails = true;
-    let again = log.clone();
-    let rebound = std::sync::atomic::AtomicUsize::new(0);
-    let admitted = admit_client(pipe, CLIENT, move || {
-        rebound.fetch_add(1, Ordering::SeqCst);
-        Ok(FakePipe::new("b", vec![Step::Pid(CLIENT)], &again))
-    })
-    .await
-    .expect("admitted on the new instance");
-    assert_eq!(admitted.tag, "b");
-    assert!(log.lock().unwrap().contains(&"b:connect".to_owned()));
+    let steps: Vec<Step> = (0..1000).map(|_| Step::Fails(NO_DATA)).collect();
+    let script = script(steps);
+    let pipe = FakePipe::new("a", &script, &log);
+    let started = tokio::time::Instant::now();
+    let result = admit_client(pipe, CLIENT, rebinder(&script, &log)).await;
+    assert_eq!(result.err(), Some(AdmitError::Timeout));
+    assert!(started.elapsed() < Duration::from_secs(11));
 }
 
 #[tokio::test(start_paused = true)]
-async fn when_the_instance_cannot_be_replaced_either_the_launch_is_refused() {
+async fn a_failing_disconnect_still_ends_in_a_new_instance_and_the_wait_goes_on() {
     let log = log();
-    let mut pipe = FakePipe::new("a", vec![Step::Pid(OTHER)], &log);
+    let script = script(vec![Step::Pid(OTHER), Step::Pid(CLIENT)]);
+    let mut pipe = FakePipe::new("a", &script, &log);
     pipe.disconnect_fails = true;
+    let admitted = admit_client(pipe, CLIENT, rebinder(&script, &log))
+        .await
+        .expect("admitted on the new instance");
+    assert_eq!(admitted.tag, "b");
+    assert_clean(&admitted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_instance_is_bound_once_the_old_one_has_let_go_of_the_name() {
+    let log = log();
+    let script = script(vec![Step::Pid(OTHER), Step::Pid(CLIENT)]);
+    let pipe = FakePipe::new("a", &script, &log);
+    let mut rebind = rebinder(&script, &log);
+    // The dropped instance holds the name for two more tries.
+    let mut busy = 2;
+    let admitted = admit_client(pipe, CLIENT, move || {
+        if busy > 0 {
+            busy -= 1;
+            return Err(std::io::Error::from_raw_os_error(ACCESS_DENIED));
+        }
+        rebind()
+    })
+    .await
+    .expect("admitted");
+    assert_clean(&admitted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_no_new_instance_can_be_bound_the_launch_is_refused_within_a_second() {
+    let log = log();
+    let script = script(vec![Step::Pid(OTHER)]);
+    let pipe = FakePipe::new("a", &script, &log);
+    let started = tokio::time::Instant::now();
     let result = admit_client(pipe, CLIENT, || {
         Err::<FakePipe, _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
     })
@@ -233,6 +389,7 @@ async fn when_the_instance_cannot_be_replaced_either_the_launch_is_refused() {
         result.err(),
         Some(AdmitError::Rebind(std::io::ErrorKind::PermissionDenied))
     );
+    assert!(started.elapsed() <= SECOND, "{:?}", started.elapsed());
 }
 
 // --- The real pipe (Windows test executable only).
@@ -283,6 +440,69 @@ mod windows_pipe {
         let error = second.err().expect("a second instance");
         assert_eq!(error.raw_os_error(), Some(BUSY), "{error}");
         drop(server);
+    }
+
+    /// The real pipe, with the pid the test says its client has.
+    struct Pretend {
+        pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+        pid: u32,
+    }
+
+    #[async_trait::async_trait]
+    impl PipeServer for Pretend {
+        async fn connect(&mut self) -> std::io::Result<()> {
+            self.pipe.connect().await
+        }
+
+        fn client_pid(&self) -> std::io::Result<u32> {
+            Ok(self.pid)
+        }
+
+        fn disconnect(&mut self) -> std::io::Result<()> {
+            self.pipe.disconnect()
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_refused_peer_the_admitted_client_reads_and_writes_cleanly() {
+        let id = "00000000feed0005";
+        let sid = own_sid();
+        let name = channel_pipe_name(id);
+        let first = Pretend {
+            pipe: create_channel_pipe(id, &sid).expect("create"),
+            pid: OTHER,
+        };
+        let mut foreign = ClientOptions::new().open(&name).expect("foreign client");
+        foreign.write_all(b"foreign").await.expect("foreign write");
+        let rebind =
+            move || create_channel_pipe(id, &sid).map(|pipe| Pretend { pipe, pid: CLIENT });
+        let admitting = tokio::spawn(admit_client(first, CLIENT, rebind));
+        // The refused peer gets no byte.
+        let mut byte = [0u8; 1];
+        let read = foreign.read(&mut byte).await;
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        let mut client = crate::wsl_client::open_with_retry(|| {
+            let name = name.clone();
+            async move { ClientOptions::new().open(&name) }
+        })
+        .await
+        .expect("the launch's client");
+        let mut admitted = admitting
+            .await
+            .expect("admission task")
+            .expect("admitted")
+            .pipe;
+        client.write_all(b"hello").await.expect("client write");
+        let mut got = [0u8; 5];
+        admitted
+            .read_exact(&mut got)
+            .await
+            .expect("the admitted connection's first read");
+        assert_eq!(&got, b"hello");
+        admitted.write_all(b"back").await.expect("daemon write");
+        let mut back = [0u8; 4];
+        client.read_exact(&mut back).await.expect("client read");
+        assert_eq!(&back, b"back");
     }
 
     #[tokio::test]

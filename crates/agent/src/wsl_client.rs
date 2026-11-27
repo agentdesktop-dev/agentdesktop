@@ -45,9 +45,11 @@ pub(crate) struct GrantFailure {
     pub(crate) message: String,
 }
 
-/// Opens the pipe with `open`. A busy pipe is tried again for up to
-/// [`PIPE_BUSY_LIMIT`]; `NotFound` (the launch is gone) and
-/// `PermissionDenied` (the pipe is not ours) are not tried again.
+/// Opens the pipe with `open`. A busy pipe, and a name not found, are tried
+/// again for up to [`PIPE_BUSY_LIMIT`]: the grant came after the pipe was
+/// created, so a missing name is either a launch that is gone or the moment
+/// in which the daemon replaces an instance that another process connected
+/// to. `PermissionDenied` (the pipe is not ours) is not tried again.
 pub(crate) async fn open_with_retry<P, F, Fut>(mut open: F) -> std::io::Result<P>
 where
     F: FnMut() -> Fut,
@@ -57,7 +59,8 @@ where
     loop {
         match open().await {
             Err(error)
-                if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                if (error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    || error.kind() == std::io::ErrorKind::NotFound)
                     && tokio::time::Instant::now() < deadline =>
             {
                 tokio::time::sleep(BUSY_RETRY).await;

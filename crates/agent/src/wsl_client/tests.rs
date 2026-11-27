@@ -456,22 +456,55 @@ async fn a_pipe_that_stays_busy_fails_after_five_seconds() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pipe_that_is_not_found_or_not_ours_is_not_tried_again() {
-    for kind in [
-        std::io::ErrorKind::NotFound,
-        std::io::ErrorKind::PermissionDenied,
-    ] {
-        let attempts = Arc::new(Mutex::new(0));
-        let counted = attempts.clone();
-        let result = open_with_retry(|| {
-            let counted = counted.clone();
-            async move {
-                *counted.lock().unwrap() += 1;
-                Err::<(), _>(std::io::Error::from(kind))
+async fn a_pipe_that_is_not_ours_is_not_tried_again() {
+    let attempts = Arc::new(Mutex::new(0));
+    let counted = attempts.clone();
+    let result = open_with_retry(|| {
+        let counted = counted.clone();
+        async move {
+            *counted.lock().unwrap() += 1;
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }
+    })
+    .await;
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(*attempts.lock().unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_missing_while_the_daemon_replaces_its_instance_is_tried_again() {
+    let attempts = Arc::new(Mutex::new(0));
+    let counted = attempts.clone();
+    let opened = open_with_retry(|| {
+        let counted = counted.clone();
+        async move {
+            let mut attempts = counted.lock().unwrap();
+            *attempts += 1;
+            match *attempts {
+                1 => Err(busy()),
+                2 => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                _ => Ok("pipe"),
             }
-        })
-        .await;
-        assert_eq!(result.unwrap_err().kind(), kind);
-        assert_eq!(*attempts.lock().unwrap(), 1, "{kind:?}");
-    }
+        }
+    })
+    .await;
+    assert_eq!(opened.unwrap(), "pipe");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pipe_that_stays_not_found_fails_after_five_seconds() {
+    let started = tokio::time::Instant::now();
+    let result = open_with_retry(|| async {
+        Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound))
+    })
+    .await;
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(5) && waited < Duration::from_secs(7),
+        "{waited:?}"
+    );
 }

@@ -17,9 +17,15 @@ use crate::llm_proxy::REVOCATION_POLL;
 
 /// The prefix of every launch's pipe name.
 const PIPE_PREFIX: &str = r"\\.\pipe\agentdesktop-wsl-";
-/// A pause after a failed `connect`, so a pipe that keeps failing does not
-/// spin until the admission deadline.
+/// A pause after a failed `connect` or bind, so a pipe that keeps failing
+/// does not spin until the admission deadline.
 const CONNECT_RETRY: Duration = Duration::from_millis(50);
+/// How long a new instance may fail to bind after the old one was dropped:
+/// the old handle closes only once its cancelled read has completed, which
+/// the runtime handles shortly after the drop.
+const REBIND_WAIT: Duration = Duration::from_secs(1);
+/// A pause between two binds: short, since the name is free meanwhile.
+const REBIND_RETRY: Duration = Duration::from_millis(2);
 /// `agentUse` reports logged per second and launch; the rest are counted.
 const AGENT_USE_LOGGED_PER_SECOND: u32 = 20;
 
@@ -60,7 +66,7 @@ pub(crate) trait PipeServer: Send {
     async fn connect(&mut self) -> std::io::Result<()>;
     /// The pid of the connected client (`GetNamedPipeClientProcessId`).
     fn client_pid(&self) -> std::io::Result<u32>;
-    /// Drops the connected client; the instance can `connect` again.
+    /// Drops the connected client, discarding what it wrote.
     fn disconnect(&mut self) -> std::io::Result<()>;
 }
 
@@ -68,15 +74,20 @@ pub(crate) trait PipeServer: Send {
 pub(crate) enum AdmitError {
     /// No admitted connection within [`ADMIT_WAIT`].
     Timeout,
-    /// The instance could not be used again and could not be replaced.
+    /// No new instance could be bound (a process took the name).
     Rebind(std::io::ErrorKind),
 }
 
 /// Waits for the launch's client: a connection whose pid is `expected_pid`.
-/// Another pid is logged and disconnected, and the same instance is used
-/// again, so the name is never free for another process while the launch
-/// waits. When the instance cannot be used again, `rebind` makes a new one
-/// (with the first-instance flag); if that fails the launch is refused.
+/// Any other outcome of a `connect` (another pid, an unreadable pid, an
+/// error) is logged, the instance is disconnected and dropped, and `rebind`
+/// makes a new one (with the first-instance flag, so a process that took the
+/// name in between makes the bind fail and the launch is refused).
+///
+/// An instance is never connected twice: the runtime starts a read as soon
+/// as a client connects and keeps its outcome (the refused peer's bytes, or
+/// the error that `disconnect` gave it) in the instance, where the next
+/// client's first read would find it.
 pub(crate) async fn admit_client<P, R>(
     pipe: P,
     expected_pid: u32,
@@ -93,7 +104,7 @@ where
             Err(_) => return Err(AdmitError::Timeout),
             Ok(connected) => connected,
         };
-        match connected {
+        let failed = match connected {
             Ok(()) => match pipe.client_pid() {
                 Ok(pid) if pid == expected_pid => return Ok(pipe),
                 Ok(pid) => {
@@ -101,28 +112,62 @@ where
                         pid,
                         "WSL channel pipe: a process other than the launch's client connected; disconnected"
                     );
+                    false
                 }
                 Err(error) => {
                     tracing::warn!(%error, "WSL channel pipe: the pid of a connected process could not be read; disconnected");
+                    false
                 }
             },
             Err(error) => {
+                // For example a client that came and went before the
+                // connect (`ERROR_NO_DATA`).
                 tracing::debug!(%error, "WSL channel pipe: connect failed");
-                if tokio::time::timeout_at(deadline, tokio::time::sleep(CONNECT_RETRY))
-                    .await
-                    .is_err()
-                {
-                    return Err(AdmitError::Timeout);
-                }
+                true
             }
+        };
+        if let Err(error) = pipe.disconnect() {
+            tracing::debug!(%error, "WSL channel pipe: disconnect failed; the instance is dropped anyway");
         }
-        if pipe.disconnect().is_err() {
-            // The name is free between the drop and the new bind; a process
-            // that takes it makes the bind fail, and the launch is refused.
-            drop(pipe);
-            pipe = rebind().map_err(|error| AdmitError::Rebind(error.kind()))?;
+        drop(pipe);
+        // The name is free until the new instance exists; the client tries
+        // again on a name it does not find.
+        pipe = rebind_within(deadline, &mut rebind).await?;
+        if failed && !pause_until(deadline, CONNECT_RETRY).await {
+            return Err(AdmitError::Timeout);
         }
     }
+}
+
+/// Binds a new instance, trying again for up to [`REBIND_WAIT`] (never past
+/// `deadline`) while the dropped one still holds the name.
+async fn rebind_within<P, R>(
+    deadline: tokio::time::Instant,
+    rebind: &mut R,
+) -> Result<P, AdmitError>
+where
+    R: FnMut() -> std::io::Result<P> + Send,
+{
+    let until = deadline.min(tokio::time::Instant::now() + REBIND_WAIT);
+    loop {
+        match rebind() {
+            Ok(pipe) => return Ok(pipe),
+            Err(error) => {
+                if tokio::time::Instant::now() + REBIND_RETRY > until {
+                    return Err(AdmitError::Rebind(error.kind()));
+                }
+                tracing::debug!(%error, "WSL channel pipe: a new instance could not be bound yet");
+                tokio::time::sleep(REBIND_RETRY).await;
+            }
+        }
+    }
+}
+
+/// Sleeps `pause` unless that passes `deadline`; false when it would.
+async fn pause_until(deadline: tokio::time::Instant, pause: Duration) -> bool {
+    tokio::time::timeout_at(deadline, tokio::time::sleep(pause))
+        .await
+        .is_ok()
 }
 
 /// What the daemon does with a launch's reports and its end.
