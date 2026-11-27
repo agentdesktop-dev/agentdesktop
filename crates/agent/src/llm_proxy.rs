@@ -208,7 +208,7 @@ pub(crate) const EGRESS_HEAD_TIMEOUT: Duration = if cfg!(test) {
 /// An IPv6 socket talking IPv4 has its row in `tcp6` under IPv4-mapped
 /// addresses, so both tables are read and addresses compared in canonical
 /// form.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn tcp_peer_uid(
     proc_net_tcp: &str,
     proc_net_tcp6: &str,
@@ -334,7 +334,7 @@ impl RelayEntry {
     /// Serves one connection until it ends: the HTTP exchange of a launch
     /// listener's connection, minus the peer rule (the pipe admitted the
     /// stream) and the peer address in logs.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) async fn serve_connection<S>(&self, io: S)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -607,7 +607,7 @@ pub(crate) fn load_or_create_pairing(state_dir: &Path) -> anyhow::Result<Arc<str
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) async fn serve(
     listener: TcpListener,
     state: AppState,

@@ -896,7 +896,7 @@ impl RelaySshLegs {
     }
 
     /// `new`, dialling `port` instead of 22 (a stand-in ssh host).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_port(hosts: Vec<String>, launch_id: String, port: u16) -> Self {
         Self {
             port,

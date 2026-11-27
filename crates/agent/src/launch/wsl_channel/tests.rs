@@ -417,7 +417,7 @@ mod windows_pipe {
         let client = ClientOptions::new().open(&name).expect("open by name");
         drop(client);
         drop(server);
-        let gone = ClientOptions::new().open(&name).err().expect("gone");
+        let gone = ClientOptions::new().open(&name).expect_err("gone");
         assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);
     }
 
@@ -437,7 +437,7 @@ mod windows_pipe {
         let id = "00000000feed0003";
         let server = create_channel_pipe(id, &own_sid()).expect("create");
         let second = ServerOptions::new().create(channel_pipe_name(id));
-        let error = second.err().expect("a second instance");
+        let error = second.expect_err("a second instance");
         assert_eq!(error.raw_os_error(), Some(BUSY), "{error}");
         drop(server);
     }
@@ -512,7 +512,7 @@ mod windows_pipe {
         let name = channel_pipe_name(id);
         let first = ClientOptions::new().open(&name).expect("first client");
         server.connect().await.expect("connected");
-        let error = ClientOptions::new().open(&name).err().expect("busy");
+        let error = ClientOptions::new().open(&name).expect_err("busy");
         assert_eq!(error.raw_os_error(), Some(BUSY), "{error}");
         drop(first);
     }
