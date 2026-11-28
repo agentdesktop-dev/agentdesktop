@@ -962,3 +962,54 @@ async fn the_wait_started_and_ended_routes_are_gone() {
 }
 
 mod ssh;
+
+#[tokio::test(start_paused = true)]
+async fn reports_the_helper_could_not_send_are_logged_with_the_end() {
+    let (logs, _guard) = crate::launch::ssh::test_support::capture_logs();
+    let h = Harness::start(wsl_setup()).await;
+    let _ = h.wsl_grant().await;
+    channel_host(&h).ended(WslLaunchEnded {
+        exit_code: Some(0),
+        integrity_drift: false,
+        drift_paths: vec![],
+        message: None,
+        drift_paths_total: None,
+        agent_use_not_sent: Some(4),
+    });
+    let line = logs
+        .lines_with("could not report some ssh agent use")
+        .pop()
+        .expect("no line");
+    assert_eq!(
+        crate::launch::ssh::test_support::field(&line, "not_sent").as_deref(),
+        Some("4")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoked_session_ends_the_launch_with_a_line_that_names_the_revoke() {
+    for through_the_channel in [true, false] {
+        let (logs, _guard) = crate::launch::ssh::test_support::capture_logs();
+        let h = Harness::start(wsl_setup()).await;
+        let grant = h.wsl_grant().await;
+        if through_the_channel {
+            channel_host(&h).revoked();
+        } else {
+            assert!(h.sessions.revoke(&grant.session_id));
+        }
+        past_two_poll_intervals().await;
+        past_two_poll_intervals().await;
+        let launch = h.only_launch().await;
+        assert_eq!(launch.status, LaunchStatus::Exited);
+        assert_eq!(launch.exit_code, None);
+        let text = logs.text();
+        assert!(
+            text.contains("the launch's session was revoked or expired; the launch ends"),
+            "{through_the_channel}: {text}"
+        );
+        assert!(
+            !text.contains("lost track"),
+            "{through_the_channel}: {text}"
+        );
+    }
+}

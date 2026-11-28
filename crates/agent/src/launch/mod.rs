@@ -1684,7 +1684,25 @@ impl wsl_channel::ChannelHost for WslChannelHost {
         self.handle.ended(None);
         self.sessions.revoke(&self.session_id);
     }
+
+    fn revoked(&self) {
+        self.handle.revoked();
+        self.sessions.revoke(&self.session_id);
+    }
 }
+
+/// Why a launch in a distro ended without an exit code: its session was
+/// revoked or expired.
+#[derive(Debug)]
+pub(crate) struct LaunchRevoked;
+
+impl std::fmt::Display for LaunchRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the launch's session was revoked or expired")
+    }
+}
+
+impl std::error::Error for LaunchRevoked {}
 
 /// What a [`RemoteChild`] and its [`RemoteHandle`] share: the reported end
 /// of the launch.
@@ -1693,6 +1711,8 @@ struct RemoteState {
     /// `Some` once the launch was reported as ended; the inner value is the
     /// exit code when one is known.
     reported: Mutex<Option<Option<i32>>>,
+    /// The launch ended because its session did.
+    revoked: std::sync::atomic::AtomicBool,
 }
 
 /// The `LaunchChild` of a launch whose process runs in a distro: the poller
@@ -1720,6 +1740,22 @@ impl RemoteHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if reported.is_none() {
             *reported = Some(exit);
+        }
+    }
+
+    /// Records that the launch ended because its session was revoked or
+    /// expired (no exit code). The first report stands.
+    pub(crate) fn revoked(&self) {
+        let mut reported = self
+            .state
+            .reported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reported.is_none() {
+            self.state
+                .revoked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *reported = Some(None);
         }
     }
 
@@ -1753,6 +1789,9 @@ impl LaunchChild for RemoteChild {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match reported {
             Some(Some(code)) => Ok(Some(code)),
+            Some(None) if self.state.revoked.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(io::Error::other(LaunchRevoked))
+            }
             Some(None) => Err(io::Error::other("the launch ended without an exit code")),
             None if !self.client.alive() => {
                 Err(io::Error::other("the client process of the launch is gone"))
@@ -2108,7 +2147,7 @@ fn grant_wsl_launch(
                     // code.
                     () = tokio::time::sleep(POLL_INTERVAL) => {
                         if !sessions.live(&session_id, host.now()) {
-                            handle.ended(None);
+                            handle.revoked();
                         }
                     }
                 }
@@ -3396,6 +3435,18 @@ async fn poll_task(
         let exit = match child.try_wait() {
             Ok(None) => continue,
             Ok(Some(code)) => Some(code),
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<LaunchRevoked>()) =>
+            {
+                tracing::info!(
+                    launch_id,
+                    "the launch's session was revoked or expired; the launch ends"
+                );
+                stop_executor(child.as_mut(), &launch_id);
+                None
+            }
             Err(error) => {
                 tracing::warn!(launch_id, %error, "lost track of the launch; stopping it");
                 stop_executor(child.as_mut(), &launch_id);

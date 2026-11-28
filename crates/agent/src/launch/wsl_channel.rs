@@ -189,6 +189,11 @@ pub(crate) trait ChannelHost: Send + Sync {
     /// The channel ended without an `ended` report: the launch exited
     /// without a code.
     fn lost(&self);
+    /// The channel ended because the launch's session ended (revoked or
+    /// expired): the launch exited without a code, for that reason.
+    fn revoked(&self) {
+        self.lost();
+    }
 }
 
 /// Serves the streams the helper opens: the relay entry for `relay`, the ssh
@@ -286,7 +291,14 @@ where
             );
             host.lost();
         }
-        ChannelEnd::Revoked | ChannelEnd::Stopping => host.lost(),
+        ChannelEnd::Revoked => {
+            tracing::info!(
+                launch_id,
+                "WSL launch: its session was revoked or expired; the channel ended"
+            );
+            host.revoked();
+        }
+        ChannelEnd::Stopping => host.lost(),
     }
     end
 }
