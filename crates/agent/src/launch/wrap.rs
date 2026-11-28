@@ -363,6 +363,13 @@ impl ViolationLedger {
         }
     }
 
+    /// Forgets the results of the distros not in `registered` (the names
+    /// the registry lists now): one that was unregistered is not reported.
+    #[cfg_attr(not(windows), allow(dead_code))] // scan consumer: the Windows daemon (and tests)
+    pub(crate) fn forget_unregistered_wsl_distros(&mut self, registered: &BTreeSet<String>) {
+        self.wsl.retain(|distro, _| registered.contains(distro));
+    }
+
     /// The last result of every WSL distro scanned, with the violation
     /// counts: the `wslDistros` of daemon-info. Empty until a scan ran.
     pub(crate) fn wsl_distros(

@@ -730,6 +730,8 @@ struct DistroMemory {
     posture_at: Option<u64>,
     /// The last posture answered, cut down to what was watched.
     posture: Option<LauncherPosture>,
+    /// The watched paths the last answered posture was asked for.
+    posture_paths: BTreeSet<String>,
     /// The scanner state of the last scan: a change is logged.
     state: Option<WslScannerState>,
 }
@@ -780,6 +782,19 @@ impl WslScan {
                 return;
             }
         };
+        // A distro that is no longer registered (unregistered, or removed)
+        // leaves the results; a registered one that does not run keeps its
+        // last result.
+        let names: BTreeSet<String> = registered
+            .iter()
+            .map(|distro| distro.name.clone())
+            .collect();
+        self.distros.retain(|name, _| names.contains(name));
+        self.parts
+            .ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_unregistered_wsl_distros(&names);
         let targets = scan_targets(&running, &registered);
         // A distro that left the list is asked for its posture when it is
         // back.
@@ -804,15 +819,23 @@ impl WslScan {
         now_unix_seconds: u64,
     ) {
         let memory = self.distros.entry(distro.to_owned()).or_default();
-        let posture = memory
-            .posture_at
-            .is_none_or(|at| now_unix_seconds >= at.saturating_add(WSL_POSTURE_INTERVAL.as_secs()));
         let watched = watch_list(
             programs,
             memory.posture.as_ref(),
             distro,
             &self.parts.launch_paths,
         );
+        // Once an hour, and also when a path is watched that the last
+        // posture was not asked for (a launch reported a new executable):
+        // its state is then known on this scan, not up to an hour later.
+        let new_path = watched
+            .iter()
+            .flat_map(|program| program.paths.iter())
+            .any(|path| !memory.posture_paths.contains(&path.path));
+        let posture = new_path
+            || memory.posture_at.is_none_or(|at| {
+                now_unix_seconds >= at.saturating_add(WSL_POSTURE_INTERVAL.as_secs())
+            });
         let request = ScanRequest {
             version: SCAN_VERSION,
             posture,
@@ -824,6 +847,10 @@ impl WslScan {
                 })
                 .collect(),
         };
+        let asked_paths: BTreeSet<String> = watched
+            .iter()
+            .flat_map(|program| program.paths.iter().map(|path| path.path.clone()))
+            .collect();
         let mut line = serde_json::to_vec(&request).unwrap_or_default();
         line.push(b'\n');
         let command = scan_command(distro, &self.parts.agentdesktop, line);
@@ -861,6 +888,7 @@ impl WslScan {
                 // on the next tick.
                 if posture {
                     memory.posture_at = Some(now_unix_seconds);
+                    memory.posture_paths = asked_paths.clone();
                 }
                 if let Some(launchers) = answer.launchers {
                     memory.posture = Some(kept_posture(launchers, programs, &watched));
@@ -984,9 +1012,20 @@ fn classify(output: &WslOutput) -> CallResult {
         } else {
             (WslScannerState::Failed, None)
         };
-        let message = line
-            .or_else(|| lines.last().copied())
-            .unwrap_or("no message");
+        let message = match line.or_else(|| lines.last().copied()) {
+            Some(line) => line.to_owned(),
+            // Nothing on standard error: say what standard output began
+            // with, so that the cause can be told later.
+            None => {
+                let stdout = decode_text(&output.stdout);
+                match stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
+                    Some(first) => {
+                        format!("no message on standard error; standard output: {first}")
+                    }
+                    None => "no message".to_owned(),
+                }
+            }
+        };
         return CallResult::NoAnswer(state, reported(&format!("{code}: {message}")));
     }
     #[derive(serde::Deserialize)]

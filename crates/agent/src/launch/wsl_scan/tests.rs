@@ -2229,3 +2229,64 @@ fn the_unknown_subcommand_rule_matches_what_the_command_line_parser_prints() {
         WslScannerState::TooOld
     );
 }
+
+#[test]
+fn a_failed_call_with_nothing_on_standard_error_names_what_standard_output_began_with() {
+    let failed = |stdout: &[u8]| match classify(&WslOutput {
+        exit_code: Some(1),
+        stdout: stdout.to_vec(),
+        stderr: Vec::new(),
+    }) {
+        CallResult::Answer(_) => panic!("an answer from a failed call"),
+        CallResult::NoAnswer(state, error) => (state, error),
+    };
+    let (state, error) = failed(b"\n  wsl: something on the wrong stream\nmore\n");
+    assert_eq!(state, WslScannerState::Failed);
+    assert_eq!(
+        error,
+        "exit code 1: no message on standard error; standard output: wsl: something on the wrong stream"
+    );
+    // UTF-16 output, as wsl.exe writes its own messages without WSL_UTF8.
+    let wide: Vec<u8> = "wsl: wide text\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(failed(&wide).1.ends_with("standard output: wsl: wide text"));
+    assert_eq!(failed(b"").1, "exit code 1: no message");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_distro_that_is_no_longer_registered_leaves_the_results() {
+    let mut rig = Rig::new(&[("Ubuntu", 2), ("Debian", 2)]);
+    rig.runner.running(&["Ubuntu", "Debian"]);
+    rig.runner
+        .scanner("Ubuntu", Scanner::Stdout(answer(vec![])));
+    rig.runner
+        .scanner("Debian", Scanner::Stdout(answer(vec![])));
+    rig.tick(T0).await;
+    assert_eq!(rig.distros().len(), 2);
+    // Debian was unregistered.
+    let mut scan = WslScan::new(WslScanParts {
+        agentdesktop: AGENTDESKTOP.to_owned(),
+        runner: rig.runner.clone(),
+        registry: Arc::new(FakeRegistry::with(&[("Ubuntu", 2)])),
+        ledger: rig.ledger.clone(),
+        launch_paths: rig.launch_paths.clone(),
+    });
+    rig.runner.running(&["Ubuntu"]);
+    scan.tick(&claude_programs(), T0 + 60).await;
+    let names: Vec<String> = rig.distros().into_keys().collect();
+    assert_eq!(names, ["Ubuntu"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_path_a_launch_reports_is_asked_about_on_the_next_scan_not_an_hour_later() {
+    let mut rig = Rig::one(answer(vec![]));
+    rig.tick(T0).await;
+    rig.tick(T0 + 60).await;
+    rig.launch_paths
+        .record("Ubuntu", "claude-code", "/opt/tools/claude-other/claude");
+    rig.tick(T0 + 120).await;
+    rig.tick(T0 + 180).await;
+    assert_eq!(rig.runner.postures("Ubuntu"), [true, false, true, false]);
+}
