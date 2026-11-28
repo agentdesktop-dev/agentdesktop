@@ -412,8 +412,17 @@ async fn a_stream_the_helper_resets_while_its_request_waits_frees_its_place_at_o
     r.windows.set(Behavior::Up);
     r.raw.send(&wire::rst(1, 5)).await;
     let reset_at = tokio::time::Instant::now();
-    let ninth = 1 + 2 * AGENT_STREAMS_PER_LAUNCH as u32;
-    let answer = r.ask(ninth, &list_request()).await;
+    // The place comes free within a poll; a stream opened before that is
+    // refused, so the helper's next one is tried.
+    let mut id = 1 + 2 * AGENT_STREAMS_PER_LAUNCH as u32;
+    let answer = loop {
+        let answer = r.ask(id, &list_request()).await;
+        if matches!(answer, Answer::Data(_)) || reset_at.elapsed() > SECOND {
+            break answer;
+        }
+        id += 2;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(keys_of(&answer), vec![key(1)]);
     assert!(
         reset_at.elapsed() <= SECOND,
@@ -475,4 +484,184 @@ async fn agent_streams_of_a_launch_without_ssh_hosts_are_refused_with_few_log_li
     assert!(seen.is_some());
     assert_eq!(refusal_lines(&logs).len(), 1, "{}", logs.text());
     assert_eq!(r.windows.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_windows_sign_in_flight_when_the_session_is_revoked_is_logged_as_canceled() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.windows.set(Behavior::Hang);
+    r.open(1).await;
+    r.send(1, &sign_request(&key(1))).await;
+    for _ in 0..50 {
+        if r.windows.calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    r.live.store(false, Ordering::SeqCst);
+    r.raw
+        .until(5 * SECOND, |got| got.frame_type == 8)
+        .await
+        .expect("no GOAWAY");
+    tokio::time::sleep(SECOND).await;
+    let canceled: Vec<String> = logs
+        .lines_with(" op_name=")
+        .into_iter()
+        .filter(|line| field(line, "op_name").as_deref() == Some("sign_request"))
+        .collect();
+    assert_eq!(canceled.len(), 1, "{}", logs.text());
+    assert_eq!(field(&canceled[0], "outcome").as_deref(), Some("canceled"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lists_of_a_launch_are_written_once_a_second_with_their_count() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.open(1).await;
+    for _ in 0..30 {
+        r.send(1, &list_request()).await;
+        assert_eq!(keys_of(&r.answer(1).await), vec![key(1)]);
+    }
+    // A second stream counts into the same lines.
+    let answer = r.ask(3, &list_request()).await;
+    assert_eq!(keys_of(&answer), vec![key(1)]);
+    let lists = |logs: &LogCapture| -> Vec<String> {
+        logs.lines_with(" op_name=")
+            .into_iter()
+            .filter(|line| field(line, "op_name").as_deref() == Some("request_identities"))
+            .collect()
+    };
+    assert_eq!(lists(&logs).len(), 1, "{}", logs.text());
+    assert_eq!(field(&lists(&logs)[0], "count").as_deref(), Some("1"));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let answer = r.ask(5, &list_request()).await;
+    assert_eq!(keys_of(&answer), vec![key(1)]);
+    let lines = lists(&logs);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(field(&lines[1], "count").as_deref(), Some("31"));
+    assert_eq!(field(&lines[1], "session").as_deref(), Some(SESSION));
+    assert_eq!(field(&lines[1], "decision").as_deref(), Some("allow"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn counted_lists_and_refusals_are_written_when_the_launch_ends() {
+    let (logs, _guard) = capture_logs();
+    {
+        let lines = AgentLines::new(SESSION, LAUNCH);
+        for _ in 0..10 {
+            lines.emit(
+                SSH_AGENTC_REQUEST_IDENTITIES,
+                "request_identities",
+                "upstream_unreachable",
+                "-",
+                tokio::time::Instant::now(),
+                "complete",
+            );
+        }
+    }
+    let written: Vec<String> = logs.lines_with("op_name=request_identities");
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(field(&written[1], "count").as_deref(), Some("9"));
+
+    {
+        let refused = RefusedStreams::new(LAUNCH.to_owned());
+        for id in 0..5 {
+            refused.refused(id, "test");
+        }
+    }
+    let ended = logs.lines_with("not logged one by one");
+    assert_eq!(ended.len(), 1, "{}", logs.text());
+    assert_eq!(field(&ended[0], "not_logged").as_deref(), Some("4"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusals_are_passed_on_when_asked_for() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = {
+        let seen = seen.clone();
+        Arc::new(move |op_name: &str, key: &str| {
+            seen.lock()
+                .unwrap()
+                .push((op_name.to_owned(), key.to_owned()));
+        })
+    };
+    let lines = AgentLines::new(SESSION, LAUNCH).with_refusals(sink);
+    let now = tokio::time::Instant::now();
+    lines.emit(
+        SSH_AGENTC_EXTENSION,
+        "refused:27",
+        "refuse",
+        "-",
+        now,
+        "complete",
+    );
+    lines.emit(
+        SSH_AGENTC_SIGN_REQUEST,
+        "sign_request",
+        "refuse",
+        "SHA256:k",
+        now,
+        "complete",
+    );
+    lines.emit(
+        SSH_AGENTC_SIGN_REQUEST,
+        "sign_request",
+        "allow",
+        "SHA256:k",
+        now,
+        "complete",
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            ("refused:27".to_owned(), "-".to_owned()),
+            ("sign_request".to_owned(), "SHA256:k".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_leg_dropped_while_it_pumps_is_logged_as_canceled() {
+    let (logs, _guard) = capture_logs();
+    let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = host.local_addr().unwrap().port();
+    let _held = tokio::spawn(async move {
+        let (socket, _) = host.accept().await.unwrap();
+        let _socket = socket;
+        std::future::pending::<()>().await;
+    });
+    let sessions = crate::llm_proxy::sessions::SessionRegistry::default();
+    let session = sessions
+        .register(
+            "claude-code",
+            "leg test",
+            crate::llm_proxy::sessions::DEFAULT_IDLE_TTL,
+            now_unix(),
+        )
+        .unwrap();
+    let (box_side, _ours) = tokio::io::duplex(1024);
+    let budget = ConnectionBudget::new(1);
+    let leg = serve_leg_connection(
+        box_side,
+        budget.try_acquire().unwrap(),
+        "127.0.0.1",
+        port,
+        &sessions,
+        &session.id,
+        LAUNCH,
+    );
+    // The pump runs; then its owner goes away (the relay entry of an ended
+    // session drops its legs).
+    let _ = tokio::time::timeout(Duration::from_millis(300), leg).await;
+    let line = logs
+        .lines_with("ssh leg connection")
+        .pop()
+        .expect("no leg line");
+    assert_eq!(
+        field(&line, "outcome").as_deref(),
+        Some("canceled"),
+        "{line}"
+    );
+    assert!(budget.try_acquire().is_some(), "the place was not freed");
 }

@@ -1185,6 +1185,25 @@ impl Mux {
     }
 }
 
+/// See [`Stream::watch`].
+pub(crate) struct StreamWatch {
+    shared: Arc<Shared>,
+    id: u32,
+}
+
+impl StreamWatch {
+    /// True once the stream was reset or the channel has ended.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn gone(&self) -> bool {
+        let state = self.shared.lock();
+        state.ending.is_some()
+            || state
+                .streams
+                .get(&self.id)
+                .is_none_or(|stream| stream.reset.is_some())
+    }
+}
+
 /// One end of a stream. Reads end at the peer's `FIN`; `poll_shutdown`
 /// sends `FIN`; dropping it without a shutdown resets the stream.
 pub(crate) struct Stream {
@@ -1216,6 +1235,16 @@ impl Stream {
                 _ => Poll::Ready(()),
             }
         })
+    }
+
+    /// A handle that says, without waiting, whether the stream is gone
+    /// (reset, or the channel ended) while the stream is in use elsewhere.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn watch(&self) -> StreamWatch {
+        StreamWatch {
+            shared: self.shared.clone(),
+            id: self.id,
+        }
     }
 
     /// A handle that reads the counters of this stream while the stream

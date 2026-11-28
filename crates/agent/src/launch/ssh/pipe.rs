@@ -29,8 +29,8 @@ mod windows_impl {
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 
     use super::super::{
-        AgentPolicy, AgentUpstream, ConnectionBudget, MAX_AGENT_CONNECTIONS, MAX_AGENT_MESSAGE,
-        SessionClock, broker_connection,
+        AgentLines, AgentPolicy, AgentUpstream, ConnectionBudget, MAX_AGENT_CONNECTIONS,
+        MAX_AGENT_MESSAGE, SessionClock, broker_connection_shared,
     };
     use super::{AGENT_PIPE_PREFIX, OPENSSH_AGENT_PIPE};
     use crate::launch::host::windows::app_container_sid;
@@ -172,6 +172,8 @@ mod windows_impl {
     ) {
         let budget = ConnectionBudget::new(MAX_AGENT_CONNECTIONS);
         let upstream = std::sync::Arc::new(OpensshAgentUpstream);
+        // One for the launch: its list lines are counted across connections.
+        let lines = std::sync::Arc::new(AgentLines::new(&session_id, &launch_id));
         let mut poll = tokio::time::interval(REVOCATION_POLL);
         loop {
             tokio::select! {
@@ -213,17 +215,15 @@ mod windows_impl {
                             let upstream = upstream.clone();
                             let policy = policy.clone();
                             let sessions = sessions.clone();
-                            let session_id = session_id.clone();
-                            let launch_id = launch_id.clone();
+                            let lines = lines.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let _ = broker_connection(
+                                let _ = broker_connection_shared(
                                     connection,
                                     upstream.as_ref(),
                                     &policy,
                                     &sessions,
-                                    &session_id,
-                                    &launch_id,
+                                    &lines,
                                 )
                                 .await;
                             });

@@ -1280,7 +1280,7 @@ async fn gateway_credential(
 /// A `CONNECT` for one of the launch's ssh legs: answered by the leg code
 /// on this connection, never sent to the egress gateway and not counted as
 /// an egress tunnel.
-fn ssh_leg(
+async fn ssh_leg(
     mut request: Request<Incoming>,
     legs: &Arc<crate::launch::ssh::RelaySshLegs>,
     target: RelayLegTarget,
@@ -1307,6 +1307,21 @@ fn ssh_leg(
             "agentdesktop proxy: too many connections to this ssh host; close some and retry",
         ));
     };
+    // Dialled before the answer: a host that cannot be reached is refused
+    // with the reason, instead of a tunnel that closes without a word.
+    let dialed = match legs.dial(index, &binding.session).await {
+        Ok(dialed) => dialed,
+        Err(reason) => {
+            return Err(ProxyError::new(
+                StatusCode::BAD_GATEWAY,
+                "ssh_leg_unreachable",
+                format!(
+                    "agentdesktop proxy: cannot connect to {}:22: {reason}; the host name is resolved where the agentdesktop daemon runs, not in the box",
+                    legs.host(index)
+                ),
+            ));
+        }
+    };
     let upgrade = hyper::upgrade::on(&mut request);
     let legs = legs.clone();
     let sessions = config.sessions.clone();
@@ -1314,9 +1329,10 @@ fn ssh_leg(
     let leg = async move {
         match upgrade.await {
             Ok(upgraded) => {
-                legs.serve(
+                legs.serve_dialed(
                     index,
                     TokioIo::new(upgraded),
+                    dialed,
                     permit,
                     &sessions,
                     &session_id,
@@ -1398,7 +1414,7 @@ async fn forward(
                         legs.target(authority.as_str())
                     });
                 if target != RelayLegTarget::Egress {
-                    return ssh_leg(request, legs, target, config, tunnel_slot);
+                    return ssh_leg(request, legs, target, config, tunnel_slot).await;
                 }
             }
             return egress::handle(request, outbound, state, config, cache, tunnel_slot, log).await;

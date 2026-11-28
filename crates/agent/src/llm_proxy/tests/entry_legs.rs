@@ -245,3 +245,43 @@ async fn the_connector_of_the_box_gets_its_leg_from_the_entry() {
     assert_eq!(banner.unwrap(), STAND_IN_BANNER);
     assert_eq!(entry.dialled(), 1);
 }
+
+#[tokio::test]
+async fn a_leg_whose_host_cannot_be_reached_is_refused_with_the_reason_and_logged_as_failed() {
+    let (logs, _guard) = capture_logs();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // A name under .invalid never resolves.
+        let entry = leg_entry(&["unreachable.agentdesktop-test.invalid"], false).await;
+        let mut stream = TcpStream::connect(entry.proxy).await.unwrap();
+        let target = crate::launch::ssh::relay_leg_authority(0);
+        stream
+            .write_all(connect_request(&target, "Connection: close\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+        assert!(answer.contains("ssh_leg_unreachable"), "{answer}");
+        assert!(
+            answer.contains("unreachable.agentdesktop-test.invalid:22"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("resolved where the agentdesktop daemon runs"),
+            "{answer}"
+        );
+        let line = logs
+            .text()
+            .lines()
+            .find(|line| line.contains("ssh leg connection"))
+            .map(str::to_owned)
+            .expect("no leg line");
+        assert_eq!(log_field(&line, "outcome"), "failed", "{line}");
+        assert!(!log_field(&line, "reason").is_empty(), "{line}");
+        assert_eq!(entry.dialled(), 0);
+    })
+    .await
+    .unwrap();
+}

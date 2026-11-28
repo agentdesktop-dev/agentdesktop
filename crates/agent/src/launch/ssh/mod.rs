@@ -9,7 +9,7 @@
 //! signature is not destination-bound.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -263,6 +263,147 @@ fn emit_agent_line(
     );
 }
 
+/// A list line of the broker standing for `count` lists of one decision.
+fn emit_list_line(session_id: &str, launch_id: &str, decision: &str, duration_ms: u64, count: u64) {
+    tracing::info!(
+        session = %session_id,
+        launch_id = %launch_id,
+        op = u64::from(SSH_AGENTC_REQUEST_IDENTITIES),
+        op_name = %"request_identities",
+        decision = %decision,
+        key = %"-",
+        duration_ms,
+        outcome = %"complete",
+        count,
+        "ssh agent request"
+    );
+}
+
+/// How often a list line of one decision is written; the lists between are
+/// counted into the next line.
+pub(crate) const LIST_LINE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Lists of one decision not written yet.
+#[derive(Default)]
+struct ListLine {
+    last: Option<tokio::time::Instant>,
+    pending: u64,
+    duration_ms: u64,
+}
+
+/// What the broker writes about its requests, for one launch: one line per
+/// request, except lists, which are written at most once per
+/// [`LIST_LINE_INTERVAL`] and decision with the count of lists they stand
+/// for (the rest is written when this is dropped). Refusals can also be
+/// passed on (the helper of a WSL launch reports them to the daemon).
+pub(crate) struct AgentLines {
+    session_id: String,
+    launch_id: String,
+    lists: std::sync::Mutex<BTreeMap<String, ListLine>>,
+    refusals: Option<RefusalSink>,
+}
+
+/// Receives each refusal: the op name and the key (`-` when none).
+pub(crate) type RefusalSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+impl AgentLines {
+    pub(crate) fn new(session_id: &str, launch_id: &str) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            launch_id: launch_id.to_owned(),
+            lists: std::sync::Mutex::new(BTreeMap::new()),
+            refusals: None,
+        }
+    }
+
+    /// `self`, passing every refusal to `sink` as well.
+    #[allow(dead_code)] // The helper's agent socket passes its refusals on.
+    pub(crate) fn with_refusals(mut self, sink: RefusalSink) -> Self {
+        self.refusals = Some(sink);
+        self
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn launch_id(&self) -> &str {
+        &self.launch_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &self,
+        op: u8,
+        op_name: &str,
+        decision: &str,
+        key: &str,
+        started: tokio::time::Instant,
+        outcome: &str,
+    ) {
+        if decision == "refuse"
+            && let Some(sink) = &self.refusals
+        {
+            sink(op_name, key);
+        }
+        if op != SSH_AGENTC_REQUEST_IDENTITIES || outcome != "complete" {
+            emit_agent_line(
+                &self.session_id,
+                &self.launch_id,
+                op,
+                op_name,
+                decision,
+                key,
+                started,
+                outcome,
+            );
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut lists = self
+            .lists
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let line = lists.entry(decision.to_owned()).or_default();
+        line.pending += 1;
+        line.duration_ms = started.elapsed().as_millis() as u64;
+        if line
+            .last
+            .is_none_or(|last| now.duration_since(last) >= LIST_LINE_INTERVAL)
+        {
+            emit_list_line(
+                &self.session_id,
+                &self.launch_id,
+                decision,
+                line.duration_ms,
+                line.pending,
+            );
+            line.last = Some(now);
+            line.pending = 0;
+        }
+    }
+}
+
+impl Drop for AgentLines {
+    fn drop(&mut self) {
+        let lists = self
+            .lists
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (decision, line) in lists.iter() {
+            if line.pending > 0 {
+                emit_list_line(
+                    &self.session_id,
+                    &self.launch_id,
+                    decision,
+                    line.duration_ms,
+                    line.pending,
+                );
+            }
+        }
+    }
+}
+
 /// A big-endian `u32` at `cursor`, advancing it.
 fn read_u32(payload: &[u8], cursor: &mut usize) -> Option<u32> {
     let bytes = payload.get(*cursor..*cursor + 4)?;
@@ -316,8 +457,7 @@ fn filter_identities_answer(payload: &[u8], allowed: &BTreeSet<String>) -> Optio
 async fn refuse_op<C>(
     client: &mut C,
     liveness: &dyn Liveness,
-    session_id: &str,
-    launch_id: &str,
+    lines: &AgentLines,
     op: u8,
     started: tokio::time::Instant,
 ) -> bool
@@ -330,9 +470,7 @@ where
     ) {
         return false;
     }
-    emit_agent_line(
-        session_id,
-        launch_id,
+    lines.emit(
         op,
         &format!("refused:{op}"),
         "refuse",
@@ -363,7 +501,9 @@ fn validated_reply_payload(reply: &[u8]) -> Option<&[u8]> {
 /// key policy, `["*"]` included.
 // The production caller is the Windows pipe server; the broker core stays
 // engine- and OS-neutral for the future unix-socket leg (AC 9).
-#[cfg_attr(not(windows), allow(dead_code))]
+// Production code shares the lines of a launch (`broker_connection_shared`);
+// this per-connection form remains for the tests of the broker.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn broker_connection<C>(
     client: C,
     upstream: &dyn AgentUpstream,
@@ -380,6 +520,26 @@ where
         session_id,
     };
     broker_connection_live(client, upstream, policy, &liveness, session_id, launch_id).await
+}
+
+/// [`broker_connection`] writing its lines to `lines`, shared by the
+/// connections of one launch, so its list lines are counted per launch.
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
+pub(crate) async fn broker_connection_shared<C>(
+    client: C,
+    upstream: &dyn AgentUpstream,
+    policy: &AgentPolicy,
+    sessions: &SessionRegistry,
+    lines: &AgentLines,
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let liveness = RegistryLiveness {
+        sessions,
+        session_id: lines.session_id(),
+    };
+    broker_connection_logged(client, upstream, policy, &liveness, lines).await
 }
 
 /// A session of a registry the caller holds, as the owner of a connection.
@@ -399,13 +559,30 @@ impl Liveness for RegistryLiveness<'_> {
 /// filter, the same per-request check and teardown within one
 /// [`REVOCATION_POLL`] of the owner going away, the same log line per
 /// request (`session_id` names the owner in it).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) async fn broker_connection_live<C>(
-    mut client: C,
+    client: C,
     upstream: &dyn AgentUpstream,
     policy: &AgentPolicy,
     liveness: &dyn Liveness,
     session_id: &str,
     launch_id: &str,
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let lines = AgentLines::new(session_id, launch_id);
+    broker_connection_logged(client, upstream, policy, liveness, &lines).await
+}
+
+/// [`broker_connection_live`] writing its lines to `lines`, which may be
+/// shared by the connections of one launch.
+pub(crate) async fn broker_connection_logged<C>(
+    mut client: C,
+    upstream: &dyn AgentUpstream,
+    policy: &AgentPolicy,
+    liveness: &dyn Liveness,
+    lines: &AgentLines,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -420,8 +597,8 @@ where
         let declared = u32::from_be_bytes(header) as usize;
         if declared == 0 || declared > MAX_AGENT_MESSAGE {
             tracing::info!(
-                session = %session_id,
-                launch_id = %launch_id,
+                session = %lines.session_id(),
+                launch_id = %lines.launch_id(),
                 length = declared as u64,
                 "ssh agent frame length out of bounds; closing the connection"
             );
@@ -455,14 +632,14 @@ where
             | SSH_AGENTC_ADD_ID_CONSTRAINED
             | SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED
             | SSH_AGENTC_EXTENSION => {
-                if !refuse_op(&mut client, liveness, session_id, launch_id, op, started).await {
+                if !refuse_op(&mut client, liveness, lines, op, started).await {
                     return Ok(());
                 }
                 continue;
             }
             // Default-deny: an unknown request type is refused the same way.
             _ => {
-                if !refuse_op(&mut client, liveness, session_id, launch_id, op, started).await {
+                if !refuse_op(&mut client, liveness, lines, op, started).await {
                     return Ok(());
                 }
                 continue;
@@ -493,9 +670,7 @@ where
             ) {
                 return Ok(());
             }
-            emit_agent_line(
-                session_id, launch_id, op, op_name, "refuse", &key, started, "complete",
-            );
+            lines.emit(op, op_name, "refuse", &key, started, "complete");
             continue;
         }
         // Forward the frame as it was read (AC 4), bounded by
@@ -516,8 +691,7 @@ where
                 }
                 _ = poll.tick() => {
                     if !liveness.live() {
-                        emit_agent_line(
-                            session_id, launch_id, op, op_name, "allow", &key, started,
+                        lines.emit(op, op_name, "allow", &key, started,
                             "canceled",
                         );
                         return Ok(());
@@ -528,9 +702,7 @@ where
         // The round trip can complete in the same poll as a revoke (D7):
         // a dead session gets EOF, never the answer.
         if !liveness.live() {
-            emit_agent_line(
-                session_id, launch_id, op, op_name, "allow", &key, started, "canceled",
-            );
+            lines.emit(op, op_name, "allow", &key, started, "canceled");
             return Ok(());
         }
         let reply = match reply {
@@ -565,15 +737,11 @@ where
                     RevocableWrite::Written => {}
                     RevocableWrite::Closed => return Ok(()),
                     RevocableWrite::Revoked => {
-                        emit_agent_line(
-                            session_id, launch_id, op, op_name, "allow", &key, started, "canceled",
-                        );
+                        lines.emit(op, op_name, "allow", &key, started, "canceled");
                         return Ok(());
                     }
                 }
-                emit_agent_line(
-                    session_id, launch_id, op, op_name, "allow", &key, started, "complete",
-                );
+                lines.emit(op, op_name, "allow", &key, started, "complete");
             }
             None => {
                 if !matches!(
@@ -582,9 +750,7 @@ where
                 ) {
                     return Ok(());
                 }
-                emit_agent_line(
-                    session_id,
-                    launch_id,
+                lines.emit(
                     op,
                     op_name,
                     "upstream_unreachable",
@@ -851,9 +1017,89 @@ pub(crate) async fn serve_leg(
     }
 }
 
-/// Dials `host:port` (connect timeout [`LEG_CONNECT_TIMEOUT`]; failure
-/// closes the client side) and pumps until EOF or revocation. `port` is 22
-/// for every leg; only tests dial elsewhere.
+/// Dials a leg's host (connect timeout [`LEG_CONNECT_TIMEOUT`]). The name is
+/// resolved where the daemon runs. The error says why, for the log and for
+/// the user.
+pub(crate) async fn dial_leg(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
+    match tokio::time::timeout(
+        LEG_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(upstream)) => Ok(upstream),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!(
+            "no connection within {} seconds",
+            LEG_CONNECT_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// The line of a leg whose dial failed, with the reason.
+fn emit_leg_failure(
+    session_id: &str,
+    launch_id: &str,
+    host: &str,
+    port: u16,
+    started: tokio::time::Instant,
+    reason: &str,
+) {
+    tracing::info!(
+        session = %session_id,
+        launch_id = %launch_id,
+        host = %host,
+        port = u64::from(port),
+        bytes_in = 0u64,
+        bytes_out = 0u64,
+        duration_ms = started.elapsed().as_millis() as u64,
+        outcome = %"failed",
+        reason = %reason,
+        "ssh leg connection"
+    );
+}
+
+/// The line of one dialled leg connection, written when the pump ends, or,
+/// when the connection is dropped before (its session ended, its relay
+/// entry went), as canceled.
+struct LegLine<'a> {
+    session_id: &'a str,
+    launch_id: &'a str,
+    host: &'a str,
+    port: u16,
+    started: tokio::time::Instant,
+    bytes_in: Arc<AtomicUsize>,
+    bytes_out: Arc<AtomicUsize>,
+    written: bool,
+}
+
+impl LegLine<'_> {
+    fn write(&mut self, outcome: &str) {
+        if std::mem::replace(&mut self.written, true) {
+            return;
+        }
+        emit_leg_line(
+            self.session_id,
+            self.launch_id,
+            self.host,
+            self.port,
+            self.bytes_in.load(Ordering::Relaxed),
+            self.bytes_out.load(Ordering::Relaxed),
+            self.started,
+            outcome,
+        );
+    }
+}
+
+impl Drop for LegLine<'_> {
+    fn drop(&mut self) {
+        self.write("canceled");
+    }
+}
+
+/// Dials `host:port` and pumps until EOF or revocation. A failed dial
+/// closes the client side and is logged as failed, with its reason. `port`
+/// is 22 for every leg; only tests dial elsewhere.
 pub(crate) async fn serve_leg_connection<C>(
     client: C,
     permit: ConnectionPermit,
@@ -866,36 +1112,52 @@ pub(crate) async fn serve_leg_connection<C>(
     C: AsyncRead + AsyncWrite + Unpin,
 {
     let started = tokio::time::Instant::now();
-    let upstream = tokio::time::timeout(
-        LEG_CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await;
-    match upstream {
-        Ok(Ok(upstream)) => {
-            let (counted, bytes_in, bytes_out) = Counted::new(client);
-            let _ = pump_leg(counted, upstream, permit, sessions, session_id).await;
-            let outcome = if sessions.live(session_id, now_unix()) {
-                "complete"
-            } else {
-                "canceled"
-            };
-            emit_leg_line(
-                session_id,
-                launch_id,
-                host,
-                port,
-                bytes_in.load(Ordering::Relaxed),
-                bytes_out.load(Ordering::Relaxed),
-                started,
-                outcome,
-            );
+    match dial_leg(host, port).await {
+        Ok(upstream) => {
+            serve_dialed_leg(
+                client, upstream, permit, host, port, sessions, session_id, launch_id, started,
+            )
+            .await;
         }
-        Ok(Err(_)) | Err(_) => {
+        Err(reason) => {
             drop(permit);
-            emit_leg_line(session_id, launch_id, host, port, 0, 0, started, "complete");
+            emit_leg_failure(session_id, launch_id, host, port, started, &reason);
         }
     }
+}
+
+/// Pumps a dialled leg until EOF or revocation, with its line.
+#[allow(clippy::too_many_arguments)]
+async fn serve_dialed_leg<C>(
+    client: C,
+    upstream: tokio::net::TcpStream,
+    permit: ConnectionPermit,
+    host: &str,
+    port: u16,
+    sessions: &SessionRegistry,
+    session_id: &str,
+    launch_id: &str,
+    started: tokio::time::Instant,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let (counted, bytes_in, bytes_out) = Counted::new(client);
+    let mut line = LegLine {
+        session_id,
+        launch_id,
+        host,
+        port,
+        started,
+        bytes_in,
+        bytes_out,
+        written: false,
+    };
+    let _ = pump_leg(counted, upstream, permit, sessions, session_id).await;
+    line.write(if sessions.live(session_id, now_unix()) {
+        "complete"
+    } else {
+        "canceled"
+    });
 }
 
 /// The legs a Windows box under `egress: gateway` reaches through its launch
@@ -1013,25 +1275,59 @@ impl RelaySshLegs {
         permit
     }
 
-    /// Pumps `client` to leg `index`'s host until EOF or revocation.
-    pub(crate) async fn serve<C>(
+    /// The host of leg `index`.
+    pub(crate) fn host(&self, index: usize) -> &str {
+        &self.hosts[index]
+    }
+
+    /// Dials leg `index`'s host; on failure the leg's line is written, with
+    /// the reason, which is returned for the user.
+    pub(crate) async fn dial(
+        &self,
+        index: usize,
+        session_id: &str,
+    ) -> Result<(tokio::net::TcpStream, tokio::time::Instant), String> {
+        let started = tokio::time::Instant::now();
+        let host = &self.hosts[index];
+        dial_leg(host, self.port)
+            .await
+            .map(|upstream| (upstream, started))
+            .inspect_err(|reason| {
+                emit_leg_failure(
+                    session_id,
+                    &self.launch_id,
+                    host,
+                    self.port,
+                    started,
+                    reason,
+                );
+            })
+    }
+
+    /// Pumps `client` to a leg dialled with [`Self::dial`] until EOF or
+    /// revocation.
+    pub(crate) async fn serve_dialed<C>(
         &self,
         index: usize,
         client: C,
+        dialed: (tokio::net::TcpStream, tokio::time::Instant),
         permit: ConnectionPermit,
         sessions: &SessionRegistry,
         session_id: &str,
     ) where
         C: AsyncRead + AsyncWrite + Unpin,
     {
-        serve_leg_connection(
+        let (upstream, started) = dialed;
+        serve_dialed_leg(
             client,
+            upstream,
             permit,
             &self.hosts[index],
             self.port,
             sessions,
             session_id,
             &self.launch_id,
+            started,
         )
         .await;
     }

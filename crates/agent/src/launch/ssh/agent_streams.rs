@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    AgentPolicy, AgentUpstream, ConnectionBudget, Liveness, MAX_AGENT_CONNECTIONS,
-    broker_connection_live,
+    AgentLines, AgentPolicy, AgentUpstream, ConnectionBudget, Liveness, MAX_AGENT_CONNECTIONS,
+    broker_connection_logged,
 };
-use crate::channel::{Stream, StreamKind};
+use crate::channel::{Stream, StreamKind, StreamWatch};
 use crate::launch::wsl_channel::StreamServer;
 
 /// Agent streams one launch may have open at once.
@@ -29,6 +29,37 @@ pub(crate) struct RefusedStreams {
     state: Mutex<(Option<tokio::time::Instant>, u64)>,
 }
 
+impl Drop for RefusedStreams {
+    /// The count of the last second is written too.
+    fn drop(&mut self) {
+        let (_, not_logged) = *self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if not_logged > 0 {
+            tracing::info!(
+                launch_id = %self.launch_id,
+                not_logged,
+                "ssh agent streams refused and not logged one by one"
+            );
+        }
+    }
+}
+
+/// The owner of one agent stream: the launch's session, and the stream
+/// itself, which the helper may reset (it gave up on a request) or lose with
+/// the channel. Either ends the request within a poll, logged as canceled.
+struct StreamOwner {
+    session: Arc<dyn Liveness>,
+    stream: StreamWatch,
+}
+
+impl Liveness for StreamOwner {
+    fn live(&self) -> bool {
+        self.session.live() && !self.stream.gone()
+    }
+}
+
 impl RefusedStreams {
     pub(crate) fn new(launch_id: String) -> Self {
         Self {
@@ -37,7 +68,7 @@ impl RefusedStreams {
         }
     }
 
-    fn refused(&self, stream: u32, reason: &str) {
+    pub(crate) fn refused(&self, stream: u32, reason: &str) {
         let now = tokio::time::Instant::now();
         let mut state = self
             .state
@@ -66,9 +97,9 @@ pub(crate) struct AgentStreams {
     windows_agent: Arc<dyn AgentUpstream>,
     liveness: Arc<dyn Liveness>,
     budget: ConnectionBudget,
-    session_id: String,
-    launch_id: String,
     refused: RefusedStreams,
+    /// The broker's lines of the launch: list lines counted across streams.
+    lines: Arc<AgentLines>,
 }
 
 impl AgentStreams {
@@ -87,9 +118,8 @@ impl AgentStreams {
             windows_agent,
             liveness,
             budget: ConnectionBudget::new(AGENT_STREAMS_PER_LAUNCH),
-            session_id,
             refused: RefusedStreams::new(launch_id.clone()),
-            launch_id,
+            lines: Arc::new(AgentLines::new(&session_id, &launch_id)),
         }
     }
 
@@ -107,28 +137,20 @@ impl AgentStreams {
         }
         let policy = self.policy.clone();
         let windows_agent = self.windows_agent.clone();
-        let liveness = self.liveness.clone();
-        let session_id = self.session_id.clone();
-        let launch_id = self.launch_id.clone();
-        // The task ends with the stream: when the helper ends or resets it
-        // (also while a request waits on the agent, which frees the place
-        // at once), or within a poll of the session ending. The stream is
-        // reset when it is dropped.
-        let ended = stream.ended();
+        let lines = self.lines.clone();
+        // The request ends when the helper resets the stream (it gave up on
+        // it), when the channel ends, or when the session ends: each within
+        // a poll, with the request's line (canceled when it was in flight),
+        // and the place among the eight is free again.
+        let owner = StreamOwner {
+            session: self.liveness.clone(),
+            stream: stream.watch(),
+        };
         tokio::spawn(async move {
             let _permit = permit;
-            let broker = broker_connection_live(
-                stream,
-                windows_agent.as_ref(),
-                &policy,
-                liveness.as_ref(),
-                &session_id,
-                &launch_id,
-            );
-            tokio::select! {
-                _ = broker => {}
-                () = ended => {}
-            }
+            let _ =
+                broker_connection_logged(stream, windows_agent.as_ref(), &policy, &owner, &lines)
+                    .await;
         });
     }
 }

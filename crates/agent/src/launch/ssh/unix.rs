@@ -21,8 +21,9 @@ use tokio::{
 };
 
 use super::{
-    AgentPolicy, AgentUpstream, ConnectionBudget, MAX_AGENT_CONNECTIONS, MAX_AGENT_MESSAGE,
-    MAX_LEG_CONNECTIONS, SessionClock, broker_connection, serve_leg_connection,
+    AgentLines, AgentPolicy, AgentUpstream, ConnectionBudget, MAX_AGENT_CONNECTIONS,
+    MAX_AGENT_MESSAGE, MAX_LEG_CONNECTIONS, SessionClock, broker_connection_shared,
+    serve_leg_connection,
 };
 use crate::llm_proxy::{REVOCATION_POLL, sessions::SessionRegistry};
 
@@ -109,6 +110,8 @@ pub(crate) fn start_agent_socket_server(
     tokio::spawn(async move {
         let budget = ConnectionBudget::new(MAX_AGENT_CONNECTIONS);
         let upstream = Arc::new(UserAgent { socket });
+        // One for the launch: its list lines are counted across connections.
+        let lines = Arc::new(AgentLines::new(&session_id, &launch_id));
         let mut poll = tokio::time::interval(REVOCATION_POLL);
         loop {
             tokio::select! {
@@ -124,17 +127,15 @@ pub(crate) fn start_agent_socket_server(
                             let upstream = upstream.clone();
                             let policy = policy.clone();
                             let sessions = sessions.clone();
-                            let session_id = session_id.clone();
-                            let launch_id = launch_id.clone();
+                            let lines = lines.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let _ = broker_connection(
+                                let _ = broker_connection_shared(
                                     connection,
                                     upstream.as_ref(),
                                     &policy,
                                     &sessions,
-                                    &session_id,
-                                    &launch_id,
+                                    &lines,
                                 )
                                 .await;
                             });
