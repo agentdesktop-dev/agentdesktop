@@ -720,8 +720,44 @@ async fn run_launch(
     );
     // What git over ssh will find is known before the box takes the
     // terminal: a notice is written now, and later ones go to the daemon.
+    // A signal or the end of the channel meanwhile ends the launch before
+    // its box starts. The list itself ends early when the channel does, so
+    // the channel is looked at once more after it.
     if let Some(ssh) = &ssh {
-        ssh.probe().await;
+        enum Before {
+            Stopped,
+            ChannelEnded(crate::channel::Ending),
+        }
+        let before = tokio::select! {
+            () = ssh.probe() => None,
+            () = any_signal(&mut signals) => Some(Before::Stopped),
+            ending = mux.closed() => Some(Before::ChannelEnded(ending)),
+        };
+        let before = match before {
+            None if mux.is_ended() => Some(Before::ChannelEnded(mux.closed().await)),
+            other => other,
+        };
+        if let Some(before) = before {
+            super::remove_denied_stubs(&launch_dir);
+            let _ = std::fs::remove_dir_all(&launch_dir);
+            return Ok(match before {
+                Before::Stopped => {
+                    end_launch(
+                        &mux,
+                        &mut client,
+                        ended_report(Some(STOPPED_EXIT), &[]),
+                        answers_owed,
+                    )
+                    .await;
+                    STOPPED_EXIT
+                }
+                Before::ChannelEnded(ending) => {
+                    finish_client(&mut client, CLIENT_EXIT_WAIT).await;
+                    eprintln!("agentdesktop: {}", channel_end_line(&ending));
+                    DAEMON_GONE_EXIT
+                }
+            });
+        }
     }
 
     // The box, on this terminal. It dies with this process.
@@ -1015,7 +1051,7 @@ impl DistroSsh {
     }
 
     /// Stops the socket and its connections (a request still open is
-    /// reported as cancelled) and sends the reports still counted. Returns
+    /// reported as canceled) and sends the reports still counted. Returns
     /// how many reports were not sent.
     async fn finish(mut self) -> u64 {
         self.channel.stop();

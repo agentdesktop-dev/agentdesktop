@@ -274,6 +274,7 @@ where
     // `ended` among them records the exit.
     let ended = reports.take_queued(&mux, host.as_ref());
     reports.log_skipped();
+    reports.log_open_signs();
     // The pipe is closed once this returns, even when the peer reads nothing.
     let ending = mux.closed().await;
     let end = end.unwrap_or(if ended {
@@ -308,14 +309,24 @@ struct Reports {
     launch_id: String,
     started: bool,
     ended: bool,
-    agent_use_second: Option<tokio::time::Instant>,
+    /// The clock second (as the log's timestamps show it) of the budgets.
+    agent_use_second: Option<u64>,
     agent_use_logged: u32,
     agent_use_skipped: u32,
-    signs_second: Option<tokio::time::Instant>,
+    signs_second: Option<u64>,
     signs_logged: u32,
     /// Signs not logged one by one, counted by key and outcome.
     signs_counted: std::collections::BTreeMap<(String, String), u64>,
+    /// Signs of distro keys the helper said it started and has not yet
+    /// reported as done, by key.
+    signs_open: std::collections::BTreeMap<String, u64>,
+    #[cfg(test)]
+    origin: tokio::time::Instant,
 }
+
+/// The outcomes a sign report can have; any other text is counted as
+/// `other`.
+const SIGN_DECISIONS: [&str; 4] = ["allow", "agent_refused", "upstream_unreachable", "canceled"];
 
 impl Reports {
     fn new(launch_id: &str) -> Self {
@@ -329,7 +340,25 @@ impl Reports {
             signs_second: None,
             signs_logged: 0,
             signs_counted: std::collections::BTreeMap::new(),
+            signs_open: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            origin: tokio::time::Instant::now(),
         }
+    }
+
+    /// The second of the clock the log lines are stamped with, so that a
+    /// bound "per second" holds per second of the log.
+    #[cfg(not(test))]
+    fn second(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+    }
+
+    /// In tests, seconds of tokio's clock since these reports began.
+    #[cfg(test)]
+    fn second(&self) -> u64 {
+        self.origin.elapsed().as_secs()
     }
 
     /// Applies one report and answers it. Returns true once `ended` was
@@ -394,43 +423,51 @@ impl Reports {
             tracing::debug!(launch_id = %self.launch_id, "WSL channel: a malformed agentUse report was ignored");
             return;
         };
-        let now = tokio::time::Instant::now();
+        let second = self.second();
+        if used.op == "sign_request" && used.decision == "started" {
+            // Not logged: remembered until its outcome comes, so that a sign
+            // still open when the channel ends is logged then.
+            let key = if self.signs_open.len() < SIGNS_COUNTED_KEYS
+                || self.signs_open.contains_key(&used.key)
+            {
+                used.key.clone()
+            } else {
+                "other".to_owned()
+            };
+            *self.signs_open.entry(key).or_default() += used.count;
+            return;
+        }
         if used.op == "sign_request" && used.decision != "refuse" {
+            self.sign_done(&used.key, used.count);
             // Every sign is logged or counted: one by one up to a bound
             // each second, the rest by key and outcome, written the next
             // second and when the channel ends.
-            if self
-                .signs_second
-                .is_none_or(|since| now.duration_since(since) >= Duration::from_secs(1))
-            {
+            if self.signs_second != Some(second) {
                 self.log_counted_signs();
-                self.signs_second = Some(now);
+                self.signs_second = Some(second);
                 self.signs_logged = 0;
             }
             if self.signs_logged >= SIGNS_LOGGED_PER_SECOND {
-                let key = if self.signs_counted.len() < SIGNS_COUNTED_KEYS
-                    || self
-                        .signs_counted
-                        .contains_key(&(used.key.clone(), used.decision.clone()))
-                {
-                    used.key.clone()
+                let decision = if SIGN_DECISIONS.contains(&used.decision.as_str()) {
+                    used.decision.clone()
                 } else {
                     "other".to_owned()
                 };
-                *self
-                    .signs_counted
-                    .entry((key, used.decision.clone()))
-                    .or_default() += used.count;
+                let mut kind = (used.key.clone(), decision);
+                if self.signs_counted.len() >= SIGNS_COUNTED_KEYS
+                    && !self.signs_counted.contains_key(&kind)
+                {
+                    // Past the bound, one bucket for everything.
+                    kind = ("other".to_owned(), "other".to_owned());
+                }
+                *self.signs_counted.entry(kind).or_default() += used.count;
                 return;
             }
             self.signs_logged += 1;
         } else {
-            let new_second = self
-                .agent_use_second
-                .is_none_or(|since| now.duration_since(since) >= Duration::from_secs(1));
-            if new_second {
+            if self.agent_use_second != Some(second) {
                 self.log_skipped();
-                self.agent_use_second = Some(now);
+                self.agent_use_second = Some(second);
                 self.agent_use_logged = 0;
             }
             if self.agent_use_logged >= AGENT_USE_LOGGED_PER_SECOND {
@@ -441,22 +478,74 @@ impl Reports {
         }
         // The source and the launch are the daemon's own; what the helper
         // reported is cleaned text, quoted, so it can neither start a line
-        // nor pass for another field. A refusal, or an event of the box's
-        // agent socket, is the helper's own doing, not the distro agent's.
-        let source = if used.decision == "refuse" || used.op == "connection" {
+        // nor pass for another field. A refusal, a notice or an event of the
+        // box's agent socket is the helper's own, not the distro agent's.
+        let source = if used.decision == "refuse"
+            || used.op == "connection"
+            || matches!(used.decision.as_str(), "no_allowed_key" | "list_cut")
+        {
             "helper"
         } else {
             "distro"
         };
-        tracing::info!(
-            launch_id = %self.launch_id,
-            source,
-            op_name = ?used.op,
-            decision = ?used.decision,
-            key = ?used.key,
-            count = used.count,
-            "WSL launch: ssh agent use, as its helper reports"
-        );
+        let request = used
+            .op
+            .strip_prefix("refused:")
+            .and_then(|number| number.parse::<u8>().ok())
+            .map(crate::launch::ssh::agent_message_name);
+        match request {
+            Some(request) => tracing::info!(
+                launch_id = %self.launch_id,
+                source,
+                op_name = ?used.op,
+                request,
+                decision = ?used.decision,
+                key = ?used.key,
+                count = used.count,
+                "WSL launch: ssh agent use, as its helper reports"
+            ),
+            None => tracing::info!(
+                launch_id = %self.launch_id,
+                source,
+                op_name = ?used.op,
+                decision = ?used.decision,
+                key = ?used.key,
+                count = used.count,
+                "WSL launch: ssh agent use, as its helper reports"
+            ),
+        }
+    }
+
+    /// A sign of `key` ended: it is no longer open.
+    fn sign_done(&mut self, key: &str, count: u64) {
+        let key = if self.signs_open.contains_key(key) {
+            key
+        } else {
+            "other"
+        };
+        if let Some(open) = self.signs_open.get_mut(key) {
+            *open = open.saturating_sub(count);
+            if *open == 0 {
+                self.signs_open.remove(key);
+            }
+        }
+    }
+
+    /// Logs the signs of distro keys still open when the channel ends (the
+    /// session was revoked, the daemon stops, the helper went away): the
+    /// helper can no longer say how they ended.
+    fn log_open_signs(&mut self) {
+        for (key, count) in std::mem::take(&mut self.signs_open) {
+            tracing::info!(
+                launch_id = %self.launch_id,
+                source = "distro",
+                op_name = ?"sign_request",
+                decision = ?"canceled",
+                key = ?key,
+                count,
+                "WSL launch: ssh agent use, as its helper reports, open when the channel ended"
+            );
+        }
     }
 
     /// Logs the signs counted and not logged one by one, one line per key

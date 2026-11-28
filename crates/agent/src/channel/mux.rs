@@ -84,9 +84,10 @@ const CLOSE_GRACE: Duration = Duration::from_millis(500);
 const MAX_PENDING_REPORTS: usize = 64;
 /// `started` and `ended` received and not yet taken.
 const MAX_PENDING_LAUNCH_REPORTS: usize = 8;
-/// Sign uses of the distro agent received and not yet taken. An honest
-/// helper has at most eight box connections, each waiting until its report
-/// is in a send queue of eight.
+/// Sign uses of the distro agent received and not yet taken. A burst can
+/// pass it when the daemon reads more slowly than the helper sends; what
+/// does not fit is dropped and counted (see `report_dropped`), so every
+/// sign is logged or counted.
 const MAX_PENDING_SIGN_REPORTS: usize = 32;
 /// The largest `agentUse` report kept; an honest one is a few hundred bytes.
 const MAX_AGENT_USE_REPORT_BYTES: usize = 1024;
@@ -120,6 +121,39 @@ fn report_class(value: &serde_json::Value) -> ReportClass {
     } else {
         ReportClass::Other
     }
+}
+
+/// Whether `value` holds more than `limit` bytes of text and numbers, its
+/// keys counted; it stops counting once past the limit, and nothing is
+/// serialised again to find out.
+fn larger_than(value: &serde_json::Value, limit: usize) -> bool {
+    fn take(left: &mut usize, bytes: usize) -> bool {
+        match left.checked_sub(bytes) {
+            Some(rest) => {
+                *left = rest;
+                true
+            }
+            None => false,
+        }
+    }
+    fn size(value: &serde_json::Value, left: &mut usize) -> bool {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) => take(left, 4),
+            serde_json::Value::Number(_) => take(left, 8),
+            serde_json::Value::String(text) => take(left, text.len() + 2),
+            serde_json::Value::Array(items) => {
+                take(left, 2) && items.iter().all(|item| size(item, left))
+            }
+            serde_json::Value::Object(fields) => {
+                take(left, 2)
+                    && fields
+                        .iter()
+                        .all(|(name, item)| take(left, name.len() + 3) && size(item, left))
+            }
+        }
+    }
+    let mut left = limit;
+    !size(value, &mut left)
 }
 
 /// Why a report was not queued.
@@ -423,7 +457,7 @@ impl State {
                     ReportClass::Other => MAX_PENDING_REPORTS,
                 };
                 let too_large = value.get("agentUse").is_some()
-                    && value.to_string().len() > MAX_AGENT_USE_REPORT_BYTES;
+                    && larger_than(&value, MAX_AGENT_USE_REPORT_BYTES);
                 if !too_large && self.reports_in_counts[class as usize] < limit {
                     self.reports_in_counts[class as usize] += 1;
                     self.reports_in.push_back((class, value));
@@ -1507,5 +1541,22 @@ impl AsyncWrite for Stream {
         drop(state);
         this.shared.writer.notify_one();
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn a_report_is_measured_without_being_serialised_again() {
+        let small = serde_json::json!({"agentUse": {"op": "sign_request", "key": "SHA256:k", "decision": "allow"}});
+        assert!(!super::larger_than(&small, 1024));
+        let long = serde_json::json!({"agentUse": {"key": "k".repeat(2000)}});
+        assert!(super::larger_than(&long, 1024));
+        let many = serde_json::json!({"agentUse": {"op": vec![1; 1000]}});
+        assert!(super::larger_than(&many, 1024));
+        // Close to what serialising gives.
+        let text = small.to_string().len();
+        assert!(super::larger_than(&small, text - 16));
+        assert!(!super::larger_than(&small, text + 16));
     }
 }

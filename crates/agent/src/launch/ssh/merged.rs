@@ -92,6 +92,11 @@ pub(crate) trait AgentUseReporter: Send + Sync {
     /// A box connection the agent socket closed unserved (`why`: over the
     /// cap, or another uid).
     fn connection_refused(&self, _why: &str) {}
+
+    /// A sign of a distro key goes to the agent now (`key` its
+    /// fingerprint): if the launch ends before its outcome is reported, the
+    /// daemon still knows it was open.
+    fn sign_started(&self, _key: &str) {}
 }
 
 /// The Windows side of one box connection: the agent behind one `agent`
@@ -280,10 +285,12 @@ impl MergedUpstream {
                     return FAILURE_FRAME.to_vec();
                 };
                 // A request cancelled before the agent answered is still
-                // reported, as cancelled.
+                // reported, as canceled.
+                let fingerprint = key_fingerprint(blob);
+                self.reporter.sign_started(&fingerprint);
                 let mut pending = PendingReport {
                     reporter: self.reporter.as_ref(),
-                    key: Some(key_fingerprint(blob)),
+                    key: Some(fingerprint),
                 };
                 let reply = agent.round_trip(request).await;
                 let answered = matches!(&reply, Ok(reply) if is_sign_response(reply));
@@ -300,7 +307,7 @@ impl MergedUpstream {
                 };
                 // The reply waits for the report: a sign of a distro key is
                 // never answered without the daemon hearing of it. Until the
-                // report is in, a cancel still reports the sign, as cancelled.
+                // report is in, a cancel still reports the sign, as canceled.
                 self.reporter
                     .distro_sign(DistroAgentUse {
                         op: "sign_request".to_owned(),
@@ -319,7 +326,7 @@ impl MergedUpstream {
 }
 
 /// A sign request on its way to the distro agent; dropped before the agent
-/// answered, it is reported as cancelled.
+/// answered, it is reported as canceled.
 struct PendingReport<'a> {
     reporter: &'a dyn AgentUseReporter,
     key: Option<String>,
@@ -331,7 +338,7 @@ impl Drop for PendingReport<'_> {
             self.reporter.distro_request(DistroAgentUse {
                 op: "sign_request".to_owned(),
                 key,
-                decision: "cancelled".to_owned(),
+                decision: "canceled".to_owned(),
             });
         }
     }
@@ -665,7 +672,7 @@ impl Liveness for HelperChannel {
 #[async_trait::async_trait]
 impl AgentUseReporter for HelperChannel {
     /// Lists are counted: at most one report per decision and
-    /// [`LIST_REPORT_INTERVAL`], carrying the count. A sign (cancelled) is
+    /// [`LIST_REPORT_INTERVAL`], carrying the count. A sign (canceled) is
     /// sent as it comes; one that finds no room, or a channel that has
     /// ended, is counted as not sent.
     fn distro_request(&self, used: DistroAgentUse) {
@@ -721,6 +728,20 @@ impl AgentUseReporter for HelperChannel {
 
     fn connection_refused(&self, why: &str) {
         self.count("connection", "-", why);
+    }
+
+    fn sign_started(&self, key: &str) {
+        if self
+            .mux
+            .try_report_usage(serde_json::json!({"agentUse": {
+                "op": "sign_request",
+                "key": key,
+                "decision": "started",
+            }}))
+            .is_err()
+        {
+            self.not_sent();
+        }
     }
 }
 

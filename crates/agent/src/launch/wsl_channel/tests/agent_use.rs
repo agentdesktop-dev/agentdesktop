@@ -303,3 +303,148 @@ async fn a_refusal_is_logged_as_the_helpers_own_and_not_as_the_distro_agents() {
     );
     assert_eq!(field(&line, "count").as_deref(), Some("3"), "{line}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn sign_counts_stay_bounded_whatever_decisions_a_helper_sends() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 20).await;
+    let total = 1100u64;
+    let mut sent = 0;
+    while sent < total {
+        let mut burst = Vec::new();
+        for n in sent..(sent + 30).min(total) {
+            burst.extend(wire::report(&agent_use(
+                "sign_request",
+                &format!("SHA256:k{n}"),
+                &format!("decision-{n}"),
+            )));
+        }
+        sent = (sent + 30).min(total);
+        s.raw.send(&burst).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    s.raw.send(&wire::report(&started_report())).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    drop(s.raw);
+    tokio::time::timeout(5 * SECOND, s.end)
+        .await
+        .unwrap()
+        .unwrap();
+    let counted = logs.lines_with("as its helper reports, counted");
+    assert!(counted.len() <= 257, "{} counted lines", counted.len());
+    let singles = logs
+        .lines_with(MARKER)
+        .into_iter()
+        .filter(|line| !line.contains("counted"))
+        .count() as u64;
+    let summed: u64 = counted
+        .iter()
+        .map(|line| field(line, "count").unwrap().parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(singles + summed, total, "{}", logs.text());
+    // Only known outcomes are kept apart.
+    assert!(
+        counted.iter().all(|line| matches!(
+            field(line, "decision").as_deref(),
+            Some("allow" | "agent_refused" | "upstream_unreachable" | "canceled" | "other")
+        )),
+        "{counted:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_distro_sign_open_when_the_channel_ends_is_logged_as_canceled() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut burst = wire::report(&agent_use("sign_request", "SHA256:open", "started"));
+    burst.extend(wire::report(&agent_use(
+        "sign_request",
+        "SHA256:done",
+        "started",
+    )));
+    burst.extend(wire::report(&agent_use(
+        "sign_request",
+        "SHA256:done",
+        "allow",
+    )));
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    // The session is revoked.
+    s.host
+        .live
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(5 * SECOND, s.end)
+        .await
+        .unwrap()
+        .unwrap();
+    let open = logs.lines_with("open when the channel ended");
+    assert_eq!(open.len(), 1, "{}", logs.text());
+    assert_eq!(field(&open[0], "key").as_deref(), Some("SHA256:open"));
+    assert_eq!(field(&open[0], "decision").as_deref(), Some("canceled"));
+    // A start is not a line of its own.
+    assert_eq!(
+        logs.lines_with(MARKER)
+            .iter()
+            .filter(|line| field(line, "decision").as_deref() == Some("started"))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bound_on_sign_lines_holds_per_second_of_the_clock() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 20).await;
+    let burst = |from: u32| {
+        let mut bytes = Vec::new();
+        for n in from..from + 30 {
+            bytes.extend(wire::report(&agent_use(
+                "sign_request",
+                &format!("SHA256:{n}"),
+                "allow",
+            )));
+        }
+        bytes
+    };
+    // 90 signs late in one second, 90 early in the next: each second stays
+    // within its bound, so all are logged one by one.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    for round in 0..3 {
+        s.raw.send(&burst(round * 30)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for round in 3..6 {
+        s.raw.send(&burst(round * 30)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    s.raw.send(&wire::report(&started_report())).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let singles = logs
+        .lines_with(MARKER)
+        .into_iter()
+        .filter(|line| !line.contains("counted"))
+        .count();
+    assert_eq!(singles, 180, "{}", logs.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_named_and_a_notice_is_the_helpers_own() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut burst = wire::report(&agent_use("refused:17", "-", "refuse"));
+    burst.extend(wire::report(&agent_use(
+        "request_identities",
+        "-",
+        "no_allowed_key",
+    )));
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let lines = logs.lines_with(MARKER);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(field(&lines[0], "op_name").as_deref(), Some("refused:17"));
+    assert_eq!(field(&lines[0], "request").as_deref(), Some("add_identity"));
+    assert_eq!(field(&lines[1], "source").as_deref(), Some("helper"));
+}

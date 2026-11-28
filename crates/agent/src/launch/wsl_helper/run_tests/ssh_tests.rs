@@ -527,10 +527,34 @@ async fn a_distro_sign_still_open_when_the_box_ends_is_reported_before_the_end()
     let cancelled = frames.iter().any(|got| {
         got.frame_type == 6
             && got.json()["agentUse"]["op"] == "sign_request"
-            && got.json()["agentUse"]["decision"] == "cancelled"
+            && got.json()["agentUse"]["decision"] == "canceled"
             && got.json()["agentUse"]["key"] == fingerprint(&key(2))
     });
     assert!(cancelled, "{frames:?}");
     r.daemon.send(&wire::ack_ok());
     assert_eq!(finished(r.task, 20).await, 0);
+}
+
+#[tokio::test]
+async fn a_channel_that_ends_while_the_agents_are_listed_starts_no_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("box-ran");
+    let (lab, mut daemon) = Lab::channel(
+        &format!("touch '{}'", marker.display()),
+        ssh_grant(serde_json::json!(["*"])),
+    );
+    with_ssh(&lab);
+    let task = running(&lab);
+    daemon.handshake().await;
+    daemon.report("started").await;
+    // The list before the box: never answered, and the daemon ends the
+    // channel meanwhile.
+    daemon
+        .until(10 * SECOND, |got| got.frame_type == 2)
+        .await
+        .expect("no list before the box");
+    daemon.send(&wire::goaway("revoked"));
+    assert_eq!(finished(task, 20).await, DAEMON_GONE_EXIT);
+    assert!(!marker.exists(), "the box ran");
+    assert!(lab.launch_dirs().is_empty());
 }

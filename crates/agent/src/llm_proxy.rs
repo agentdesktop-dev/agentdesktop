@@ -1325,19 +1325,12 @@ async fn ssh_leg(
     let upgrade = hyper::upgrade::on(&mut request);
     let legs = legs.clone();
     let sessions = config.sessions.clone();
-    let session_id = binding.session.clone();
+    // A failed upgrade drops `dialed`, which writes the leg's line.
     let leg = async move {
         match upgrade.await {
             Ok(upgraded) => {
-                legs.serve_dialed(
-                    index,
-                    TokioIo::new(upgraded),
-                    dialed,
-                    permit,
-                    &sessions,
-                    &session_id,
-                )
-                .await;
+                legs.serve_dialed(TokioIo::new(upgraded), dialed, permit, &sessions)
+                    .await;
             }
             Err(error) => tracing::debug!(%error, "ssh leg upgrade did not complete"),
         }

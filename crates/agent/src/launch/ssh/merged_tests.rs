@@ -1145,7 +1145,7 @@ async fn a_distro_sign_still_open_when_the_socket_stops_is_reported_before_it_re
     let last = reports.last().unwrap();
     assert_eq!(
         (last.op.as_str(), last.decision.as_str()),
-        ("sign_request", "cancelled")
+        ("sign_request", "canceled")
     );
     assert_eq!(last.key, fingerprint(&key(2)));
 }
@@ -1194,7 +1194,7 @@ async fn a_sign_the_distro_agent_refuses_is_reported_as_refused_by_the_agent() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_sign_cancelled_while_its_report_waits_for_room_is_reported_as_cancelled() {
+async fn a_sign_canceled_while_its_report_waits_for_room_is_reported_as_canceled() {
     let reporter = gated();
     let distro = FakeAgent::new("distro", &[(key(2), "d")]);
     let merged = Arc::new(MergedUpstream::new(
@@ -1215,7 +1215,7 @@ async fn a_sign_cancelled_while_its_report_waits_for_room_is_reported_as_cancell
     let last = reporter.reports.all().pop().expect("nothing reported");
     assert_eq!(
         (last.op.as_str(), last.decision.as_str(), last.key.as_str()),
-        ("sign_request", "cancelled", fingerprint(&key(2)).as_str())
+        ("sign_request", "canceled", fingerprint(&key(2)).as_str())
     );
 }
 
@@ -1776,7 +1776,7 @@ mod channel {
         channel.distro_request(DistroAgentUse {
             op: "sign_request".into(),
             key: "SHA256:k".into(),
-            decision: "cancelled".into(),
+            decision: "canceled".into(),
         });
         channel.flush_lists().await;
         channel.count_unflushed();

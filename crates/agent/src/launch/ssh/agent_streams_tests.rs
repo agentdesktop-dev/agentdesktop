@@ -665,3 +665,215 @@ async fn a_leg_dropped_while_it_pumps_is_logged_as_canceled() {
     );
     assert!(budget.try_acquire().is_some(), "the place was not freed");
 }
+
+#[tokio::test(start_paused = true)]
+async fn refusals_are_named_and_session_bind_is_counted() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.open(1).await;
+    let mut session_bind = vec![SSH_AGENTC_EXTENSION];
+    session_bind.extend(string(b"session-bind@openssh.com"));
+    session_bind.extend(string(&key(1)));
+    let mut other_extension = vec![SSH_AGENTC_EXTENSION];
+    other_extension.extend(string(b"query"));
+    for request in [
+        frame(&[SSH_AGENTC_ADD_IDENTITY, 0, 0, 0, 0]),
+        frame(&[SSH_AGENTC_LOCK, 0, 0, 0, 0]),
+        frame(&other_extension),
+    ]
+    .into_iter()
+    .chain(std::iter::repeat_n(frame(&session_bind), 10))
+    {
+        r.send(1, &request).await;
+        assert_eq!(r.answer(1).await, Answer::Data(FAILURE.to_vec()));
+    }
+    let refused = logs.lines_with(" op_name=refused:");
+    let named: Vec<(String, String)> = refused
+        .iter()
+        .map(|line| {
+            (
+                field(line, "op_name").unwrap(),
+                field(line, "request").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            ("refused:17".to_owned(), "add_identity".to_owned()),
+            ("refused:22".to_owned(), "lock".to_owned()),
+            ("refused:27".to_owned(), "extension".to_owned()),
+            (
+                "refused:27".to_owned(),
+                "extension:session-bind@openssh.com".to_owned()
+            ),
+        ],
+        "{}",
+        logs.text()
+    );
+    assert_eq!(field(&refused[3], "count").as_deref(), Some("1"));
+    assert_eq!(r.windows.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_the_windows_agent_refuses_is_logged_as_refused_by_the_agent() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.windows.set(Behavior::Locked);
+    let answer = r.ask(1, &sign_request(&key(1))).await;
+    assert_eq!(answer, Answer::Data(FAILURE.to_vec()));
+    let line = logs
+        .lines_with(" op_name=sign_request")
+        .pop()
+        .expect("no sign line");
+    assert_eq!(
+        field(&line, "decision").as_deref(),
+        Some("agent_refused"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn a_native_leg_to_a_closed_port_is_logged_as_failed() {
+    let (logs, _guard) = capture_logs();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let sessions = crate::llm_proxy::sessions::SessionRegistry::default();
+    let (box_side, _ours) = tokio::io::duplex(1024);
+    let budget = ConnectionBudget::new(1);
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        serve_leg_connection(
+            box_side,
+            budget.try_acquire().unwrap(),
+            "127.0.0.1",
+            port,
+            &sessions,
+            SESSION,
+            LAUNCH,
+        ),
+    )
+    .await
+    .expect("the dial did not end");
+    let line = logs
+        .lines_with("ssh leg connection")
+        .pop()
+        .expect("no leg line");
+    assert_eq!(field(&line, "outcome").as_deref(), Some("failed"), "{line}");
+    assert!(
+        field(&line, "reason").is_some_and(|reason| !reason.is_empty()),
+        "{line}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_native_agent_socket_counts_lists_across_its_connections() {
+    use tokio::io::AsyncWriteExt;
+    let (logs, _guard) = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    // The user's agent behind a socket.
+    let agent_path = dir.path().join("user-agent.sock");
+    let agent = FakeAgent::new("user", &[(key(1), "u")]);
+    let agent_listener = tokio::net::UnixListener::bind(&agent_path).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut connection, _)) = agent_listener.accept().await {
+            let agent = agent.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut header = [0u8; 4];
+                while connection.read_exact(&mut header).await.is_ok() {
+                    let mut request = header.to_vec();
+                    request.resize(4 + u32::from_be_bytes(header) as usize, 0);
+                    if connection.read_exact(&mut request[4..]).await.is_err() {
+                        return;
+                    }
+                    let reply = agent.round_trip(&request).await.unwrap();
+                    if connection.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let sessions = crate::llm_proxy::sessions::SessionRegistry::default();
+    let session = sessions
+        .register(
+            "claude-code",
+            "native socket test",
+            crate::llm_proxy::sessions::DEFAULT_IDLE_TTL,
+            now_unix(),
+        )
+        .unwrap();
+    let box_path = dir.path().join("agent.sock");
+    let listener = unix::bind_private(&box_path).unwrap();
+    unix::start_agent_socket_server(
+        listener,
+        Some(agent_path),
+        AgentPolicy::from_config_keys(&["*".to_owned()]),
+        sessions.clone(),
+        session.id.clone(),
+        LAUNCH.to_owned(),
+        Arc::new(now_unix),
+    )
+    .unwrap();
+    async fn lists_on_a_connection(path: &std::path::Path, n: usize) {
+        use tokio::io::AsyncReadExt;
+        let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+        for _ in 0..n {
+            stream.write_all(&list_request()).await.unwrap();
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).await.unwrap();
+            let mut rest = vec![0u8; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut rest).await.unwrap();
+        }
+    }
+    let lists = |logs: &LogCapture| logs.lines_with("op_name=request_identities");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        lists_on_a_connection(&box_path, 5).await;
+        lists_on_a_connection(&box_path, 5).await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        lists(&logs).len(),
+        1,
+        "one line for both connections: {}",
+        logs.text()
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::timeout(Duration::from_secs(15), lists_on_a_connection(&box_path, 1))
+        .await
+        .unwrap();
+    let lines = lists(&logs);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(field(&lines[1], "count").as_deref(), Some("10"));
+    sessions.revoke(&session.id);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_dialled_leg_that_is_never_served_is_logged_as_canceled() {
+    let (logs, _guard) = capture_logs();
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = host.local_addr().unwrap().port();
+    let legs = RelaySshLegs::with_port(vec!["127.0.0.1".to_owned()], LAUNCH.to_owned(), port);
+    let dialed = tokio::time::timeout(Duration::from_secs(15), legs.dial(0, SESSION))
+        .await
+        .unwrap()
+        .expect("the dial failed");
+    assert!(logs.lines_with("ssh leg connection").is_empty());
+    // The box went away before its tunnel was set up.
+    drop(dialed);
+    let line = logs
+        .lines_with("ssh leg connection")
+        .pop()
+        .expect("no leg line");
+    assert_eq!(
+        field(&line, "outcome").as_deref(),
+        Some("canceled"),
+        "{line}"
+    );
+    drop(host);
+}

@@ -263,18 +263,66 @@ fn emit_agent_line(
     );
 }
 
-/// A list line of the broker standing for `count` lists of one decision.
-fn emit_list_line(session_id: &str, launch_id: &str, decision: &str, duration_ms: u64, count: u64) {
+/// A line of the broker standing for `count` requests of one kind: lists
+/// of one decision, or refused `session-bind` extensions.
+fn emit_counted_line(
+    session_id: &str,
+    launch_id: &str,
+    op: u8,
+    decision: &str,
+    duration_ms: u64,
+    count: u64,
+) {
+    if op == SSH_AGENTC_EXTENSION {
+        tracing::info!(
+            session = %session_id,
+            launch_id = %launch_id,
+            op = u64::from(op),
+            op_name = %format!("refused:{op}"),
+            request = %"extension:session-bind@openssh.com",
+            decision = %decision,
+            key = %"-",
+            duration_ms,
+            outcome = %"complete",
+            count,
+            "ssh agent request"
+        );
+        return;
+    }
     tracing::info!(
         session = %session_id,
         launch_id = %launch_id,
-        op = u64::from(SSH_AGENTC_REQUEST_IDENTITIES),
+        op = u64::from(op),
         op_name = %"request_identities",
         decision = %decision,
         key = %"-",
         duration_ms,
         outcome = %"complete",
         count,
+        "ssh agent request"
+    );
+}
+
+/// The line of a refused request: its number in `op_name` as before, and
+/// its name in `request`.
+fn emit_refused_line(
+    session_id: &str,
+    launch_id: &str,
+    op: u8,
+    op_name: &str,
+    key: &str,
+    started: tokio::time::Instant,
+) {
+    tracing::info!(
+        session = %session_id,
+        launch_id = %launch_id,
+        op = u64::from(op),
+        op_name = %op_name,
+        request = %agent_message_name(op),
+        decision = %"refuse",
+        key = %key,
+        duration_ms = started.elapsed().as_millis() as u64,
+        outcome = %"complete",
         "ssh agent request"
     );
 }
@@ -299,7 +347,8 @@ struct ListLine {
 pub(crate) struct AgentLines {
     session_id: String,
     launch_id: String,
-    lists: std::sync::Mutex<BTreeMap<String, ListLine>>,
+    /// Counted requests not written yet, by op and decision.
+    lists: std::sync::Mutex<BTreeMap<(u8, String), ListLine>>,
     refusals: Option<RefusalSink>,
 }
 
@@ -346,7 +395,11 @@ impl AgentLines {
         {
             sink(op_name, key);
         }
-        if op != SSH_AGENTC_REQUEST_IDENTITIES || outcome != "complete" {
+        if op == SSH_AGENTC_REQUEST_IDENTITIES && outcome == "complete" {
+            self.count(op, decision, started);
+        } else if op_name.starts_with("refused:") {
+            emit_refused_line(&self.session_id, &self.launch_id, op, op_name, key, started);
+        } else {
             emit_agent_line(
                 &self.session_id,
                 &self.launch_id,
@@ -357,23 +410,39 @@ impl AgentLines {
                 started,
                 outcome,
             );
-            return;
         }
+    }
+
+    /// A refused `session-bind` extension: counted like a list (every
+    /// OpenSSH connection asks for it), and passed on like any refusal.
+    fn count_session_bind(&self, started: tokio::time::Instant) {
+        let op_name = format!("refused:{SSH_AGENTC_EXTENSION}");
+        if let Some(sink) = &self.refusals {
+            sink(&op_name, "-");
+        }
+        self.count(SSH_AGENTC_EXTENSION, "refuse", started);
+    }
+
+    /// Counts one request of `op` and `decision`; writes the line with the
+    /// count when the last one of its kind is a second old (or there was
+    /// none).
+    fn count(&self, op: u8, decision: &str, started: tokio::time::Instant) {
         let now = tokio::time::Instant::now();
         let mut lists = self
             .lists
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let line = lists.entry(decision.to_owned()).or_default();
+        let line = lists.entry((op, decision.to_owned())).or_default();
         line.pending += 1;
         line.duration_ms = started.elapsed().as_millis() as u64;
         if line
             .last
             .is_none_or(|last| now.duration_since(last) >= LIST_LINE_INTERVAL)
         {
-            emit_list_line(
+            emit_counted_line(
                 &self.session_id,
                 &self.launch_id,
+                op,
                 decision,
                 line.duration_ms,
                 line.pending,
@@ -390,11 +459,12 @@ impl Drop for AgentLines {
             .lists
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (decision, line) in lists.iter() {
+        for ((op, decision), line) in lists.iter() {
             if line.pending > 0 {
-                emit_list_line(
+                emit_counted_line(
                     &self.session_id,
                     &self.launch_id,
+                    *op,
                     decision,
                     line.duration_ms,
                     line.pending,
@@ -402,6 +472,43 @@ impl Drop for AgentLines {
             }
         }
     }
+}
+
+/// The name of an agent message type, as the ssh agent protocol names it
+/// (protocol 1 types included); `unknown` for any other number.
+pub(crate) fn agent_message_name(op: u8) -> &'static str {
+    match op {
+        1 => "request_rsa_identities",
+        3 => "rsa_challenge",
+        7 => "add_rsa_identity",
+        8 => "remove_rsa_identity",
+        9 => "remove_all_rsa_identities",
+        SSH_AGENTC_REQUEST_IDENTITIES => "request_identities",
+        SSH_AGENTC_SIGN_REQUEST => "sign_request",
+        SSH_AGENTC_ADD_IDENTITY => "add_identity",
+        SSH_AGENTC_REMOVE_IDENTITY => "remove_identity",
+        SSH_AGENTC_REMOVE_ALL_IDENTITIES => "remove_all_identities",
+        SSH_AGENTC_ADD_SMARTCARD_KEY => "add_smartcard_key",
+        SSH_AGENTC_REMOVE_SMARTCARD_KEY => "remove_smartcard_key",
+        SSH_AGENTC_LOCK => "lock",
+        SSH_AGENTC_UNLOCK => "unlock",
+        24 => "add_rsa_id_constrained",
+        SSH_AGENTC_ADD_ID_CONSTRAINED => "add_id_constrained",
+        SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED => "add_smartcard_key_constrained",
+        SSH_AGENTC_EXTENSION => "extension",
+        _ => "unknown",
+    }
+}
+
+/// The extension OpenSSH asks for on every connection to bind the agent to
+/// the session; refusing it is routine, so its refusals are counted.
+const SESSION_BIND_EXTENSION: &[u8] = b"session-bind@openssh.com";
+
+/// Whether `payload` (an `EXTENSION` request) names `session-bind`.
+fn is_session_bind(payload: &[u8]) -> bool {
+    let mut cursor = 1;
+    payload.first() == Some(&SSH_AGENTC_EXTENSION)
+        && read_ssh_string(payload, &mut cursor) == Some(SESSION_BIND_EXTENSION)
 }
 
 /// A big-endian `u32` at `cursor`, advancing it.
@@ -458,7 +565,7 @@ async fn refuse_op<C>(
     client: &mut C,
     liveness: &dyn Liveness,
     lines: &AgentLines,
-    op: u8,
+    payload: &[u8],
     started: tokio::time::Instant,
 ) -> bool
 where
@@ -470,14 +577,19 @@ where
     ) {
         return false;
     }
-    lines.emit(
-        op,
-        &format!("refused:{op}"),
-        "refuse",
-        "-",
-        started,
-        "complete",
-    );
+    let op = payload[0];
+    if is_session_bind(payload) {
+        lines.count_session_bind(started);
+    } else {
+        lines.emit(
+            op,
+            &format!("refused:{op}"),
+            "refuse",
+            "-",
+            started,
+            "complete",
+        );
+    }
     true
 }
 
@@ -632,14 +744,14 @@ where
             | SSH_AGENTC_ADD_ID_CONSTRAINED
             | SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED
             | SSH_AGENTC_EXTENSION => {
-                if !refuse_op(&mut client, liveness, lines, op, started).await {
+                if !refuse_op(&mut client, liveness, lines, &payload, started).await {
                     return Ok(());
                 }
                 continue;
             }
             // Default-deny: an unknown request type is refused the same way.
             _ => {
-                if !refuse_op(&mut client, liveness, lines, op, started).await {
+                if !refuse_op(&mut client, liveness, lines, &payload, started).await {
                     return Ok(());
                 }
                 continue;
@@ -733,15 +845,22 @@ where
         };
         match reply {
             Some(reply) => {
+                // The agent answered a sign with a refusal (a key it keeps
+                // for other destinations, a confirmation declined).
+                let decision = if op == SSH_AGENTC_SIGN_REQUEST && reply == FAILURE_FRAME {
+                    "agent_refused"
+                } else {
+                    "allow"
+                };
                 match write_revocable(&mut client, &reply, liveness).await {
                     RevocableWrite::Written => {}
                     RevocableWrite::Closed => return Ok(()),
                     RevocableWrite::Revoked => {
-                        lines.emit(op, op_name, "allow", &key, started, "canceled");
+                        lines.emit(op, op_name, decision, &key, started, "canceled");
                         return Ok(());
                     }
                 }
-                lines.emit(op, op_name, "allow", &key, started, "complete");
+                lines.emit(op, op_name, decision, &key, started, "complete");
             }
             None => {
                 if !matches!(
@@ -1280,55 +1399,88 @@ impl RelaySshLegs {
     }
 
     /// Dials leg `index`'s host; on failure the leg's line is written, with
-    /// the reason, which is returned for the user.
-    pub(crate) async fn dial(
-        &self,
-        index: usize,
-        session_id: &str,
-    ) -> Result<(tokio::net::TcpStream, tokio::time::Instant), String> {
+    /// the reason, which is returned for the user. A dialled leg that is
+    /// dropped before it is served (the box went away before the tunnel was
+    /// set up) writes its line as canceled.
+    pub(crate) async fn dial(&self, index: usize, session_id: &str) -> Result<DialedLeg, String> {
         let started = tokio::time::Instant::now();
         let host = &self.hosts[index];
-        dial_leg(host, self.port)
-            .await
-            .map(|upstream| (upstream, started))
-            .inspect_err(|reason| {
+        match dial_leg(host, self.port).await {
+            Ok(upstream) => Ok(DialedLeg {
+                upstream: Some(upstream),
+                started,
+                host: host.clone(),
+                port: self.port,
+                session_id: session_id.to_owned(),
+                launch_id: self.launch_id.clone(),
+            }),
+            Err(reason) => {
                 emit_leg_failure(
                     session_id,
                     &self.launch_id,
                     host,
                     self.port,
                     started,
-                    reason,
+                    &reason,
                 );
-            })
+                Err(reason)
+            }
+        }
     }
 
     /// Pumps `client` to a leg dialled with [`Self::dial`] until EOF or
     /// revocation.
     pub(crate) async fn serve_dialed<C>(
         &self,
-        index: usize,
         client: C,
-        dialed: (tokio::net::TcpStream, tokio::time::Instant),
+        mut dialed: DialedLeg,
         permit: ConnectionPermit,
         sessions: &SessionRegistry,
-        session_id: &str,
     ) where
         C: AsyncRead + AsyncWrite + Unpin,
     {
-        let (upstream, started) = dialed;
+        let Some(upstream) = dialed.upstream.take() else {
+            return;
+        };
         serve_dialed_leg(
             client,
             upstream,
             permit,
-            &self.hosts[index],
-            self.port,
+            &dialed.host,
+            dialed.port,
             sessions,
-            session_id,
-            &self.launch_id,
-            started,
+            &dialed.session_id,
+            &dialed.launch_id,
+            dialed.started,
         )
         .await;
+    }
+}
+
+/// A leg whose host was dialled and whose pump has not started yet.
+pub(crate) struct DialedLeg {
+    upstream: Option<tokio::net::TcpStream>,
+    started: tokio::time::Instant,
+    host: String,
+    port: u16,
+    session_id: String,
+    launch_id: String,
+}
+
+impl Drop for DialedLeg {
+    fn drop(&mut self) {
+        if self.upstream.take().is_some() {
+            emit_leg_line(
+                &self.session_id,
+                &self.launch_id,
+                &self.host,
+                self.port,
+                0,
+                0,
+                self.started,
+                "canceled",
+            );
+        }
     }
 }
 
