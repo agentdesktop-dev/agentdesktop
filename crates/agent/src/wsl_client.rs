@@ -397,10 +397,6 @@ fn pipe_server_pid(
 /// on a handle whose WSL side has gone; elsewhere it is `std::process::exit`.
 /// Nothing is flushed here: the pipe and stdout are written through raw
 /// handles and hold no buffer.
-///
-/// The call does not wait for those threads and does not shorten what
-/// Windows does after it: the process can stay visible for about 5 seconds
-/// while a pending read on the inherited stdin completes.
 pub(crate) fn exit_now(code: i32) -> ! {
     #[cfg(windows)]
     {
