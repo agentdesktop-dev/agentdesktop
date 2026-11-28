@@ -508,7 +508,7 @@
           "default": {}
         },
         "logs": {
-          "description": "The daemon's own log files: where it writes them (the system daemon\nalways; the user daemon when its output goes to neither a terminal\nnor the systemd journal), they are rotated daily and at a size, and\nthe oldest are removed to keep them under a total. Read at startup\nonly.",
+          "description": "The daemon's own log files: rotated daily and at a size, the oldest\nremoved to keep them under a total. The system daemon always writes\nthem; the user daemon on Windows when its output goes to no terminal,\nand on Linux and macOS when `files` is set. Read at startup only.",
           "$ref": "#/$defs/LogFilesConfig"
         },
         "oidcCallbackListen": {
@@ -917,6 +917,10 @@
       "description": "Limits of the daemon's log files.",
       "type": "object",
       "properties": {
+        "files": {
+          "description": "Linux and macOS user daemon: write log files instead of standard\noutput. Defaults to false (standard output, as a terminal, the\njournal or a supervisor's file takes it). Windows and the system\ndaemon write files regardless.",
+          "type": "boolean"
+        },
         "maxFileMiB": {
           "description": "Size at which a new log file is started, in MiB. Defaults to 20.",
           "type": [

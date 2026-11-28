@@ -144,11 +144,10 @@ pub struct DaemonStartupConfig {
     #[serde(default, with = "crate::serdes::duration::option")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub reconcile_interval: Option<Duration>,
-    /// The daemon's own log files: where it writes them (the system daemon
-    /// always; the user daemon when its output goes to neither a terminal
-    /// nor the systemd journal), they are rotated daily and at a size, and
-    /// the oldest are removed to keep them under a total. Read at startup
-    /// only.
+    /// The daemon's own log files: rotated daily and at a size, the oldest
+    /// removed to keep them under a total. The system daemon always writes
+    /// them; the user daemon on Windows when its output goes to no terminal,
+    /// and on Linux and macOS when `files` is set. Read at startup only.
     #[serde(default, skip_serializing_if = "LogFilesConfig::is_default")]
     pub logs: LogFilesConfig,
 }
@@ -158,6 +157,12 @@ pub struct DaemonStartupConfig {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LogFilesConfig {
+    /// Linux and macOS user daemon: write log files instead of standard
+    /// output. Defaults to false (standard output, as a terminal, the
+    /// journal or a supervisor's file takes it). Windows and the system
+    /// daemon write files regardless.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
     /// Size at which a new log file is started, in MiB. Defaults to 20.
     #[serde(
         default,
@@ -3270,10 +3275,12 @@ programs: { claudeCode: { useLlmGateway: false } }
         let logs = defaults.daemon.unwrap().logs;
         assert_eq!(logs.max_file_bytes(), 20 * 1024 * 1024);
         assert_eq!(logs.max_total_bytes(), 200 * 1024 * 1024);
-        let set =
-            super::parse_local_daemon("daemon:\n  logs:\n    maxFileMiB: 5\n    maxTotalMiB: 50\n")
-                .unwrap();
+        let set = super::parse_local_daemon(
+            "daemon:\n  logs:\n    files: true\n    maxFileMiB: 5\n    maxTotalMiB: 50\n",
+        )
+        .unwrap();
         let logs = set.daemon.unwrap().logs;
+        assert!(logs.files);
         assert_eq!(logs.max_file_bytes(), 5 * 1024 * 1024);
         assert_eq!(logs.max_total_bytes(), 50 * 1024 * 1024);
         for bad in [

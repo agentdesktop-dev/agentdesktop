@@ -207,9 +207,7 @@ impl Container {
         let mut command = vec![
             "sh",
             "-c",
-            // The daemon's log goes to this file: it writes to standard
-            // output, not files of its own, though no terminal is there.
-            "AGENTDESKTOP_LOG_TO_STDOUT=1 nohup sh -c 'echo $$ > \"$0.pid\"; exec \"$@\"' \"$@\" > \"$1.log\" 2>&1 < /dev/null &",
+            "nohup sh -c 'echo $$ > \"$0.pid\"; exec \"$@\"' \"$@\" > \"$1.log\" 2>&1 < /dev/null &",
             "start",
             &log,
         ];

@@ -396,12 +396,34 @@ fn home_directory() -> anyhow::Result<PathBuf> {
         .context("--user requires HOME or USERPROFILE")
 }
 
-/// Whether the daemon writes its own log files: the system daemon always,
-/// the user daemon when its standard output is neither a terminal nor
-/// captured on purpose (the systemd journal, or `AGENTDESKTOP_LOG_TO_STDOUT`
-/// set); never with `--once`.
-fn writes_log_files(user: bool, once: bool, stdout_is_terminal: bool, captured: bool) -> bool {
-    !once && (!user || (!stdout_is_terminal && !captured))
+/// What decides where the daemon's own log goes.
+struct LogPlace {
+    user: bool,
+    once: bool,
+    windows: bool,
+    stdout_is_terminal: bool,
+    /// `AGENTDESKTOP_LOG_TO_STDOUT` is set.
+    keep_stdout: bool,
+    /// `daemon.logs.files`.
+    files_asked: bool,
+}
+
+/// Whether the daemon writes its own log files: never with `--once`; the
+/// system daemon always; the user daemon on Windows when its standard
+/// output is no terminal (unless `AGENTDESKTOP_LOG_TO_STDOUT` keeps it),
+/// and on Linux and macOS only when the configuration asks for files.
+fn writes_log_files(place: LogPlace) -> bool {
+    if place.once {
+        return false;
+    }
+    if !place.user {
+        return true;
+    }
+    if place.windows {
+        !place.keep_stdout && (place.files_asked || !place.stdout_is_terminal)
+    } else {
+        place.files_asked
+    }
 }
 
 #[cfg(unix)]
@@ -518,22 +540,24 @@ where
     let args = args.resolve(startup, config_path, socket)?;
     // Where the daemon's own log goes. The system daemon has no guarantee
     // about its supervisor (an MDM-deployed LaunchDaemon may discard
-    // stdout), so it writes files it controls. The user daemon writes files
-    // too when its output goes to no terminal and not to the systemd
-    // journal (JOURNAL_STREAM is set for a service whose stdout the journal
-    // takes): on Windows nobody captures or bounds its stdout. `--once`
-    // keeps stdout.
+    // stdout), so it writes files it controls. The user daemon on Windows
+    // writes files when its output goes to no terminal: nothing captures
+    // the stdout of its scheduled task. On Linux and macOS its stdout goes
+    // where the user or the supervisor put it (a terminal, the journal, the
+    // LaunchAgent's log file), unless the configuration asks for files.
+    // `--once` keeps stdout.
     let log_files = {
         use std::io::IsTerminal;
-        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-        writes_log_files(
-            args.user,
-            args.once,
-            std::io::stdout().is_terminal(),
-            // The journal has the output of a systemd service; whoever sets
-            // AGENTDESKTOP_LOG_TO_STDOUT captures it themselves.
-            set("JOURNAL_STREAM") || set("AGENTDESKTOP_LOG_TO_STDOUT"),
-        )
+        writes_log_files(LogPlace {
+            user: args.user,
+            once: args.once,
+            windows: cfg!(windows),
+            stdout_is_terminal: std::io::stdout().is_terminal(),
+            // Whoever sets it captures stdout themselves.
+            keep_stdout: std::env::var_os("AGENTDESKTOP_LOG_TO_STDOUT")
+                .is_some_and(|value| !value.is_empty()),
+            files_asked: logs_config.files,
+        })
         .then(|| telemetry::LogFiles {
             dir: args.state_dir.join("logs"),
             max_file_bytes: logs_config.max_file_bytes(),
@@ -1877,17 +1901,37 @@ fn effective_uid() -> u32 {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn which_daemon_writes_its_own_log_files() {
-        // System daemon: always, unless it runs once.
-        assert!(super::writes_log_files(false, false, true, true));
-        assert!(!super::writes_log_files(false, true, false, false));
-        // User daemon: on a terminal or under the journal, stdout.
-        assert!(!super::writes_log_files(true, false, true, false));
-        assert!(!super::writes_log_files(true, false, false, true));
-        // User daemon whose output nobody reads (a Windows task, a
-        // LaunchAgent): files.
-        assert!(super::writes_log_files(true, false, false, false));
-        assert!(!super::writes_log_files(true, true, false, false));
+    fn which_daemon_writes_its_own_log_files_on_each_system() {
+        let place = |user, once, windows, terminal, keep, asked| super::LogPlace {
+            user,
+            once,
+            windows,
+            stdout_is_terminal: terminal,
+            keep_stdout: keep,
+            files_asked: asked,
+        };
+        let files = super::writes_log_files;
+        // System daemon: always, on every system, unless it runs once.
+        for windows in [false, true] {
+            assert!(files(place(false, false, windows, true, true, false)));
+            assert!(files(place(false, false, windows, false, false, false)));
+            assert!(!files(place(false, true, windows, false, false, true)));
+        }
+        // User daemon on Windows: files when no terminal reads its output.
+        assert!(files(place(true, false, true, false, false, false)));
+        assert!(!files(place(true, false, true, true, false, false)));
+        assert!(files(place(true, false, true, true, false, true)));
+        // ... unless whoever captures it says so.
+        assert!(!files(place(true, false, true, false, true, false)));
+        assert!(!files(place(true, false, true, false, true, true)));
+        // User daemon on Linux and macOS: stdout (a terminal, the journal,
+        // a LaunchAgent's file, nohup), files only when asked.
+        assert!(!files(place(true, false, false, false, false, false)));
+        assert!(!files(place(true, false, false, true, false, false)));
+        assert!(files(place(true, false, false, false, false, true)));
+        assert!(files(place(true, false, false, true, false, true)));
+        // `--once` never.
+        assert!(!files(place(true, true, true, false, false, true)));
     }
 
     use std::{

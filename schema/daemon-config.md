@@ -69,7 +69,8 @@
 |`daemon.llmProxy`|object|Local loopback LLM proxy.|
 |`daemon.llmProxy.clientId`|string|Credential policy client ID used by the proxy. Defaults to `vscode`.|
 |`daemon.llmProxy.listen`|string|Loopback address to listen on. Unset disables the proxy. Rejected in system mode.|
-|`daemon.logs`|object|The daemon's own log files: where it writes them (the system daemon<br>always; the user daemon when its output goes to neither a terminal<br>nor the systemd journal), they are rotated daily and at a size, and<br>the oldest are removed to keep them under a total. Read at startup<br>only.|
+|`daemon.logs`|object|The daemon's own log files: rotated daily and at a size, the oldest<br>removed to keep them under a total. The system daemon always writes<br>them; the user daemon on Windows when its output goes to no terminal,<br>and on Linux and macOS when `files` is set. Read at startup only.|
+|`daemon.logs.files`|boolean|Linux and macOS user daemon: write log files instead of standard<br>output. Defaults to false (standard output, as a terminal, the<br>journal or a supervisor's file takes it). Windows and the system<br>daemon write files regardless.|
 |`daemon.logs.maxFileMiB`|integer|Size at which a new log file is started, in MiB. Defaults to 20.|
 |`daemon.logs.maxTotalMiB`|integer|Size of all log files together, in MiB; the oldest files are removed<br>to stay under it. Defaults to 200. At least `maxFileMiB`.|
 |`daemon.oidcCallbackListen`|string|Override the OIDC callback bind address.|

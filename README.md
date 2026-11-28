@@ -1530,20 +1530,26 @@ the other managed prefixes.
 
 ## Daemon log files
 
-Where the daemon's log goes:
+Where the daemon's log goes by default:
 
-- The system daemon writes files in `logs` under its state directory:
-  `C:\ProgramData\AgentDesktop\state\logs` on Windows,
-  `/var/lib/agentdesktop/logs` on Linux and macOS.
-- The user daemon (`--user`) writes files in `logs` under its state
-  directory (by default `~/.local/state/agentdesktop/logs`, on Windows
-  `%USERPROFILE%\.local\state\agentdesktop\logs`) when its output goes to
-  no terminal and not to the systemd journal: for example as the scheduled
-  task on Windows or a LaunchAgent on macOS. Started in a terminal, or as a
-  systemd service (the journal has its output), it writes to standard output
-  as before. Whoever captures its output on purpose (a container's log, a
-  redirect) sets `AGENTDESKTOP_LOG_TO_STDOUT=1` to keep standard output.
-- `--once` writes to standard output.
+| Daemon | Windows | Linux, macOS |
+|---|---|---|
+| System daemon | files in `C:\ProgramData\AgentDesktop\state\logs` | files in `/var/lib/agentdesktop/logs` |
+| User daemon (`--user`) | files in `%USERPROFILE%\.local\state\agentdesktop\logs` when no terminal reads its output (the scheduled task); standard output in a terminal | standard output: the terminal, the systemd journal, the LaunchAgent's file (`~/Library/Logs/Agentdesktop/daemon.log`, as the desktop app sets it up), or wherever it is redirected |
+| `--once` | standard output | standard output |
+
+How to switch:
+
+- Linux and macOS user daemon: `daemon.logs.files: true` writes the files
+  below (in `logs` under its state directory, by default
+  `~/.local/state/agentdesktop/logs`) instead of standard output.
+- Windows user daemon: `AGENTDESKTOP_LOG_TO_STDOUT=1` keeps standard output
+  for whoever captures it; `daemon.logs.files: true` writes files also when
+  it runs in a terminal.
+
+Standard output that a supervisor captures is bounded only by that
+supervisor: the journal by its own limits, a launchd or nohup file not at
+all. The files below are bounded.
 
 The directory is owner-only. Files are named `daemon.<YYYY-MM-DD>.<NNN>.log`
 (the day in UTC). A new file starts each day and when the current one reaches
@@ -1555,6 +1561,7 @@ Both sizes can be set:
 ```yaml
 daemon:
   logs:
+    files: true        # Linux and macOS user daemon only
     maxFileMiB: 20
     maxTotalMiB: 200
 ```
@@ -1572,7 +1579,7 @@ of lines lost and why. A full disk therefore costs lines, not the daemon.
 On Windows the files can be opened for reading while the daemon writes; a
 file that a reader holds open without allowing removal is skipped by the
 size cap until it can be removed, and the next file that can be removed goes
-instead. A LaunchAgent's own stdout file, if it names one, then stays empty.
+instead.
 
 ## Periodic re-apply (opt-in)
 
