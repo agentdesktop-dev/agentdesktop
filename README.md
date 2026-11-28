@@ -964,7 +964,13 @@ requests to your `\\.\pipe\openssh-ssh-agent`: only identity listing and
 signing are forwarded; adding, removing, locking and extension requests are
 refused. The private key never enters the box or the daemon.
 
-Known limits: the box needs Git for Windows; a `core.sshCommand` in the
+Known limits: ssh reaches port 22 only. A Linux box, a Windows box under
+`egress: gateway` and a box in a WSL distro refuse another port with
+`agentdesktop: git over ssh in the box reaches port 22 only; port N was asked
+for`. A Windows box under `egress: deny` reaches its legs with `HostName
+127.0.0.1` and the leg's `Port`, which ssh's `-p` replaces, so ssh fails
+with its own error (`connect to host 127.0.0.1 port N: Connection refused`):
+ssh_config cannot tell which port was asked for there. The box needs Git for Windows; a `core.sshCommand` in the
 repository's (or system) git configuration takes precedence over `GIT_SSH` and
 git runs it through `sh`, which cannot start in the box (the box cannot edit
 `.git/config` — it is granted read-only — so the user has to unset it on the

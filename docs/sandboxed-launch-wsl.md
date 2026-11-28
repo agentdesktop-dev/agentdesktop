@@ -256,22 +256,35 @@ Where the keys come from:
 
 How agent use is logged by the daemon:
 
-- Windows agent: one line per sign, as for a launch on Windows. Lists are
+- Windows agent: one line per sign, as for a launch on Windows. A sign the
+  agent answers with a refusal is `decision=agent_refused`. Lists are
   counted: at most one line per second for each outcome (`allow`,
-  `upstream_unreachable`), with `count`. This also holds for launches on
-  Windows and Linux.
-- Distro agent: signs are logged one by one, up to 100 a second per launch;
-  more are counted by key and outcome and written the next second and when
-  the launch ends. Lists are counted like the Windows agent's. Outcomes:
-  `allow`, `agent_refused` (the agent answered and refused, for example a
-  key added with a destination constraint), `upstream_unreachable` (no
-  answer, or not one that can be read), `cancelled` (the box went away
-  while the sign waited).
+  `upstream_unreachable`), with `count`. Refused `session-bind@openssh.com`
+  extensions, which OpenSSH asks for on every connection, are counted the
+  same way. This also holds for launches on Windows and Linux.
+- A refused request keeps its number in `op_name` (`refused:17`) and has
+  its name in `request` (`add_identity`, `remove_identity`,
+  `remove_all_identities`, `lock`, `unlock`, `add_id_constrained`,
+  `extension`, ...).
+- Distro agent: signs are logged one by one, up to 100 in each second of
+  the log's clock per launch; more are counted by key and outcome and
+  written the next second and when the launch ends. Lists are counted like
+  the Windows agent's. Outcomes: `allow`, `agent_refused` (the agent
+  answered and refused, for example a key added with a destination
+  constraint), `upstream_unreachable` (no answer, or not one that can be
+  read), `canceled` (the box went away while the sign waited, or the
+  launch ended while it was open). Any other outcome a helper reports is
+  counted as `other`.
 - Refusals in the helper (adding, removing, locking, extensions, a sign for
   a key that was not listed or is outside the keys) are logged with
   `source="helper"` and `decision="refuse"`, counted like lists. So are box
   connections the agent socket closed (`op_name="connection"`,
-  `decision="over_cap"` or `"other_uid"`).
+  `decision="over_cap"` or `"other_uid"`) and notices
+  (`decision="no_allowed_key"`, `"list_cut"`).
+- The helper tells the daemon when it sends a sign to the distro agent. A
+  sign still open when the launch ends (its session was revoked, the daemon
+  stops) is logged then, as `canceled`, with the line "open when the channel
+  ended".
 - The helper sends a sign's reply to the box only after the report of the
   sign is queued on the channel. One case is not logged: a sign completed
   at the instant the launch is revoked or the daemon stops (the report is
@@ -307,7 +320,8 @@ Limits:
 
 - Port 22 only. `ssh -p 2222 host` or a remote `ssh://host:2222/...` is
   refused by the connector: `agentdesktop: git over ssh in the box reaches
-  port 22 only; port 2222 was asked for`.
+  port 22 only; port 2222 was asked for`. Boxes on Linux and Windows boxes
+  under `egress: gateway` say the same.
 - The host name must resolve on Windows: the daemon dials the leg. A host
   only the distro knows (its `/etc/hosts`, a DNS server only the distro
   uses) fails with a line that names the cause, for example `agentdesktop:
