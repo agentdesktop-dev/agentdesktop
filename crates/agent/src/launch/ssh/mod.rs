@@ -273,7 +273,7 @@ fn emit_counted_line(
     duration_ms: u64,
     count: u64,
 ) {
-    if op == SSH_AGENTC_EXTENSION {
+    if op == SSH_AGENTC_EXTENSION && decision == "refuse" {
         tracing::info!(
             session = %session_id,
             launch_id = %launch_id,
@@ -289,11 +289,16 @@ fn emit_counted_line(
         );
         return;
     }
+    let op_name = match op {
+        SSH_AGENTC_REQUEST_IDENTITIES | SSH_AGENTC_SIGN_REQUEST => agent_message_name(op),
+        _ => &format!("refused:{op}"),
+    };
     tracing::info!(
         session = %session_id,
         launch_id = %launch_id,
         op = u64::from(op),
-        op_name = %"request_identities",
+        op_name = %op_name,
+        request = %agent_message_name(op),
         decision = %decision,
         key = %"-",
         duration_ms,
@@ -301,6 +306,79 @@ fn emit_counted_line(
         count,
         "ssh agent request"
     );
+}
+
+/// Requests a box may send to the agent, per launch: signs, and everything
+/// else together. One ssh connection makes one list and one sign (and one
+/// refused `session-bind`), so the bursts let many connections start at
+/// once (parallel submodule fetches, eight legs per host).
+pub(crate) const SIGNS_PER_SECOND: f64 = 10.0;
+pub(crate) const SIGN_BURST: f64 = 20.0;
+pub(crate) const OTHER_REQUESTS_PER_SECOND: f64 = 20.0;
+pub(crate) const OTHER_REQUEST_BURST: f64 = 40.0;
+
+/// A token bucket on tokio's clock.
+struct Bucket {
+    tokens: f64,
+    capacity: f64,
+    per_second: f64,
+    last: Option<tokio::time::Instant>,
+}
+
+impl Bucket {
+    fn new(per_second: f64, capacity: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            per_second,
+            last: None,
+        }
+    }
+
+    fn take(&mut self, now: tokio::time::Instant) -> bool {
+        if let Some(last) = self.last {
+            let refill = now.duration_since(last).as_secs_f64() * self.per_second;
+            self.tokens = (self.tokens + refill).min(self.capacity);
+        }
+        self.last = Some(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The rate of agent requests of one launch.
+pub(crate) struct RequestRate {
+    signs: std::sync::Mutex<Bucket>,
+    others: std::sync::Mutex<Bucket>,
+}
+
+impl RequestRate {
+    pub(crate) fn new() -> Self {
+        Self {
+            signs: std::sync::Mutex::new(Bucket::new(SIGNS_PER_SECOND, SIGN_BURST)),
+            others: std::sync::Mutex::new(Bucket::new(
+                OTHER_REQUESTS_PER_SECOND,
+                OTHER_REQUEST_BURST,
+            )),
+        }
+    }
+
+    /// Whether a request of `op` may be served now.
+    fn admit(&self, op: u8) -> bool {
+        let bucket = if op == SSH_AGENTC_SIGN_REQUEST {
+            &self.signs
+        } else {
+            &self.others
+        };
+        bucket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(tokio::time::Instant::now())
+    }
 }
 
 /// The line of a refused request: its number in `op_name` as before, and
@@ -350,10 +428,13 @@ pub(crate) struct AgentLines {
     /// Counted requests not written yet, by op and decision.
     lists: std::sync::Mutex<BTreeMap<(u8, String), ListLine>>,
     refusals: Option<RefusalSink>,
+    /// The launch's rate of requests; shared by its connections.
+    rate: Arc<RequestRate>,
 }
 
 /// Receives each refusal: the op name and the key (`-` when none).
-pub(crate) type RefusalSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// The decision passed with it is `refuse` or `rate_limited`.
+pub(crate) type RefusalSink = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 impl AgentLines {
     pub(crate) fn new(session_id: &str, launch_id: &str) -> Self {
@@ -362,7 +443,29 @@ impl AgentLines {
             launch_id: launch_id.to_owned(),
             lists: std::sync::Mutex::new(BTreeMap::new()),
             refusals: None,
+            rate: Arc::new(RequestRate::new()),
         }
+    }
+
+    /// `self`, counting requests against `rate` (the launch's, when its
+    /// connections have lines of their own).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn with_rate(mut self, rate: Arc<RequestRate>) -> Self {
+        self.rate = rate;
+        self
+    }
+
+    fn admit(&self, op: u8) -> bool {
+        self.rate.admit(op)
+    }
+
+    /// A request refused for the rate: counted like a list, one line per
+    /// second per op, and passed on like a refusal.
+    fn count_rate_limited(&self, op: u8, started: tokio::time::Instant) {
+        if let Some(sink) = &self.refusals {
+            sink(agent_message_name(op), "-", "rate_limited");
+        }
+        self.count(op, "rate_limited", started);
     }
 
     /// `self`, passing every refusal to `sink` as well.
@@ -393,7 +496,7 @@ impl AgentLines {
         if decision == "refuse"
             && let Some(sink) = &self.refusals
         {
-            sink(op_name, key);
+            sink(op_name, key, decision);
         }
         if op == SSH_AGENTC_REQUEST_IDENTITIES && outcome == "complete" {
             self.count(op, decision, started);
@@ -418,7 +521,7 @@ impl AgentLines {
     fn count_session_bind(&self, started: tokio::time::Instant) {
         let op_name = format!("refused:{SSH_AGENTC_EXTENSION}");
         if let Some(sink) = &self.refusals {
-            sink(&op_name, "-");
+            sink(&op_name, "-", "refuse");
         }
         self.count(SSH_AGENTC_EXTENSION, "refuse", started);
     }
@@ -727,6 +830,18 @@ where
         }
         let started = tokio::time::Instant::now();
         let op = payload[0];
+        // The launch's rate of requests: over it, FAILURE at once, no agent
+        // asked, counted.
+        if !lines.admit(op) {
+            if !matches!(
+                write_revocable(&mut client, &FAILURE_FRAME, liveness).await,
+                RevocableWrite::Written
+            ) {
+                return Ok(());
+            }
+            lines.count_rate_limited(op, started);
+            continue;
+        }
         match op {
             SSH_AGENTC_REQUEST_IDENTITIES | SSH_AGENTC_SIGN_REQUEST => {}
             // D3: add/remove, smartcard, lock/unlock and extensions are

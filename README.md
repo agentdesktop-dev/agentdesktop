@@ -970,7 +970,11 @@ Known limits: ssh reaches port 22 only. A Linux box, a Windows box under
 for`. A Windows box under `egress: deny` reaches its legs with `HostName
 127.0.0.1` and the leg's `Port`, which ssh's `-p` replaces, so ssh fails
 with its own error (`connect to host 127.0.0.1 port N: Connection refused`):
-ssh_config cannot tell which port was asked for there. The box needs Git for Windows; a `core.sshCommand` in the
+ssh_config cannot tell which port was asked for there. Agent requests from
+a box are limited per launch: signs to 10 a second (burst 20), lists and
+everything else to 20 a second (burst 40); a request over the limit gets the
+agent's refusal ("agent refused operation") and one counted line
+`decision=rate_limited` a second. The box needs Git for Windows; a `core.sshCommand` in the
 repository's (or system) git configuration takes precedence over `GIT_SSH` and
 git runs it through `sh`, which cannot start in the box (the box cannot edit
 `.git/config` — it is granted read-only — so the user has to unset it on the

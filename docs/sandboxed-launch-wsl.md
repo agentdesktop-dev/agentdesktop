@@ -262,6 +262,20 @@ How agent use is logged by the daemon:
   `upstream_unreachable`), with `count`. Refused `session-bind@openssh.com`
   extensions, which OpenSSH asks for on every connection, are counted the
   same way. This also holds for launches on Windows and Linux.
+- Agent requests from the box are limited per launch: signs to 10 a
+  second with a burst of 20, lists and all other requests together to 20 a
+  second with a burst of 40. One ssh connection makes one list, one sign
+  and one refused `session-bind`, so the bursts let many connections start
+  at once (parallel submodule fetches, eight sessions per host). A request
+  over the limit is answered with the agent's refusal at once and reaches
+  no agent. ssh then reports "agent refused operation" (a sign:
+  `sign_and_send_pubkey: signing failed ... agent refused operation`, and
+  ssh goes on with its other ways to log in; `ssh-add -l` says "error
+  fetching identities: agent refused operation"). The daemon writes one
+  line per second and request with `decision=rate_limited` and the count
+  (`source="helper"` for a box in a distro). The same limits hold for
+  launches on Windows and Linux. With them every served sign has a line of
+  its own; the count path above is only a backstop.
 - A refused request keeps its number in `op_name` (`refused:17`) and has
   its name in `request` (`add_identity`, `remove_identity`,
   `remove_all_identities`, `lock`, `unlock`, `add_id_constrained`,

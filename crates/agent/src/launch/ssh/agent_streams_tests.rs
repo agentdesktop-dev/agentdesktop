@@ -580,7 +580,7 @@ async fn refusals_are_passed_on_when_asked_for() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = {
         let seen = seen.clone();
-        Arc::new(move |op_name: &str, key: &str| {
+        Arc::new(move |op_name: &str, key: &str, _decision: &str| {
             seen.lock()
                 .unwrap()
                 .push((op_name.to_owned(), key.to_owned()));
@@ -876,4 +876,105 @@ async fn a_dialled_leg_that_is_never_served_is_logged_as_canceled() {
         "{line}"
     );
     drop(host);
+}
+
+// --- The rate of agent requests of a launch
+
+fn lines_with_decision(logs: &LogCapture, op_name: &str, decision: &str) -> Vec<String> {
+    logs.lines_with(" op_name=")
+        .into_iter()
+        .filter(|line| {
+            field(line, "op_name").as_deref() == Some(op_name)
+                && field(line, "decision").as_deref() == Some(decision)
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn signs_past_the_burst_are_refused_at_once_counted_and_refilled_after_a_second() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.open(1).await;
+    let mut served = 0;
+    let mut refused = 0;
+    for _ in 0..25 {
+        r.send(1, &sign_request(&key(1))).await;
+        match r.answer(1).await {
+            Answer::Data(reply) if reply == FAILURE.to_vec() => refused += 1,
+            Answer::Data(_) => served += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((served, refused), (SIGN_BURST as usize, 5));
+    assert_eq!(
+        r.windows.signed().len(),
+        SIGN_BURST as usize,
+        "a refused sign reached the agent"
+    );
+    // Every served sign has its own line; the refusals one counted line.
+    assert_eq!(
+        lines_with_decision(&logs, "sign_request", "allow").len(),
+        20
+    );
+    let limited = lines_with_decision(&logs, "sign_request", "rate_limited");
+    assert_eq!(limited.len(), 1, "{}", logs.text());
+    assert_eq!(field(&limited[0], "count").as_deref(), Some("1"));
+    assert_eq!(field(&limited[0], "session").as_deref(), Some(SESSION));
+
+    // A second later, ten more.
+    tokio::time::sleep(SECOND).await;
+    let mut again = 0;
+    for _ in 0..12 {
+        r.send(1, &sign_request(&key(1))).await;
+        if let Answer::Data(reply) = r.answer(1).await
+            && reply != FAILURE.to_vec()
+        {
+            again += 1;
+        }
+    }
+    assert_eq!(again, SIGNS_PER_SECOND as usize);
+    let limited = lines_with_decision(&logs, "sign_request", "rate_limited");
+    assert_eq!(limited.len(), 2, "{}", logs.text());
+    // The four counted in the first second and the first of this one.
+    assert_eq!(field(&limited[1], "count").as_deref(), Some("5"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lists_and_other_requests_share_their_own_limit() {
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.open(1).await;
+    let mut listed = 0;
+    for _ in 0..45 {
+        r.send(1, &list_request()).await;
+        if let Answer::Data(reply) = r.answer(1).await
+            && reply != FAILURE.to_vec()
+        {
+            listed += 1;
+        }
+    }
+    assert_eq!(listed, OTHER_REQUEST_BURST as usize);
+    // Signs have a limit of their own.
+    r.send(1, &sign_request(&key(1))).await;
+    let Answer::Data(reply) = r.answer(1).await else {
+        panic!("no answer")
+    };
+    assert_ne!(reply, FAILURE.to_vec());
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_launch_has_a_limit_of_its_own() {
+    let mut first = rig(&["*"], &[(key(1), "a")], true).await;
+    let mut second = rig(&["*"], &[(key(1), "a")], true).await;
+    for r in [&mut first, &mut second] {
+        r.open(1).await;
+        for _ in 0..SIGN_BURST as usize {
+            r.send(1, &sign_request(&key(1))).await;
+            let Answer::Data(reply) = r.answer(1).await else {
+                panic!("no answer")
+            };
+            assert_ne!(reply, FAILURE.to_vec());
+        }
+    }
+    assert_eq!(first.windows.signed().len(), SIGN_BURST as usize);
+    assert_eq!(second.windows.signed().len(), SIGN_BURST as usize);
 }

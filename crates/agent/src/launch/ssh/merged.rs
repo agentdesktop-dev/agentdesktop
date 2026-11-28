@@ -25,9 +25,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{
     AgentLines, AgentPolicy, AgentUpstream, ConnectionBudget, FAILURE_FRAME, Liveness,
-    MAX_AGENT_CONNECTIONS, MAX_AGENT_MESSAGE, SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_SIGN_RESPONSE,
-    SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST, broker_connection_logged,
-    key_fingerprint, push_ssh_string, read_ssh_string, read_u32, validated_reply_payload,
+    MAX_AGENT_CONNECTIONS, MAX_AGENT_MESSAGE, RequestRate, SSH_AGENT_IDENTITIES_ANSWER,
+    SSH_AGENT_SIGN_RESPONSE, SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST,
+    broker_connection_logged, key_fingerprint, push_ssh_string, read_ssh_string, read_u32,
+    validated_reply_payload,
 };
 use crate::channel::{Mux, StreamKind};
 use crate::llm_proxy::REVOCATION_POLL;
@@ -92,6 +93,9 @@ pub(crate) trait AgentUseReporter: Send + Sync {
     /// A box connection the agent socket closed unserved (`why`: over the
     /// cap, or another uid).
     fn connection_refused(&self, _why: &str) {}
+
+    /// A request of the box refused for the launch's rate (`op` its name).
+    fn rate_limited(&self, _op: &str) {}
 
     /// A sign of a distro key goes to the agent now (`key` its
     /// fingerprint): if the launch ends before its outcome is reported, the
@@ -730,6 +734,10 @@ impl AgentUseReporter for HelperChannel {
         self.count("connection", "-", why);
     }
 
+    fn rate_limited(&self, op: &str) {
+        self.count(op, "-", "rate_limited");
+    }
+
     fn sign_started(&self, key: &str) {
         if self
             .mux
@@ -772,7 +780,23 @@ const HELPER_OWNER: &str = "-";
 /// Serves one box connection: the broker with a [`MergedUpstream`] of its
 /// own and a Windows upstream from `ctx.windows`. The broker filters the
 /// merged list with the grant's policy again.
+// The socket serves its connections with the launch's one rate; this form,
+// with a rate of its own, is what the tests of one connection use.
+#[cfg(test)]
 pub(crate) async fn serve_box_agent_connection<C>(client: C, ctx: &BoxAgentContext) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_box_agent_connection_rated(client, ctx, Arc::new(RequestRate::new())).await
+}
+
+/// [`serve_box_agent_connection`] counting the box's requests against
+/// `rate`, the launch's (shared by its connections).
+pub(crate) async fn serve_box_agent_connection_rated<C>(
+    client: C,
+    ctx: &BoxAgentContext,
+    rate: Arc<RequestRate>,
+) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
@@ -783,11 +807,18 @@ where
         ctx.reporter.clone(),
     );
     // Refusals of the broker (operations other than list and sign, signs
-    // for keys outside the policy) are reported to the daemon too.
+    // for keys outside the policy, requests over the launch's rate) are
+    // reported to the daemon too.
     let reporter = ctx.reporter.clone();
-    let lines = AgentLines::new(HELPER_OWNER, &ctx.launch_id).with_refusals(Arc::new(
-        move |op: &str, key: &str| reporter.refused(op, key),
-    ));
+    let lines = AgentLines::new(HELPER_OWNER, &ctx.launch_id)
+        .with_rate(rate)
+        .with_refusals(Arc::new(move |op: &str, key: &str, decision: &str| {
+            if decision == "rate_limited" {
+                reporter.rate_limited(op);
+            } else {
+                reporter.refused(op, key);
+            }
+        }));
     broker_connection_logged(client, &merged, &ctx.policy, ctx.liveness.as_ref(), &lines).await
 }
 
@@ -801,7 +832,8 @@ fn socket_peer_uid(connection: &tokio::net::UnixStream) -> Option<u32> {
 /// Accepts the box's connections on `listener` until dropped or the owner
 /// goes away: a peer of another uid is closed unread, at most eight
 /// connections are held, and every connection goes to
-/// [`serve_box_agent_connection`]. When the owner goes away, the
+/// [`serve_box_agent_connection_rated`] with the launch's one rate. When the
+/// owner goes away, the
 /// connections are ended and waited for, so a request they still had open
 /// is reported before this returns; dropping it ends them without waiting.
 pub(crate) async fn serve_box_agent(listener: tokio::net::UnixListener, ctx: Arc<BoxAgentContext>) {
@@ -815,6 +847,8 @@ pub(crate) async fn serve_box_agent_with(
     peer_uid: PeerUid,
 ) {
     let budget = ConnectionBudget::new(MAX_AGENT_CONNECTIONS);
+    // One rate of requests for the launch, whatever its connections.
+    let rate = Arc::new(RequestRate::new());
     let mut connections = tokio::task::JoinSet::new();
     let mut poll = tokio::time::interval(REVOCATION_POLL);
     loop {
@@ -835,9 +869,10 @@ pub(crate) async fn serve_box_agent_with(
                     continue;
                 };
                 let ctx = ctx.clone();
+                let rate = rate.clone();
                 connections.spawn(async move {
                     let _permit = permit;
-                    let _ = serve_box_agent_connection(connection, &ctx).await;
+                    let _ = serve_box_agent_connection_rated(connection, &ctx, rate).await;
                 });
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}

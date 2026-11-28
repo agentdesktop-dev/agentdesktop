@@ -481,6 +481,7 @@ impl Reports {
         // nor pass for another field. A refusal, a notice or an event of the
         // box's agent socket is the helper's own, not the distro agent's.
         let source = if used.decision == "refuse"
+            || used.decision == "rate_limited"
             || used.op == "connection"
             || matches!(used.decision.as_str(), "no_allowed_key" | "list_cut")
         {

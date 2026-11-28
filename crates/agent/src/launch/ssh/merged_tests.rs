@@ -1018,6 +1018,13 @@ impl AgentUseReporter for Gated {
             .unwrap()
             .push(("connection".to_owned(), why.to_owned()));
     }
+
+    fn rate_limited(&self, op: &str) {
+        self.refusals
+            .lock()
+            .unwrap()
+            .push((op.to_owned(), "rate_limited".to_owned()));
+    }
 }
 
 fn gated() -> Arc<Gated> {
@@ -1260,6 +1267,59 @@ async fn refusals_in_the_helper_are_reported_and_reach_no_agent() {
         ]
     );
     assert!(windows.signed().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_connections_of_a_launch_share_one_rate_of_requests() {
+    let reporter = gated();
+    let windows = FakeAgent::new("windows", &[(key(1), "w")]);
+    let ctx = BoxAgentContext {
+        policy: policy(&["*"]),
+        windows: Arc::new(FixedConnector {
+            agent: windows.clone(),
+            connects: AtomicUsize::new(0),
+        }),
+        distro: None,
+        liveness: Arc::new(Flag(Arc::new(AtomicBool::new(true)))),
+        reporter: reporter.clone(),
+        launch_id: "0123456789abcdef".to_owned(),
+        uid: own_uid(),
+    };
+    let rate = Arc::new(RequestRate::new());
+    let mut served = 0;
+    for _ in 0..2 {
+        let (client, server) = duplex(1 << 16);
+        let script = async move {
+            let mut client = client;
+            let mut served = 0;
+            client.write_all(&list_request()).await.unwrap();
+            read_frame(&mut client).await.unwrap();
+            for _ in 0..15 {
+                client.write_all(&sign_request(&key(1))).await.unwrap();
+                if read_frame(&mut client).await.unwrap() != FAILURE {
+                    served += 1;
+                }
+            }
+            served
+        };
+        let (_, count) = tokio::join!(
+            serve_box_agent_connection_rated(server, &ctx, rate.clone()),
+            script
+        );
+        served += count;
+    }
+    assert_eq!(served, SIGN_BURST as usize);
+    assert_eq!(windows.signed().len(), SIGN_BURST as usize);
+    let limited: Vec<_> = reporter
+        .refusals
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, what)| what == "rate_limited")
+        .cloned()
+        .collect();
+    assert_eq!(limited.len(), 10);
+    assert!(limited.iter().all(|(op, _)| op == "sign_request"));
 }
 
 // --- The Windows agent behind a channel stream, and the channel as the helper holds it

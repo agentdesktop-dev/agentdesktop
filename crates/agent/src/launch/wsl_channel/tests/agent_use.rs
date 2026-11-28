@@ -448,3 +448,23 @@ async fn a_refusal_is_named_and_a_notice_is_the_helpers_own() {
     assert_eq!(field(&lines[0], "request").as_deref(), Some("add_identity"));
     assert_eq!(field(&lines[1], "source").as_deref(), Some("helper"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn requests_refused_for_the_rate_are_logged_as_the_helpers_with_a_count() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut limited = agent_use("sign_request", "-", "rate_limited");
+    limited["agentUse"]["count"] = serde_json::json!(7);
+    let mut burst = wire::report(&limited);
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let line = the_line(&logs);
+    assert_eq!(field(&line, "source").as_deref(), Some("helper"), "{line}");
+    assert_eq!(
+        field(&line, "decision").as_deref(),
+        Some("rate_limited"),
+        "{line}"
+    );
+    assert_eq!(field(&line, "count").as_deref(), Some("7"), "{line}");
+}
