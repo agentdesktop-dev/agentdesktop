@@ -346,7 +346,9 @@ fn build_command(program: &Path, command: &WslCommand) -> std::process::Command 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        process.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        // Suspended until it is in the daemon's job (see the runner).
+        process.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
     process
 }
@@ -359,6 +361,22 @@ impl WslRunner for OsWslRunner {
         let mut child = tokio::process::Command::from(build_command(&self.program, &command))
             .kill_on_drop(true)
             .spawn()?;
+        // Started suspended: put into the daemon's job, so that the call
+        // (and what it starts) ends with the daemon however that ends, and
+        // only then let run.
+        #[cfg(windows)]
+        {
+            let tied = match (child.raw_handle(), child.id()) {
+                (Some(handle), Some(pid)) => super::host::windows::tie_suspended(handle as _, pid),
+                _ => Err(std::io::Error::other("the started wsl.exe has no handle")),
+            };
+            if let Err(error) = tied {
+                let _ = child.start_kill();
+                return Err(std::io::Error::other(format!(
+                    "tie wsl.exe to the daemon: {error}"
+                )));
+            }
+        }
         let stdin = child.stdin.take();
         let mut stdout = child
             .stdout

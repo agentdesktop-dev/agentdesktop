@@ -907,19 +907,11 @@ pub(crate) mod windows {
     ) -> std::io::Result<std::process::Child> {
         use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
-        let job = daemon_job()?;
         command.creation_flags(creation_flags | CREATE_SUSPENDED);
         let mut child = command.spawn()?;
-        // SAFETY: both handles are open.
-        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
-        let started = if assigned == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            resume_process(child.id())
-        };
+        let started = tie_suspended(child.as_raw_handle() as HANDLE, child.id());
         if let Err(error) = started {
             let _ = child.kill();
             return Err(std::io::Error::other(format!(
@@ -927,6 +919,21 @@ pub(crate) mod windows {
             )));
         }
         Ok(child)
+    }
+
+    /// Puts `process` (pid `pid`), created suspended (`CREATE_SUSPENDED`),
+    /// into [`daemon_job`] and only then lets it run, so that it and all it
+    /// starts end when the daemon ends. On an error the process is still
+    /// suspended and the caller ends it.
+    pub(crate) fn tie_suspended(process: HANDLE, pid: u32) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let job = daemon_job()?;
+        // SAFETY: both handles are open.
+        if unsafe { AssignProcessToJobObject(job, process) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        resume_process(pid)
     }
 
     /// Lets a process that was created suspended run: resumes its threads.
