@@ -1014,6 +1014,13 @@ impl Mux {
         self.shared.end(Ending::Closed, None);
     }
 
+    /// Whether the channel has ended: a `GOAWAY` was seen, the pipe ended or
+    /// failed, a rule was broken, or this side closed it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_ended(&self) -> bool {
+        self.shared.lock().ending.is_some()
+    }
+
     /// Resolves when the channel has ended and its pipe halves are closed,
     /// with how it ended.
     pub(crate) async fn closed(&self) -> Ending {

@@ -33,8 +33,14 @@ pub(crate) fn leg_socket_name(index: usize) -> String {
 
 /// The user's own agent: a fresh connection per request, complete frames
 /// both ways, like the Windows upstream.
-struct UserAgent {
+pub(crate) struct UserAgent {
     socket: PathBuf,
+}
+
+impl UserAgent {
+    pub(crate) fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
 }
 
 #[async_trait::async_trait]

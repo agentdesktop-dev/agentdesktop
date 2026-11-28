@@ -541,7 +541,7 @@ pub fn validate_containment_startup(
 /// (scheme, path, port, whitespace, ssh_config patterns, `%` tokens) is
 /// refused: the value is written verbatim into the generated `ssh_config`
 /// and passed to `ssh-keygen -F`.
-fn is_bare_hostname(host: &str) -> bool {
+pub fn is_bare_hostname(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host.split('.').all(|label| {

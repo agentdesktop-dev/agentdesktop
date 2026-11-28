@@ -473,3 +473,46 @@ fn both_problems_still_make_one_line() {
     let line = refusal(&absent, "/home/dev/bin/agentdesktop", &["/usr/bin"]).expect("a refusal");
     assert!(!line.contains('\n'), "{line:?}");
 }
+
+// --- The user's entries, read with ssh-keygen
+
+#[test]
+fn the_output_of_ssh_keygen_gives_its_entries_without_comments_or_blank_lines() {
+    let output = format!(
+        "# Host git.example.com found: line 3\n{USER_A}\n\n# Host git.example.com found: line 9\n{HASHED}\r\n"
+    );
+    assert_eq!(keygen_entries(output.as_bytes()), [USER_A, HASHED]);
+    assert!(keygen_entries(b"").is_empty());
+    assert!(keygen_entries(b"\xff\xfe# not text\n").len() <= 1);
+}
+
+#[test]
+fn the_lookup_asks_ssh_keygen_for_the_host_when_it_is_installed() {
+    let installed = std::process::Command::new("ssh-keygen")
+        .arg("-?")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok();
+    if !installed {
+        eprintln!("ssh-keygen is not installed; skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("known_hosts");
+    let entry = "git.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+    std::fs::write(
+        &file,
+        format!("other.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n{entry}\n"),
+    )
+    .unwrap();
+    let lookup = SshKeygenLookup {
+        file: Some(file.clone()),
+    };
+    assert_eq!(lookup.lookup("git.example.invalid"), [entry]);
+    assert!(lookup.lookup("none.example.invalid").is_empty());
+    // A name that is no bare host never reaches ssh-keygen.
+    assert!(lookup.lookup("-f/etc/passwd").is_empty());
+    assert!(lookup.lookup("*").is_empty());
+}

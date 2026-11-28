@@ -400,6 +400,32 @@ async fn malformed_answers_count_as_failures_and_never_panic() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_merged_list_names_at_most_the_key_limit_and_maps_only_what_it_names() {
+    // Distinct ed25519 blobs beyond the seven of `key`.
+    let blob = |n: u16| {
+        let mut bytes = [0u8; 32];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        let mut blob = string(b"ssh-ed25519");
+        blob.extend(string(&bytes));
+        blob
+    };
+    let windows: Vec<(Vec<u8>, &str)> = (0..200).map(|n| (blob(n), "w")).collect();
+    let distro: Vec<(Vec<u8>, &str)> = (200..400).map(|n| (blob(n), "d")).collect();
+    let r = rig(&["*"], &windows, &distro);
+    let listed = r.list().await;
+    assert_eq!(listed.len(), MAX_MERGED_KEYS);
+    assert_eq!(listed[0], blob(0));
+    assert_eq!(
+        listed[MAX_MERGED_KEYS - 1],
+        blob(MAX_MERGED_KEYS as u16 - 1)
+    );
+    let left_out = blob(MAX_MERGED_KEYS as u16);
+    assert_eq!(r.merged.source_of(&left_out), None);
+    assert_eq!(r.sign(&left_out).await, None);
+    assert!(r.distro.signed().is_empty());
+}
+
 // --- Sign requests
 
 #[tokio::test(start_paused = true)]

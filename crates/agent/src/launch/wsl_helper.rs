@@ -118,8 +118,6 @@ pub(crate) struct HelperEnv {
     pub euid: u32,
     /// `SSH_AUTH_SOCK` of the shell that started the launch: the distro's ssh
     /// agent, whose keys the box may use under the grant's key policy.
-    // Stub: read once the ssh setup is built.
-    #[allow(dead_code)]
     pub ssh_auth_sock: Option<PathBuf>,
 }
 
@@ -647,7 +645,15 @@ async fn run_launch(
     )));
 
     let launch_dir = launches.join(&launch_id);
-    let prepared = prepare_box(&env, &grant, profile, args, &launch_dir, forwarder_address);
+    let prepared = prepare_box(
+        &env,
+        &grant,
+        profile,
+        args,
+        &launch_dir,
+        forwarder_address,
+        &mux,
+    );
     let PreparedBox {
         executor,
         request_path,
@@ -655,6 +661,7 @@ async fn run_launch(
         posture,
         cwd,
         program_executable,
+        _ssh_agent,
     } = match prepared {
         Ok(prepared) => prepared,
         Err(message) => {
@@ -928,10 +935,15 @@ struct PreparedBox {
     /// The program the box runs, as resolved: reported to the daemon, whose
     /// violation scan watches it.
     program_executable: PathBuf,
+    /// The box's ssh agent socket server, with git over ssh; it ends when
+    /// dropped.
+    _ssh_agent: Option<AbortOnDrop>,
 }
 
 /// Builds the launch in the distro: the steps a Linux daemon runs for a
-/// launch, in its order, without the ssh broker.
+/// launch, in its order. With ssh hosts in the grant, git over ssh is set up
+/// too (see [`start_distro_ssh`]), unless a check says it cannot work; then
+/// one line says why and the launch runs without it.
 #[cfg(target_os = "linux")]
 fn prepare_box(
     env: &HelperEnv,
@@ -940,6 +952,7 @@ fn prepare_box(
     args: Vec<String>,
     launch_dir: &Path,
     relay: std::net::SocketAddr,
+    mux: &std::sync::Arc<crate::channel::Mux>,
 ) -> Result<PreparedBox, String> {
     use super::engine::Engine;
     use super::plan::PathStyle;
@@ -988,45 +1001,76 @@ fn prepare_box(
         ),
     )
     .map_err(|error| format!("prepare launch: {error}"))?;
+    let exists = |path: &Path| host.exists(path);
+    let is_dir = |path: &Path| host.is_dir(path);
+    let plan = |ssh_enabled: bool| {
+        super::plan_program(
+            &super::LaunchInput {
+                style: PathStyle::Posix,
+                host_proxy: Some(relay),
+                launch_id: grant.launch_id.clone(),
+                executable: executable.clone(),
+                client_exe_dir: host.client_exe_dir(),
+                cwd: cwd.clone(),
+                args: args.clone(),
+                home: env.home.clone(),
+                state_dir: env.state_dir.clone(),
+                launch_dir: launch_dir.to_owned(),
+                git_dir: None,
+                program_files_claude: None,
+                egress: grant.egress,
+                relay_base_url: crate::llm_proxy::sessions::sandbox_base_url(box_relay),
+                pairing: grant.pairing.clone(),
+                base_env: host.base_env(),
+                ssh_enabled,
+                console: super::plan::ConsolePlan::Attach {
+                    client_pid: own_pid,
+                },
+                exists: &exists,
+                is_dir: &is_dir,
+            },
+            profile,
+            grant.model.as_deref(),
+        )
+    };
+    // Git over ssh: the grant names the hosts, and the box's ssh must find
+    // ssh in the distro and this binary as its connector inside a read-only
+    // grant of the box.
+    let mut ssh_setup = None;
+    let mut launch_plan = plan(!grant.ssh_hosts.is_empty());
+    if !grant.ssh_hosts.is_empty() {
+        let checked = ssh_setup_checked(
+            env,
+            grant,
+            &launch_plan.readonly,
+            &own_exe,
+            launch_dir,
+            relay,
+        );
+        match checked {
+            Ok(config) => ssh_setup = Some(config),
+            Err(line) => {
+                eprintln!("agentdesktop: {line}");
+                launch_plan = plan(false);
+            }
+        }
+    }
+    let ssh_hosts: &[String] = if ssh_setup.is_some() {
+        &grant.ssh_hosts
+    } else {
+        &[]
+    };
+    // Without the ssh setup, the gitconfig sends ssh remotes of allowed
+    // hosts to the relay's refusal.
     super::generate_gitconfig(
         launch_dir,
         &grant.pairing,
         box_relay,
         &grant.git_allow,
         &host.git_identity(),
-        &[],
+        ssh_hosts,
     )
     .map_err(prepare)?;
-    let exists = |path: &Path| host.exists(path);
-    let is_dir = |path: &Path| host.is_dir(path);
-    let mut launch_plan = super::plan_program(
-        &super::LaunchInput {
-            style: PathStyle::Posix,
-            host_proxy: Some(relay),
-            launch_id: grant.launch_id.clone(),
-            executable: executable.clone(),
-            client_exe_dir: host.client_exe_dir(),
-            cwd: cwd.clone(),
-            args,
-            home: env.home.clone(),
-            state_dir: env.state_dir.clone(),
-            launch_dir: launch_dir.to_owned(),
-            git_dir: None,
-            program_files_claude: None,
-            egress: grant.egress,
-            relay_base_url: crate::llm_proxy::sessions::sandbox_base_url(box_relay),
-            pairing: grant.pairing.clone(),
-            base_env: host.base_env(),
-            ssh_enabled: false,
-            console: super::plan::ConsolePlan::Attach {
-                client_pid: own_pid,
-            },
-            exists: &exists,
-            is_dir: &is_dir,
-        },
-        profile,
-        grant.model.as_deref(),
-    );
     // No granted path may lead to a Windows drive, a link to one included.
     for granted in launch_plan.readwrite.iter().chain(&launch_plan.readonly) {
         let real = std::fs::canonicalize(granted).unwrap_or_else(|_| granted.clone());
@@ -1037,6 +1081,12 @@ fn prepare_box(
             ));
         }
     }
+    let ssh_agent = match ssh_setup {
+        Some(ssh_config) => {
+            Some(start_distro_ssh(env, grant, launch_dir, &ssh_config, mux).map_err(prepare)?)
+        }
+        None => None,
+    };
     super::prepare_posix_placeholders(launch_dir, &mut launch_plan, &cwd, &host)
         .map_err(|error| format!("prepare launch: {error}"))?;
     let request = engine
@@ -1065,7 +1115,87 @@ fn prepare_box(
         posture,
         cwd,
         program_executable: executable,
+        _ssh_agent: ssh_agent,
     })
+}
+
+/// The `ssh_config` of the box when git over ssh can work for it, or the one
+/// line that says why not: `ssh` must be in the distro, this binary (the
+/// box's connector) inside a read-only grant of the plan, and every host a
+/// bare host name.
+#[cfg(target_os = "linux")]
+fn ssh_setup_checked(
+    env: &HelperEnv,
+    grant: &WslLaunchGrant,
+    readonly: &[PathBuf],
+    connector: &Path,
+    launch_dir: &Path,
+    forwarder: std::net::SocketAddr,
+) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_executable = |path: &Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    let path_dirs = drop_windows_path_dirs(&env.mountinfo, env.path_dirs.clone());
+    if let Some(line) =
+        super::wsl_ssh::ssh_setup_refusal(&path_dirs, &is_executable, connector, readonly)
+    {
+        return Err(line);
+    }
+    super::wsl_ssh::ssh_config_for_distro(launch_dir, &grant.ssh_hosts, connector, forwarder.port())
+        .map_err(|message| format!("git over ssh is not set up for this launch: {message}"))
+}
+
+/// Git over ssh for the box, before it starts: the private `ssh` directory
+/// with the agent socket (served until the returned guard is dropped), the
+/// `ssh_config` and the `known_hosts` (the grant's seeds, then the user's
+/// entries of the granted hosts). All of it goes with the launch directory.
+#[cfg(target_os = "linux")]
+fn start_distro_ssh(
+    env: &HelperEnv,
+    grant: &WslLaunchGrant,
+    launch_dir: &Path,
+    ssh_config: &str,
+    mux: &std::sync::Arc<crate::channel::Mux>,
+) -> anyhow::Result<AbortOnDrop> {
+    use anyhow::Context;
+
+    use super::ssh::{AgentPolicy, merged, unix};
+    let sockets = launch_dir.join(super::POSIX_SSH_SOCKET_DIR);
+    crate::secure_fs::ensure_private_dir(&sockets)?;
+    let listener = unix::bind_private(&sockets.join(super::POSIX_SSH_AGENT_SOCKET))?;
+    let config = launch_dir.join(super::SSH_CONFIG_FILE);
+    crate::secure_fs::atomic_write(&config, ssh_config.as_bytes(), 0o600)
+        .with_context(|| format!("write {}", config.display()))?;
+    let lines = super::wsl_ssh::known_hosts_lines(
+        &grant.ssh_known_hosts,
+        &grant.ssh_hosts,
+        &super::wsl_ssh::SshKeygenLookup { file: None },
+    );
+    let mut known = lines.join("\n");
+    if !known.is_empty() {
+        known.push('\n');
+    }
+    let known_hosts = launch_dir.join(super::KNOWN_HOSTS_FILE);
+    crate::secure_fs::atomic_write(&known_hosts, known.as_bytes(), 0o600)
+        .with_context(|| format!("write {}", known_hosts.display()))?;
+    // A grant with hosts and no keys allows no key of the distro's agent.
+    let keys = grant.ssh_keys.clone().unwrap_or_default();
+    let channel = std::sync::Arc::new(merged::HelperChannel::new(mux.clone()));
+    let context = std::sync::Arc::new(merged::BoxAgentContext {
+        policy: AgentPolicy::from_config_keys(&keys),
+        windows: std::sync::Arc::new(merged::ChannelAgentConnector::new(channel.clone())),
+        distro: merged::distro_agent(env.ssh_auth_sock.as_deref()),
+        liveness: channel.clone(),
+        reporter: channel,
+        launch_id: grant.launch_id.clone(),
+        // SAFETY: geteuid has no preconditions.
+        uid: unsafe { libc::geteuid() },
+    });
+    Ok(AbortOnDrop(tokio::spawn(merged::serve_box_agent(
+        listener, context,
+    ))))
 }
 
 #[cfg(test)]
