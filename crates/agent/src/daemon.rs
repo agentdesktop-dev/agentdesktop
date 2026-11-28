@@ -396,6 +396,21 @@ fn home_directory() -> anyhow::Result<PathBuf> {
         .context("--user requires HOME or USERPROFILE")
 }
 
+/// The log files when their directory can be made private. A user daemon
+/// whose log directory cannot be used logs to standard output instead, with
+/// the reason (returned to be logged once logging is up); a system daemon
+/// does not start without its files.
+fn usable_log_dir(
+    files: telemetry::LogFiles,
+    user: bool,
+) -> anyhow::Result<(Option<telemetry::LogFiles>, Option<String>)> {
+    match secure_fs::ensure_private_dir(&files.dir) {
+        Ok(()) => Ok((Some(files), None)),
+        Err(error) if user => Ok((None, Some(format!("{error:#}")))),
+        Err(error) => Err(error),
+    }
+}
+
 /// What decides where the daemon's own log goes.
 struct LogPlace {
     user: bool,
@@ -562,20 +577,27 @@ where
             dir: args.state_dir.join("logs"),
             max_file_bytes: logs_config.max_file_bytes(),
             max_total_bytes: logs_config.max_total_bytes(),
+            max_age: logs_config.max_age(),
         })
     };
     // Logs can carry hostnames, paths, and controller addresses. Create the
     // state and log directories owner-only before the logger can create them
     // with the process umask.
-    if let Some(files) = &log_files {
-        secure_fs::ensure_private_dir(&args.state_dir)?;
-        secure_fs::ensure_private_dir(&files.dir)?;
-    }
+    let (log_files, log_dir_error) = match log_files {
+        Some(files) => {
+            secure_fs::ensure_private_dir(&args.state_dir)?;
+            usable_log_dir(files, args.user)?
+        }
+        None => (None, None),
+    };
     let _log_flush = telemetry::setup_logging(
         if args.once { "warn" } else { "info" },
         false,
         log_files.as_ref(),
     )?;
+    if let Some(error) = log_dir_error {
+        tracing::error!(%error, "the log directory cannot be used; the daemon logs to standard output");
+    }
     let socket = args.socket.clone();
     // Bind the loopback proxy before the reconciler exists, so anything that
     // writes the proxy address into a managed file gets the bind result, never
@@ -1900,6 +1922,27 @@ fn effective_uid() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_user_daemon_whose_log_directory_is_a_link_logs_to_stdout_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("logs");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let files = || agentdesktop_core::telemetry::LogFiles {
+            dir: link.clone(),
+            max_file_bytes: 1,
+            max_total_bytes: 1,
+            max_age: std::time::Duration::from_secs(1),
+        };
+        let (files_used, error) = super::usable_log_dir(files(), true).unwrap();
+        assert!(files_used.is_none());
+        assert!(error.unwrap().contains("is a link"));
+        // The system daemon does not start without its files.
+        assert!(super::usable_log_dir(files(), false).is_err());
+    }
+
     #[test]
     fn which_daemon_writes_its_own_log_files_on_each_system() {
         let place = |user, once, windows, terminal, keep, asked| super::LogPlace {

@@ -921,14 +921,25 @@
           "description": "Linux and macOS user daemon: write log files instead of standard\noutput. Defaults to false (standard output, as a terminal, the\njournal or a supervisor's file takes it). Windows and the system\ndaemon write files regardless.",
           "type": "boolean"
         },
-        "maxFileMiB": {
-          "description": "Size at which a new log file is started, in MiB. Defaults to 20.",
+        "maxAgeDays": {
+          "description": "Days a log file is kept after its last line, 1 to 3650; older files\nare removed when a file starts and when the daemon starts. Defaults\nto 14.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
-          "minimum": 0
+          "maximum": 3650,
+          "minimum": 1
+        },
+        "maxFileMiB": {
+          "description": "Size at which a new log file is started, in MiB, 1 to 1048576.\nDefaults to 20.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "maximum": 1048576,
+          "minimum": 1
         },
         "maxTotalMiB": {
           "description": "Size of all log files together, in MiB; the oldest files are removed\nto stay under it. Defaults to 200. At least `maxFileMiB`.",
@@ -937,7 +948,8 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0
+          "maximum": 1073741824,
+          "minimum": 1
         }
       },
       "additionalProperties": false

@@ -163,12 +163,14 @@ pub struct LogFilesConfig {
     /// daemon write files regardless.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files: bool,
-    /// Size at which a new log file is started, in MiB. Defaults to 20.
+    /// Size at which a new log file is started, in MiB, 1 to 1048576.
+    /// Defaults to 20.
     #[serde(
         default,
         rename = "maxFileMiB",
         skip_serializing_if = "Option::is_none"
     )]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 1048576)))]
     pub max_file_mib: Option<u64>,
     /// Size of all log files together, in MiB; the oldest files are removed
     /// to stay under it. Defaults to 200. At least `maxFileMiB`.
@@ -177,7 +179,14 @@ pub struct LogFilesConfig {
         rename = "maxTotalMiB",
         skip_serializing_if = "Option::is_none"
     )]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 1073741824)))]
     pub max_total_mib: Option<u64>,
+    /// Days a log file is kept after its last line, 1 to 3650; older files
+    /// are removed when a file starts and when the daemon starts. Defaults
+    /// to 14.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 3650)))]
+    pub max_age_days: Option<u64>,
 }
 
 impl LogFilesConfig {
@@ -198,6 +207,14 @@ impl LogFilesConfig {
     /// The size of all files, in bytes.
     pub fn max_total_bytes(&self) -> u64 {
         self.max_total_mib.unwrap_or(Self::DEFAULT_TOTAL_MIB) * 1024 * 1024
+    }
+
+    /// Keep files this many days after their last line, by default.
+    pub const DEFAULT_AGE_DAYS: u64 = 14;
+
+    /// How long a file is kept after its last line.
+    pub fn max_age(&self) -> Duration {
+        Duration::from_secs(self.max_age_days.unwrap_or(Self::DEFAULT_AGE_DAYS) * 86_400)
     }
 }
 
@@ -2614,6 +2631,12 @@ fn parse_local_daemon(contents: &str) -> anyhow::Result<DaemonConfig> {
                 "daemon.logs.maxTotalMiB must be at least daemon.logs.maxFileMiB and at most 1073741824"
             );
         }
+        if logs
+            .max_age_days
+            .is_some_and(|days| !(1..=3650).contains(&days))
+        {
+            anyhow::bail!("daemon.logs.maxAgeDays must be from 1 to 3650");
+        }
     }
     if let Some(usage) = config
         .daemon
@@ -3281,12 +3304,20 @@ programs: { claudeCode: { useLlmGateway: false } }
         .unwrap();
         let logs = set.daemon.unwrap().logs;
         assert!(logs.files);
+        assert_eq!(logs.max_age(), std::time::Duration::from_secs(14 * 86_400));
+        let aged = super::parse_local_daemon("daemon:\n  logs:\n    maxAgeDays: 30\n").unwrap();
+        assert_eq!(
+            aged.daemon.unwrap().logs.max_age(),
+            std::time::Duration::from_secs(30 * 86_400)
+        );
         assert_eq!(logs.max_file_bytes(), 5 * 1024 * 1024);
         assert_eq!(logs.max_total_bytes(), 50 * 1024 * 1024);
         for bad in [
             "daemon:\n  logs:\n    maxFileMiB: 0\n",
             "daemon:\n  logs:\n    maxFileMiB: 30\n    maxTotalMiB: 20\n",
             "daemon:\n  logs:\n    maxSize: 3\n",
+            "daemon:\n  logs:\n    maxAgeDays: 0\n",
+            "daemon:\n  logs:\n    maxAgeDays: 3651\n",
         ] {
             let error = super::parse_local_daemon(bad).expect_err(bad);
             let error = format!("{error:#}");

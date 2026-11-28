@@ -1551,12 +1551,32 @@ Standard output that a supervisor captures is bounded only by that
 supervisor: the journal by its own limits, a launchd or nohup file not at
 all. The files below are bounded.
 
-The directory is owner-only. Files are named `daemon.<YYYY-MM-DD>.<NNN>.log`
-(the day in UTC). A new file starts each day and when the current one reaches
-20 MiB. When all files together would pass 200 MiB, the oldest files are
-removed first, and the new file begins with a line that says how many files
-were removed and when their last lines were written, so the gap is visible.
-Both sizes can be set:
+The directory is owner-only, and so are the files: on Linux and macOS each
+file is created with mode 0600; on Windows the files take the directory's
+owner-only access list (SYSTEM, Administrators and the owner), which they
+inherit. The directory must be a plain directory: a symbolic link, a
+junction or a mount point in its place is refused with a message that says
+so. The system daemon then does not start; a user daemon logs to standard
+output instead and says, in one error line, that the log directory cannot be
+used.
+
+Files are named `daemon.<YYYY-MM-DD>.<NNN>.log` (the day in UTC). A new file
+starts each day and when the current one reaches 20 MiB. A daemon that
+starts again on the same day goes on in the newest file of the day while it
+is under the size. Old files are removed when a file starts (at rotation
+and at the start of the daemon), and the new file begins with a line that
+says how many were removed and why, so the gap is visible:
+
+- files older than 14 days (by the time they were last written);
+- the oldest files beyond 1000;
+- the oldest files while all files together would pass 200 MiB (the line
+  also says when their last lines were written);
+- empty files other than the current one, without a line.
+
+When a file cannot be removed and the files stay over the size cap, the
+new file says so once, with the size. The notes are written in the format of
+the log, so with JSON logs they are JSON lines too. The size of a file, the
+size of all files and the age can be set:
 
 ```yaml
 daemon:
@@ -1564,6 +1584,7 @@ daemon:
     files: true        # Linux and macOS user daemon only
     maxFileMiB: 20
     maxTotalMiB: 200
+    maxAgeDays: 14     # 1 to 3650
 ```
 
 The size cap removes old lines, audit lines included. Under a flood of
@@ -1574,8 +1595,9 @@ files as they are written).
 Writing never holds the daemon up: lines go through a bounded queue to a
 writer thread, and a line that does not fit is dropped. A failed write (a
 full disk, a log directory that went away) drops the line and counts it; the
-writer tries again after a second, and the next file begins with the number
-of lines lost and why. A full disk therefore costs lines, not the daemon.
+writer tries again after a second, in the same file, and writes the number
+of lines lost and why before its next line. A line cut short by the failure
+is ended first, so the note starts a line of its own. A full disk therefore costs lines, not the daemon.
 On Windows the files can be opened for reading while the daemon writes; a
 file that a reader holds open without allowing removal is skipped by the
 size cap until it can be removed, and the next file that can be removed goes
