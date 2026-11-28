@@ -928,3 +928,5 @@ async fn a_report_after_ended_is_answered_with_an_error_before_the_goaway() {
     );
     assert_eq!(s.end.await.unwrap(), ChannelEnd::Ended);
 }
+
+mod agent_use;

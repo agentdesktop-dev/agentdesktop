@@ -439,6 +439,19 @@ pub struct WslLaunchGrant {
     /// `lxc-exec` inside the distro.
     pub executor: String,
     pub program: String,
+    /// The ssh hosts the box may reach, a snapshot of `git.ssh.hosts` taken
+    /// at the grant; the position of a host is its leg number. Absent
+    /// without hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_hosts: Vec<String>,
+    /// `git.ssh.keys` as configured (`*` and the empty list included): the
+    /// fingerprints of the keys the box may sign with. Public data. Present
+    /// exactly when `ssh_hosts` is not empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_keys: Option<Vec<String>>,
+    /// `known_hosts` lines the daemon seeds for the ssh hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_known_hosts: Vec<String>,
 }
 
 // The pairing never reaches a log or error through `{:?}`.
@@ -457,6 +470,9 @@ impl std::fmt::Debug for WslLaunchGrant {
             .field("managed_only", &self.managed_only)
             .field("executor", &self.executor)
             .field("program", &self.program)
+            .field("ssh_hosts", &self.ssh_hosts)
+            .field("ssh_keys", &self.ssh_keys)
+            .field("ssh_known_hosts", &self.ssh_known_hosts)
             .finish()
     }
 }
@@ -1339,6 +1355,9 @@ mod tests {
             managed_only: true,
             executor: "/opt/mxc/lxc-exec".into(),
             program: "claude-code".into(),
+            ssh_hosts: Vec::new(),
+            ssh_keys: None,
+            ssh_known_hosts: Vec::new(),
         }
     }
 
@@ -1422,6 +1441,120 @@ mod tests {
         assert!(json.get("model").is_none(), "{json}");
         assert!(json.get("linuxExecutable").is_none(), "{json}");
         assert!(json.get("managedOnly").is_none(), "{json}");
+    }
+
+    fn ssh_grant() -> super::WslLaunchGrant {
+        super::WslLaunchGrant {
+            ssh_hosts: vec!["git.example.com".into(), "code.example.org".into()],
+            ssh_keys: Some(vec!["SHA256:first".into(), "SHA256:second".into()]),
+            ssh_known_hosts: vec![
+                "git.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"
+                    .into(),
+            ],
+            ..grant()
+        }
+    }
+
+    #[test]
+    fn a_grant_with_ssh_hosts_carries_hosts_keys_and_seeds_in_order_as_camel_case() {
+        let json = serde_json::to_value(ssh_grant()).unwrap();
+        assert_eq!(
+            json["sshHosts"],
+            serde_json::json!(["git.example.com", "code.example.org"])
+        );
+        assert_eq!(
+            json["sshKeys"],
+            serde_json::json!(["SHA256:first", "SHA256:second"])
+        );
+        assert_eq!(json["sshKnownHosts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            serde_json::from_value::<super::WslLaunchGrant>(json).unwrap(),
+            ssh_grant()
+        );
+    }
+
+    #[test]
+    fn grant_keys_are_carried_as_configured_for_the_wildcard_and_for_the_empty_list() {
+        for keys in [vec!["*".to_owned()], Vec::new()] {
+            let grant = super::WslLaunchGrant {
+                ssh_keys: Some(keys.clone()),
+                ..ssh_grant()
+            };
+            let json = serde_json::to_value(&grant).unwrap();
+            assert_eq!(json["sshKeys"], serde_json::json!(keys), "{json}");
+            let back: super::WslLaunchGrant = serde_json::from_value(json).unwrap();
+            assert_eq!(back.ssh_keys, Some(keys), "an empty list stays a list");
+        }
+    }
+
+    #[test]
+    fn a_grant_without_ssh_hosts_has_none_of_the_ssh_fields() {
+        let json = serde_json::to_value(grant()).unwrap();
+        for field in ["sshHosts", "sshKeys", "sshKnownHosts"] {
+            assert!(json.get(field).is_none(), "{field} in {json}");
+        }
+    }
+
+    #[test]
+    fn a_grant_from_a_daemon_without_the_ssh_fields_means_no_ssh_setup() {
+        let mut json = serde_json::to_value(grant()).unwrap();
+        json.as_object_mut().unwrap().remove("relay");
+        let parsed: super::WslLaunchGrant = serde_json::from_value(json).unwrap();
+        assert!(parsed.ssh_hosts.is_empty());
+        assert_eq!(parsed.ssh_keys, None);
+        assert!(parsed.ssh_known_hosts.is_empty());
+    }
+
+    #[test]
+    fn a_grant_has_no_field_that_could_hold_private_key_material() {
+        fn names(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (name, inner) in map {
+                        out.push(name.clone());
+                        names(inner, out);
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|item| names(item, out)),
+                _ => {}
+            }
+        }
+        let json = serde_json::to_value(ssh_grant()).unwrap();
+        let mut found = Vec::new();
+        names(&json, &mut found);
+        found.sort();
+        let mut expected: Vec<String> = [
+            "launchId",
+            "sessionId",
+            "pairing",
+            "relay",
+            "egress",
+            "gitAllow",
+            "model",
+            "linuxExecutable",
+            "managedOnly",
+            "executor",
+            "program",
+            "sshHosts",
+            "sshKeys",
+            "sshKnownHosts",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        expected.sort();
+        assert_eq!(found, expected);
+        let text = json.to_string();
+        assert!(!text.contains("PRIVATE KEY"), "{text}");
+        // Keys are fingerprints; the seeds are public host key lines.
+        assert!(
+            json["sshKeys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|key| key.as_str().unwrap().starts_with("SHA256:")),
+            "{text}"
+        );
     }
 
     #[test]

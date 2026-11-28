@@ -1033,6 +1033,7 @@ where
                     daemon_sid: daemon_sid.clone(),
                 }),
                 launch_paths: wsl_launch_paths.clone(),
+                windows_agent: Arc::new(launch::ssh::pipe::OpensshAgentUpstream),
             }),
     };
     // Kept to tell the WSL launches' channels when the daemon stops.

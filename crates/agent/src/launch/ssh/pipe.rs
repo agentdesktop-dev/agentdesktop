@@ -8,10 +8,10 @@
 //! SID — never a capability SID, never `ALL APPLICATION PACKAGES`.
 
 #[cfg(windows)]
-pub(crate) use windows_impl::start_agent_pipe_server;
+pub(crate) use windows_impl::{OpensshAgentUpstream, start_agent_pipe_server};
 
 #[cfg(not(windows))]
-pub(crate) use stub_impl::start_agent_pipe_server;
+pub(crate) use stub_impl::{OpensshAgentUpstream, start_agent_pipe_server};
 
 /// Windows OpenSSH agent pipe name.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -42,7 +42,7 @@ mod windows_impl {
     /// user's Windows OpenSSH agent per request — stateless; LOCK/UNLOCK are
     /// refused by the broker anyway. `round_trip` carries complete frames
     /// both ways (addendum G3).
-    struct OpensshAgentUpstream;
+    pub(crate) struct OpensshAgentUpstream;
 
     #[async_trait::async_trait]
     impl AgentUpstream for OpensshAgentUpstream {
@@ -266,8 +266,18 @@ mod windows_impl {
 mod stub_impl {
     use anyhow::{Result, bail};
 
-    use super::super::{AgentPolicy, SessionClock};
+    use super::super::{AgentPolicy, AgentUpstream, SessionClock};
     use crate::llm_proxy::sessions::SessionRegistry;
+
+    /// There is no Windows OpenSSH agent off Windows: every request fails.
+    pub(crate) struct OpensshAgentUpstream;
+
+    #[async_trait::async_trait]
+    impl AgentUpstream for OpensshAgentUpstream {
+        async fn round_trip(&self, _request: &[u8]) -> Result<Vec<u8>> {
+            bail!("the Windows OpenSSH agent is only available on Windows")
+        }
+    }
 
     /// Typed-error stub: there is no agent pipe transport off Windows, and a
     /// launch with ssh hosts configured must fail closed (AC 3).

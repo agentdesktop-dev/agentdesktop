@@ -415,6 +415,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_relay_connector_takes_a_loopback_listener_or_exactly_the_boxs_gateway_address() {
+        let leg = "ssh-leg-0.agentdesktop.invalid:22";
+        for listener in [
+            "127.0.0.1:51834",
+            "127.1.2.3:51834",
+            "[::1]:51834",
+            "10.0.2.2:51834",
+        ] {
+            assert_eq!(
+                relay_invocation(&argv(&["agentdesktop", "--box-ssh-relay", listener, leg])),
+                Some((listener.parse().unwrap(), leg.to_owned())),
+                "{listener}"
+            );
+        }
+        for listener in [
+            "10.0.2.3:51834",
+            "10.0.2.20:51834",
+            "10.0.2.1:51834",
+            "10.0.0.1:51834",
+            "10.0.2.2",
+            "10.0.2.2:0x1000",
+            "10.0.2.2:99999",
+            "10.0.2.02:51834",
+            "010.0.2.2:51834",
+            "localhost:51834",
+            "10.0.2.2.example.com:51834",
+            "[::ffff:10.0.2.3]:51834",
+            "[::ffff:10.0.0.1]:51834",
+            "[::]:51834",
+            "[fe80::1]:51834",
+            "[fe80::1%eth0]:51834",
+            "0.0.0.0:51834",
+            "192.168.1.1:51834",
+            "",
+        ] {
+            assert_eq!(
+                relay_invocation(&argv(&["agentdesktop", "--box-ssh-relay", listener, leg])),
+                None,
+                "{listener:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_relay_connector_refuses_a_leg_with_whitespace_or_control_characters_for_the_boxs_gateway_too()
+     {
+        for leg in ["a b", "a\tb", "a\nb", "a\r\nHost: x", "a\0b", ""] {
+            assert_eq!(
+                relay_invocation(&argv(&[
+                    "agentdesktop",
+                    "--box-ssh-relay",
+                    "10.0.2.2:51834",
+                    leg
+                ])),
+                None,
+                "{leg:?}"
+            );
+        }
+    }
+
     /// A one-shot listener that answers the first request with `answer` and
     /// returns what it read.
     fn answering_listener(

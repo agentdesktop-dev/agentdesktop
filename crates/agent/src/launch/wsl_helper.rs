@@ -116,6 +116,11 @@ pub(crate) struct HelperEnv {
     /// The effective uid. A launch as root is refused: in NAT mode a
     /// connection from Windows has a socket of uid 0.
     pub euid: u32,
+    /// `SSH_AUTH_SOCK` of the shell that started the launch: the distro's ssh
+    /// agent, whose keys the box may use under the grant's key policy.
+    // Stub: read once the ssh setup is built.
+    #[allow(dead_code)]
+    pub ssh_auth_sock: Option<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -156,6 +161,9 @@ impl HelperEnv {
             launcher: None,
             // SAFETY: geteuid has no preconditions.
             euid: unsafe { libc::geteuid() },
+            ssh_auth_sock: std::env::var_os("SSH_AUTH_SOCK")
+                .filter(|socket| !socket.is_empty())
+                .map(PathBuf::from),
         })
     }
 }
@@ -1346,6 +1354,7 @@ mod run_tests {
                 launcher_executable: None,
                 launcher: None,
                 euid: 1000,
+                ssh_auth_sock: None,
             }
         }
 
@@ -2271,6 +2280,8 @@ mod run_tests {
         assert_eq!(none["ended"]["integrityDrift"], false);
         assert_eq!(none["ended"]["driftPathsTotal"], 0);
     }
+
+    mod ssh_tests;
 }
 
 #[cfg(all(test, target_os = "linux"))]

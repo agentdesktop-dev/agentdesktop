@@ -267,6 +267,9 @@ fn grant(channel: Option<u32>, relay: Option<&str>) -> WslLaunchGrant {
         managed_only: false,
         executor: "/opt/mxc/lxc-exec".into(),
         program: "claude-code".into(),
+        ssh_hosts: Vec::new(),
+        ssh_keys: None,
+        ssh_known_hosts: Vec::new(),
     }
 }
 

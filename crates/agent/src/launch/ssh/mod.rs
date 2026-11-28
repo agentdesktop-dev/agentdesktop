@@ -25,7 +25,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::llm_proxy::REVOCATION_POLL;
 use crate::llm_proxy::sessions::SessionRegistry;
 
+pub(crate) mod agent_streams;
+#[cfg(test)]
+mod agent_streams_tests;
+#[cfg(target_os = "linux")]
+pub(crate) mod merged;
+#[cfg(all(test, target_os = "linux"))]
+mod merged_tests;
 pub mod pipe;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(unix)]
 pub(crate) mod unix;
 
@@ -105,6 +114,38 @@ impl AgentPolicy {
 #[async_trait]
 pub(crate) trait AgentUpstream: Send + Sync {
     async fn round_trip(&self, request: &[u8]) -> Result<Vec<u8>>;
+}
+
+/// Whether the owner of a brokered connection still stands behind it: for
+/// the daemon, a live session; for the helper in a WSL distro, a channel that
+/// is open and has seen no `GOAWAY`. A connection whose owner is gone answers
+/// nothing and closes.
+#[allow(dead_code)] // Used once the stubs of the WSL agent path are filled in.
+pub(crate) trait Liveness: Send + Sync {
+    fn live(&self) -> bool;
+}
+
+/// A session of the registry as the owner of a connection.
+#[allow(dead_code)] // Used once the stubs of the WSL agent path are filled in.
+pub(crate) struct SessionLiveness {
+    sessions: SessionRegistry,
+    session_id: String,
+}
+
+#[allow(dead_code)] // As above.
+impl SessionLiveness {
+    pub(crate) fn new(sessions: SessionRegistry, session_id: String) -> Self {
+        Self {
+            sessions,
+            session_id,
+        }
+    }
+}
+
+impl Liveness for SessionLiveness {
+    fn live(&self) -> bool {
+        self.sessions.live(&self.session_id, now_unix())
+    }
 }
 
 /// `SSH_AGENT_FAILURE` as one complete frame.
@@ -527,6 +568,26 @@ where
             }
         }
     }
+}
+
+/// [`broker_connection`] with the owner's liveness behind a trait instead of
+/// a session registry: the same framing, the same op policy, the same key
+/// filter, the same per-request check and teardown within one
+/// [`REVOCATION_POLL`] of the owner going away, the same log line per
+/// request (`session_id` names the owner in it). Stub: not implemented yet.
+#[allow(dead_code, clippy::too_many_arguments)] // Stub of the WSL agent path.
+pub(crate) async fn broker_connection_live<C>(
+    _client: C,
+    _upstream: &dyn AgentUpstream,
+    _policy: &AgentPolicy,
+    _liveness: &dyn Liveness,
+    _session_id: &str,
+    _launch_id: &str,
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    todo!("broker_connection over a Liveness")
 }
 
 /// What a budget counts against its limit.

@@ -2375,6 +2375,8 @@ pub(super) struct FakeWsl {
     pub(super) channels: Mutex<Vec<crate::launch::wsl_channel::ChannelLaunch>>,
     /// The executables the daemon recorded for the launches it granted.
     pub(super) launch_paths: crate::launch::wsl_scan::WslLaunchPaths,
+    /// The user's Windows OpenSSH agent.
+    pub(super) agent: Arc<crate::launch::ssh::test_support::FakeAgent>,
 }
 
 impl FakeWsl {
@@ -2387,6 +2389,7 @@ impl FakeWsl {
             opened: Mutex::new(Vec::new()),
             channels: Mutex::new(Vec::new()),
             launch_paths: crate::launch::wsl_scan::WslLaunchPaths::default(),
+            agent: crate::launch::ssh::test_support::FakeAgent::new("windows", &[]),
         }
     }
 
@@ -2726,6 +2729,7 @@ impl Harness {
                 launches: Arc::default(),
                 channels: fake.clone(),
                 launch_paths: fake.launch_paths.clone(),
+                windows_agent: fake.agent.clone(),
             }),
         };
 

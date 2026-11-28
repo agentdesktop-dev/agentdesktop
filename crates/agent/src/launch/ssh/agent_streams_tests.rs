@@ -1,0 +1,392 @@
+//! The daemon's end of the ssh agent streams of a WSL launch, driven over a
+//! served channel by a helper written by hand: the key policy of the
+//! configuration whatever the helper asks, the budget of eight streams, the
+//! end of the streams with the session, and the log lines.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use agentdesktop_core::model::{WslLaunchEnded, WslLaunchStarted};
+
+use super::agent_streams::*;
+use super::test_support::*;
+use super::*;
+use crate::channel::wire::{self, LAUNCH, Raw};
+use crate::channel::{Stream, StreamKind};
+use crate::launch::wsl_channel::{ChannelEnd, ChannelHost, StreamServer, serve_channel};
+use crate::llm_proxy::REVOCATION_POLL;
+
+const SECOND: Duration = Duration::from_secs(1);
+const SESSION: &str = "fedcba9876543210";
+const AGENT: u8 = 2;
+const RELAY: u8 = 1;
+
+struct Flag(Arc<AtomicBool>);
+
+impl Liveness for Flag {
+    fn live(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct Host(Arc<AtomicBool>);
+
+impl ChannelHost for Host {
+    fn started(&self, _: WslLaunchStarted) {}
+    fn ended(&self, _: WslLaunchEnded) {}
+    fn session_live(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn lost(&self) {}
+}
+
+/// Stands in for the relay entry: counts its streams and holds them.
+#[derive(Default)]
+struct RelayStub(AtomicUsize);
+
+impl StreamServer for RelayStub {
+    fn serve(&self, _kind: StreamKind, stream: Stream) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let _held = stream;
+            std::future::pending::<()>().await;
+        });
+    }
+}
+
+struct Rig {
+    raw: Raw,
+    windows: Arc<FakeAgent>,
+    live: Arc<AtomicBool>,
+    relay: Arc<RelayStub>,
+    end: tokio::task::JoinHandle<ChannelEnd>,
+    // Keeps the daemon from stopping.
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+/// A served channel whose agent streams go to a Windows agent holding
+/// `windows`, under `keys`; without `hosts` the launch has no ssh setup.
+async fn rig(keys: &[&str], windows: &[(Vec<u8>, &str)], hosts: bool) -> Rig {
+    let windows = FakeAgent::new("windows", windows);
+    let live = Arc::new(AtomicBool::new(true));
+    let relay = Arc::new(RelayStub::default());
+    let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+    let agent = hosts.then(|| {
+        Arc::new(AgentStreams::new(
+            &keys,
+            windows.clone(),
+            Arc::new(Flag(live.clone())),
+            SESSION.to_owned(),
+            LAUNCH.to_owned(),
+        ))
+    });
+    let streams = Arc::new(SshChannelStreams::new(relay.clone(), agent));
+    let (ours, theirs) = tokio::io::duplex(1 << 20);
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    let end = tokio::spawn(serve_channel(
+        ours,
+        LAUNCH,
+        Arc::new(Host(live.clone())),
+        streams,
+        stopping,
+    ));
+    let mut raw = Raw { io: theirs };
+    raw.send(&wire::hello_helper()).await;
+    let hello = raw.frame(5 * SECOND).await.expect("the daemon's HELLO");
+    assert_eq!(hello.frame_type, 0);
+    Rig {
+        raw,
+        windows,
+        live,
+        relay,
+        end,
+        _stop: stop,
+    }
+}
+
+/// What came back on a stream.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Data(Vec<u8>),
+    /// Reset or ended, with the frame type.
+    Gone(u8),
+    Silent,
+}
+
+impl Rig {
+    async fn open(&mut self, id: u32) {
+        self.raw.send(&wire::open(id, AGENT)).await;
+    }
+
+    async fn send(&mut self, id: u32, request: &[u8]) {
+        self.raw.send(&wire::data(id, request)).await;
+    }
+
+    /// The next thing the daemon says on stream `id`.
+    async fn answer(&mut self, id: u32) -> Answer {
+        let seen = self
+            .raw
+            .until(5 * SECOND, |got| {
+                got.stream == id && matches!(got.frame_type, 2 | 4 | 5)
+            })
+            .await;
+        match seen.and_then(|mut frames| frames.pop()) {
+            Some(got) if got.frame_type == 2 => Answer::Data(got.payload),
+            Some(got) => Answer::Gone(got.frame_type),
+            None => Answer::Silent,
+        }
+    }
+
+    /// One request and its answer on a new stream.
+    async fn ask(&mut self, id: u32, request: &[u8]) -> Answer {
+        self.open(id).await;
+        self.send(id, request).await;
+        self.answer(id).await
+    }
+}
+
+fn keys_of(answer: &Answer) -> Vec<Vec<u8>> {
+    let Answer::Data(reply) = answer else {
+        panic!("no answer: {answer:?}");
+    };
+    parse_identities(reply)
+        .unwrap_or_else(|| panic!("not a clean list: {reply:?}"))
+        .into_iter()
+        .map(|(blob, _)| blob)
+        .collect()
+}
+
+// --- The key policy of the configuration, whatever the helper asks
+
+#[tokio::test(start_paused = true)]
+async fn the_list_on_an_agent_stream_holds_only_the_keys_the_configuration_allows() {
+    let allowed = fingerprint(&key(2));
+    let mut r = rig(
+        &[allowed.as_str()],
+        &[(key(1), "a"), (key(2), "b"), (key(3), "c")],
+        true,
+    )
+    .await;
+    let answer = r.ask(1, &list_request()).await;
+    assert_eq!(keys_of(&answer), vec![key(2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn under_the_wildcard_the_whole_windows_list_passes() {
+    let mut r = rig(&["*"], &[(key(1), "a"), (key(2), "b")], true).await;
+    let answer = r.ask(1, &list_request()).await;
+    assert_eq!(keys_of(&answer), vec![key(1), key(2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_no_configured_keys_the_list_is_empty_and_no_sign_reaches_the_windows_agent() {
+    let mut r = rig(&[], &[(key(1), "a")], true).await;
+    let answer = r.ask(1, &list_request()).await;
+    assert!(keys_of(&answer).is_empty());
+    r.send(1, &sign_request(&key(1))).await;
+    assert_eq!(r.answer(1).await, Answer::Data(FAILURE.to_vec()));
+    assert!(r.windows.signed().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_for_a_key_outside_the_configuration_is_refused_and_never_reaches_the_windows_agent()
+{
+    let allowed = fingerprint(&key(2));
+    let mut r = rig(&[allowed.as_str()], &[(key(1), "a"), (key(2), "b")], true).await;
+    let answer = r.ask(1, &sign_request(&key(1))).await;
+    assert_eq!(answer, Answer::Data(FAILURE.to_vec()));
+    assert!(r.windows.signed().is_empty());
+    // The key it does allow is signed.
+    r.send(1, &sign_request(&key(2))).await;
+    let Answer::Data(reply) = r.answer(1).await else {
+        panic!("no answer");
+    };
+    assert_eq!(signature_tag(&reply).as_deref(), Some(&b"windows"[..]));
+    assert_eq!(r.windows.signed(), vec![key(2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn add_remove_lock_unlock_and_extension_requests_are_refused_and_never_reach_the_windows_agent()
+ {
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.open(1).await;
+    for op in [
+        SSH_AGENTC_ADD_IDENTITY,
+        SSH_AGENTC_REMOVE_IDENTITY,
+        SSH_AGENTC_REMOVE_ALL_IDENTITIES,
+        SSH_AGENTC_LOCK,
+        SSH_AGENTC_UNLOCK,
+        SSH_AGENTC_EXTENSION,
+        SSH_AGENTC_ADD_ID_CONSTRAINED,
+    ] {
+        r.send(1, &frame(&[op, 0, 0, 0, 0])).await;
+        assert_eq!(r.answer(1).await, Answer::Data(FAILURE.to_vec()), "op {op}");
+    }
+    assert_eq!(r.windows.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_from_the_helper_that_is_too_long_or_empty_ends_the_stream_and_reaches_no_agent() {
+    for (name, bytes) in [
+        (
+            "too long",
+            ((MAX_AGENT_MESSAGE + 1) as u32).to_be_bytes().to_vec(),
+        ),
+        ("empty", vec![0, 0, 0, 0]),
+    ] {
+        let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+        // The stream is served until the broken frame comes.
+        let served = r.ask(1, &list_request()).await;
+        assert_eq!(keys_of(&served), vec![key(1)], "{name}");
+        r.send(1, &bytes).await;
+        let answer = r.answer(1).await;
+        assert!(matches!(answer, Answer::Gone(_)), "{name}: {answer:?}");
+        assert_eq!(
+            r.windows.calls(),
+            1,
+            "{name}: only the list reached the agent"
+        );
+    }
+}
+
+// --- The budget
+
+#[tokio::test(start_paused = true)]
+async fn the_ninth_concurrent_agent_stream_is_refused_and_a_closed_one_frees_its_place() {
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    for n in 0..AGENT_STREAMS_PER_LAUNCH as u32 {
+        let answer = r.ask(1 + 2 * n, &list_request()).await;
+        assert_eq!(keys_of(&answer), vec![key(1)], "stream {n}");
+    }
+    let ninth = 1 + 2 * AGENT_STREAMS_PER_LAUNCH as u32;
+    let answer = r.ask(ninth, &list_request()).await;
+    assert!(matches!(answer, Answer::Gone(_)), "{answer:?}");
+    let asked = r.windows.calls();
+    assert_eq!(
+        asked, AGENT_STREAMS_PER_LAUNCH,
+        "the refused stream asked nothing"
+    );
+
+    // The first stream's helper ends its side: the place is free again.
+    r.raw.send(&wire::fin(1)).await;
+    let gone = r.answer(1).await;
+    assert!(matches!(gone, Answer::Gone(_)), "{gone:?}");
+    let answer = r.ask(ninth + 2, &list_request()).await;
+    assert_eq!(keys_of(&answer), vec![key(1)]);
+}
+
+#[test]
+fn a_launch_has_eight_agent_streams() {
+    assert_eq!(AGENT_STREAMS_PER_LAUNCH, 8);
+}
+
+// --- The end of the launch
+
+#[tokio::test(start_paused = true)]
+async fn a_revoked_session_resets_open_agent_streams_within_a_poll_and_a_second() {
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    let answer = r.ask(1, &list_request()).await;
+    assert_eq!(keys_of(&answer), vec![key(1)]);
+    r.live.store(false, Ordering::SeqCst);
+    let revoked_at = tokio::time::Instant::now();
+    let frames = r
+        .raw
+        .until(5 * SECOND, |got| got.frame_type == 8)
+        .await
+        .expect("no GOAWAY");
+    assert!(
+        revoked_at.elapsed() <= REVOCATION_POLL + SECOND,
+        "{:?}",
+        revoked_at.elapsed()
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|got| got.frame_type == 5 && got.stream == 1 && got.payload == [3]),
+        "{frames:?}"
+    );
+    assert_eq!(r.end.await.unwrap(), ChannelEnd::Revoked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_flight_when_the_session_is_revoked_gets_no_answer() {
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.windows.set(Behavior::Hang);
+    r.open(1).await;
+    r.send(1, &sign_request(&key(1))).await;
+    // Let the request reach the agent.
+    for _ in 0..50 {
+        if r.windows.calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.windows.calls(), 1, "the sign never reached the agent");
+    r.live.store(false, Ordering::SeqCst);
+    let frames = r
+        .raw
+        .until(5 * SECOND, |got| got.frame_type == 8)
+        .await
+        .expect("no GOAWAY");
+    assert!(
+        frames
+            .iter()
+            .all(|got| !(got.frame_type == 2 && got.stream == 1)),
+        "an answer left after the revoke: {frames:?}"
+    );
+    assert_eq!(r.windows.calls(), 1);
+}
+
+// --- Launches without ssh, and the relay
+
+#[tokio::test(start_paused = true)]
+async fn a_launch_without_ssh_hosts_refuses_every_agent_stream() {
+    let mut r = rig(&["*"], &[(key(1), "a")], false).await;
+    let answer = r.ask(1, &list_request()).await;
+    assert!(matches!(answer, Answer::Gone(_)), "{answer:?}");
+    assert_eq!(r.windows.calls(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_streams_still_go_to_the_relay_and_never_to_the_agent() {
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.raw.send(&wire::open(1, RELAY)).await;
+    r.raw.send(&wire::data(1, b"GET / HTTP/1.1\r\n\r\n")).await;
+    for _ in 0..50 {
+        if r.relay.0.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.relay.0.load(Ordering::SeqCst), 1);
+    assert_eq!(r.windows.calls(), 0);
+}
+
+// --- What the log says
+
+#[tokio::test(start_paused = true)]
+async fn a_windows_sign_is_logged_with_the_session_in_the_shape_of_a_native_one() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    let answer = r.ask(1, &sign_request(&key(1))).await;
+    assert!(matches!(answer, Answer::Data(_)));
+    let lines = logs.lines_with(" op_name=");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(field(line, "session").as_deref(), Some(SESSION), "{line}");
+    assert_eq!(field(line, "launch_id").as_deref(), Some(LAUNCH), "{line}");
+    assert_eq!(
+        field(line, "op_name").as_deref(),
+        Some("sign_request"),
+        "{line}"
+    );
+    assert_eq!(field(line, "decision").as_deref(), Some("allow"), "{line}");
+    assert_eq!(
+        field(line, "key").as_deref(),
+        Some(fingerprint(&key(1)).as_str()),
+        "{line}"
+    );
+    assert!(field(line, "source").is_none(), "{line}");
+    assert!(!logs.text().contains(SIGN_PAYLOAD_MARKER));
+}

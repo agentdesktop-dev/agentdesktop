@@ -57,6 +57,8 @@ pub(crate) mod wsl_channel;
 pub(crate) mod wsl_helper;
 pub(crate) mod wsl_scan;
 pub(crate) mod wsl_scanner;
+#[cfg(target_os = "linux")]
+pub(crate) mod wsl_ssh;
 
 /// Exited launches kept in the registry after the running ones.
 const KEPT_EXITED: usize = 32;
@@ -1551,6 +1553,10 @@ pub(crate) struct WslState {
     /// The executables the launches in each distro used; the violation scan
     /// watches them.
     pub(crate) launch_paths: wsl_scan::WslLaunchPaths,
+    /// The user's Windows OpenSSH agent, which the agent streams of the
+    /// launches are brokered to.
+    #[allow(dead_code)] // Stub: read once the agent streams are wired in.
+    pub(crate) windows_agent: Arc<dyn ssh::AgentUpstream>,
 }
 
 /// Opens a handle to a client process by pid; the handle is kept for the
@@ -2065,6 +2071,10 @@ fn grant_wsl_launch(
         managed_only: program.managed_only,
         executor: wsl.executor,
         program: profile.program.to_owned(),
+        // Stub: the grant does not carry the ssh setup yet.
+        ssh_hosts: Vec::new(),
+        ssh_keys: None,
+        ssh_known_hosts: Vec::new(),
     })
 }
 

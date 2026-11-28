@@ -8617,3 +8617,5 @@ async fn a_stream_reset_while_its_request_waits_upstream_ends_its_serving_task()
     .await
     .expect("a stream past the limit was not served");
 }
+
+mod entry_legs;
