@@ -173,6 +173,7 @@ dependencies = [
  "serde-transcode",
  "serde_json",
  "serde_json_path_to_error",
+ "tempfile",
  "tracing-appender",
  "tracing-subscriber",
  "url",

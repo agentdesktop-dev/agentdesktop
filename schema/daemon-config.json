@@ -507,6 +507,10 @@
           "$ref": "#/$defs/LlmProxyStartupConfig",
           "default": {}
         },
+        "logs": {
+          "description": "The daemon's own log files: where it writes them (the system daemon\nalways; the user daemon when its output goes to neither a terminal\nnor the systemd journal), they are rotated daily and at a size, and\nthe oldest are removed to keep them under a total. Read at startup\nonly.",
+          "$ref": "#/$defs/LogFilesConfig"
+        },
         "oidcCallbackListen": {
           "description": "Override the OIDC callback bind address.",
           "type": [
@@ -905,6 +909,31 @@
             "string",
             "null"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "LogFilesConfig": {
+      "description": "Limits of the daemon's log files.",
+      "type": "object",
+      "properties": {
+        "maxFileMiB": {
+          "description": "Size at which a new log file is started, in MiB. Defaults to 20.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "maxTotalMiB": {
+          "description": "Size of all log files together, in MiB; the oldest files are removed\nto stay under it. Defaults to 200. At least `maxFileMiB`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "additionalProperties": false

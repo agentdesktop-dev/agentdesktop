@@ -1518,6 +1518,51 @@ Note for hand-configured clients on the prefix-less route: a first path
 segment that starts with `sandbox` is now refused as an unknown route, like
 the other managed prefixes.
 
+## Daemon log files
+
+Where the daemon's log goes:
+
+- The system daemon writes files in `logs` under its state directory:
+  `C:\ProgramData\AgentDesktop\state\logs` on Windows,
+  `/var/lib/agentdesktop/logs` on Linux and macOS.
+- The user daemon (`--user`) writes files in `logs` under its state
+  directory (by default `~/.local/state/agentdesktop/logs`, on Windows
+  `%USERPROFILE%\.local\state\agentdesktop\logs`) when its output goes to
+  no terminal and not to the systemd journal: for example as the scheduled
+  task on Windows or a LaunchAgent on macOS. Started in a terminal, or as a
+  systemd service (the journal has its output), it writes to standard output
+  as before.
+- `--once` writes to standard output.
+
+The directory is owner-only. Files are named `daemon.<YYYY-MM-DD>.<NNN>.log`
+(the day in UTC). A new file starts each day and when the current one reaches
+20 MiB. When all files together would pass 200 MiB, the oldest files are
+removed first, and the new file begins with a line that says how many files
+were removed and when their last lines were written, so the gap is visible.
+Both sizes can be set:
+
+```yaml
+daemon:
+  logs:
+    maxFileMiB: 20
+    maxTotalMiB: 200
+```
+
+The size cap removes old lines, audit lines included. Under a flood of
+requests the files may hold only the last hours. An organisation that needs
+the whole record ships the logs off the device (or collects them from the
+files as they are written).
+
+Writing never holds the daemon up: lines go through a bounded queue to a
+writer thread, and a line that does not fit is dropped. A failed write (a
+full disk, a log directory that went away) drops the line and counts it; the
+writer tries again after a second, and the next file begins with the number
+of lines lost and why. A full disk therefore costs lines, not the daemon.
+On Windows the files can be opened for reading while the daemon writes; a
+file that a reader holds open without allowing removal is skipped by the
+size cap until it can be removed, and the next file that can be removed goes
+instead. A LaunchAgent's own stdout file, if it names one, then stays empty.
+
 ## Periodic re-apply (opt-in)
 
 The daemon applies its configuration at startup and whenever the controller

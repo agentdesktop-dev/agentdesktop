@@ -144,6 +144,56 @@ pub struct DaemonStartupConfig {
     #[serde(default, with = "crate::serdes::duration::option")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub reconcile_interval: Option<Duration>,
+    /// The daemon's own log files: where it writes them (the system daemon
+    /// always; the user daemon when its output goes to neither a terminal
+    /// nor the systemd journal), they are rotated daily and at a size, and
+    /// the oldest are removed to keep them under a total. Read at startup
+    /// only.
+    #[serde(default, skip_serializing_if = "LogFilesConfig::is_default")]
+    pub logs: LogFilesConfig,
+}
+
+/// Limits of the daemon's log files.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LogFilesConfig {
+    /// Size at which a new log file is started, in MiB. Defaults to 20.
+    #[serde(
+        default,
+        rename = "maxFileMiB",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_file_mib: Option<u64>,
+    /// Size of all log files together, in MiB; the oldest files are removed
+    /// to stay under it. Defaults to 200. At least `maxFileMiB`.
+    #[serde(
+        default,
+        rename = "maxTotalMiB",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_total_mib: Option<u64>,
+}
+
+impl LogFilesConfig {
+    /// A new file at this size, by default.
+    pub const DEFAULT_FILE_MIB: u64 = 20;
+    /// All files together, by default.
+    pub const DEFAULT_TOTAL_MIB: u64 = 200;
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The size of one file, in bytes.
+    pub fn max_file_bytes(&self) -> u64 {
+        self.max_file_mib.unwrap_or(Self::DEFAULT_FILE_MIB) * 1024 * 1024
+    }
+
+    /// The size of all files, in bytes.
+    pub fn max_total_bytes(&self) -> u64 {
+        self.max_total_mib.unwrap_or(Self::DEFAULT_TOTAL_MIB) * 1024 * 1024
+    }
 }
 
 /// Local loopback LLM proxy settings. User mode only: the proxy hands out the
@@ -2544,6 +2594,22 @@ fn parse_local_daemon(contents: &str) -> anyhow::Result<DaemonConfig> {
             "daemon.reconcileInterval must be greater than zero and at most 30 days (leave it unset for no periodic re-apply)"
         );
     }
+    if let Some(logs) = config.daemon.as_ref().map(|daemon| &daemon.logs) {
+        let file = logs
+            .max_file_mib
+            .unwrap_or(LogFilesConfig::DEFAULT_FILE_MIB);
+        let total = logs
+            .max_total_mib
+            .unwrap_or(LogFilesConfig::DEFAULT_TOTAL_MIB);
+        if file == 0 || file > 1024 * 1024 {
+            anyhow::bail!("daemon.logs.maxFileMiB must be from 1 to 1048576");
+        }
+        if total < file || total > 1024 * 1024 * 1024 {
+            anyhow::bail!(
+                "daemon.logs.maxTotalMiB must be at least daemon.logs.maxFileMiB and at most 1073741824"
+            );
+        }
+    }
     if let Some(usage) = config
         .daemon
         .as_ref()
@@ -3196,6 +3262,32 @@ programs: { claudeCode: { useLlmGateway: false } }
             configured.daemon.unwrap().reconcile_interval,
             Some(std::time::Duration::from_secs(90))
         );
+    }
+
+    #[test]
+    fn daemon_log_limits_default_parse_and_are_checked() {
+        let defaults = super::parse_local_daemon("daemon:\n  user: true\n").unwrap();
+        let logs = defaults.daemon.unwrap().logs;
+        assert_eq!(logs.max_file_bytes(), 20 * 1024 * 1024);
+        assert_eq!(logs.max_total_bytes(), 200 * 1024 * 1024);
+        let set =
+            super::parse_local_daemon("daemon:\n  logs:\n    maxFileMiB: 5\n    maxTotalMiB: 50\n")
+                .unwrap();
+        let logs = set.daemon.unwrap().logs;
+        assert_eq!(logs.max_file_bytes(), 5 * 1024 * 1024);
+        assert_eq!(logs.max_total_bytes(), 50 * 1024 * 1024);
+        for bad in [
+            "daemon:\n  logs:\n    maxFileMiB: 0\n",
+            "daemon:\n  logs:\n    maxFileMiB: 30\n    maxTotalMiB: 20\n",
+            "daemon:\n  logs:\n    maxSize: 3\n",
+        ] {
+            let error = super::parse_local_daemon(bad).expect_err(bad);
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("logs") || error.contains("maxSize"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

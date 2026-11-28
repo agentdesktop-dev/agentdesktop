@@ -396,6 +396,13 @@ fn home_directory() -> anyhow::Result<PathBuf> {
         .context("--user requires HOME or USERPROFILE")
 }
 
+/// Whether the daemon writes its own log files: the system daemon always,
+/// the user daemon when its standard output is neither a terminal nor the
+/// systemd journal; never with `--once`.
+fn writes_log_files(user: bool, once: bool, stdout_is_terminal: bool, journal: bool) -> bool {
+    !once && (!user || (!stdout_is_terminal && !journal))
+}
+
 #[cfg(unix)]
 fn user_socket_path(state_dir: &Path) -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -506,26 +513,40 @@ where
     };
     let config = config::load_daemon(&config_path)?;
     let startup = config.daemon.clone().unwrap_or_default();
+    let logs_config = startup.logs.clone();
     let args = args.resolve(startup, config_path, socket)?;
-    // The user-mode LaunchAgent/systemd unit we generate sets an explicit
-    // stdout log path, so stdout logging already works there. The
-    // system-wide daemon has no such guarantee — nothing in this repo
-    // controls how its supervisor (e.g. an MDM-deployed LaunchDaemon) is
-    // configured, and a supervisor entry with no log redirect silently
-    // discards everything written to stdout. Give the system daemon a log
-    // file it controls itself so its logs exist regardless of that.
-    let log_dir = (!args.user && !args.once).then(|| args.state_dir.join("logs"));
+    // Where the daemon's own log goes. The system daemon has no guarantee
+    // about its supervisor (an MDM-deployed LaunchDaemon may discard
+    // stdout), so it writes files it controls. The user daemon writes files
+    // too when its output goes to no terminal and not to the systemd
+    // journal (JOURNAL_STREAM is set for a service whose stdout the journal
+    // takes): on Windows nobody captures or bounds its stdout. `--once`
+    // keeps stdout.
+    let log_files = {
+        use std::io::IsTerminal;
+        writes_log_files(
+            args.user,
+            args.once,
+            std::io::stdout().is_terminal(),
+            std::env::var_os("JOURNAL_STREAM").is_some_and(|value| !value.is_empty()),
+        )
+        .then(|| telemetry::LogFiles {
+            dir: args.state_dir.join("logs"),
+            max_file_bytes: logs_config.max_file_bytes(),
+            max_total_bytes: logs_config.max_total_bytes(),
+        })
+    };
     // Logs can carry hostnames, paths, and controller addresses. Create the
     // state and log directories owner-only before the logger can create them
     // with the process umask.
-    if let Some(log_dir) = &log_dir {
+    if let Some(files) = &log_files {
         secure_fs::ensure_private_dir(&args.state_dir)?;
-        secure_fs::ensure_private_dir(log_dir)?;
+        secure_fs::ensure_private_dir(&files.dir)?;
     }
     let _log_flush = telemetry::setup_logging(
         if args.once { "warn" } else { "info" },
         false,
-        log_dir.as_deref(),
+        log_files.as_ref(),
     )?;
     let socket = args.socket.clone();
     // Bind the loopback proxy before the reconciler exists, so anything that
@@ -1851,6 +1872,20 @@ fn effective_uid() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn which_daemon_writes_its_own_log_files() {
+        // System daemon: always, unless it runs once.
+        assert!(super::writes_log_files(false, false, true, true));
+        assert!(!super::writes_log_files(false, true, false, false));
+        // User daemon: on a terminal or under the journal, stdout.
+        assert!(!super::writes_log_files(true, false, true, false));
+        assert!(!super::writes_log_files(true, false, false, true));
+        // User daemon whose output nobody reads (a Windows task, a
+        // LaunchAgent): files.
+        assert!(super::writes_log_files(true, false, false, false));
+        assert!(!super::writes_log_files(true, true, false, false));
+    }
+
     use std::{
         io,
         path::{Path, PathBuf},
