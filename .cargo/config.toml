@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --package xtask --"
+
+# CPU jitter entropy in aws-lc aborts the process when its health test fails,
+# which happens on virtual machines (aws/aws-lc-rs#1072, aws/aws-lc#3604).
+# Without it the library seeds from the operating system's generator.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
