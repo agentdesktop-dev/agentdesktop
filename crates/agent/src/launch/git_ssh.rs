@@ -61,7 +61,6 @@ pub fn run_if_invoked() -> Option<i32> {
     if let Some(code) = connect_if_invoked() {
         return Some(code);
     }
-    #[cfg(windows)]
     if let Some(code) = relay_if_invoked() {
         return Some(code);
     }
@@ -161,8 +160,10 @@ fn pump(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io:
 
 /// The launch listener and leg a relay connector invocation names, or `None`
 /// when `args` (the full argv, program first) is not one: exactly
-/// `<program> --box-ssh-relay <loopback ip:port> <leg>`.
-#[cfg(any(windows, test))]
+/// `<program> --box-ssh-relay <listener ip:port> <leg>`. The listener is a
+/// loopback address (`127.0.0.0/8` or `[::1]`), or exactly `10.0.2.2`, the
+/// address under which a box in a WSL distro reaches the helper's
+/// forwarder. IPv4 addresses written as IPv6 are refused; port 0 too.
 pub(crate) fn relay_invocation(args: &[OsString]) -> Option<(std::net::SocketAddr, String)> {
     match args {
         [_, flag, listener, leg] if flag == super::BOX_SSH_RELAY_ARG => {
@@ -170,27 +171,37 @@ pub(crate) fn relay_invocation(args: &[OsString]) -> Option<(std::net::SocketAdd
             let leg = leg.to_str()?;
             let plain =
                 !leg.is_empty() && !leg.contains(|c: char| c.is_whitespace() || c.is_control());
-            (listener.ip().is_loopback() && plain).then(|| (listener, leg.to_owned()))
+            (relay_listener_ok(listener) && plain).then(|| (listener, leg.to_owned()))
         }
         _ => None,
     }
 }
 
+/// The box's gateway address: the helper's forwarder in a WSL distro.
+const BOX_GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 2, 2);
+
+fn relay_listener_ok(listener: std::net::SocketAddr) -> bool {
+    use std::net::SocketAddr;
+    listener.port() != 0
+        && match listener {
+            SocketAddr::V4(v4) => v4.ip().is_loopback() || *v4.ip() == BOX_GATEWAY,
+            // Only `::1` itself: no mapped or compatible IPv4 form, no scope.
+            SocketAddr::V6(v6) => *v6.ip() == std::net::Ipv6Addr::LOCALHOST && v6.scope_id() == 0,
+        }
+}
+
 /// The request that asks the launch listener for a leg.
-#[cfg(any(windows, test))]
 pub(crate) fn relay_leg_request(leg: &str) -> String {
     format!("CONNECT {leg} HTTP/1.1\r\nHost: {leg}\r\n\r\n")
 }
 
 /// The longest response head the connector reads from the launch listener.
-#[cfg(any(windows, test))]
 const RELAY_HEAD_MAX: usize = 8 * 1024;
 
 /// Asks the launch listener at `listener` for `leg` and returns the stream
 /// once it answers `200`; otherwise the reason, with the listener's status
 /// line and message. The head is read byte by byte, so nothing of the leg's
 /// own stream is consumed.
-#[cfg(any(windows, test))]
 pub(crate) fn open_relay_leg(
     listener: std::net::SocketAddr,
     leg: &str,
@@ -247,9 +258,9 @@ pub(crate) fn open_relay_leg(
 }
 
 /// Connects standard input and output to an ssh leg through the launch
-/// listener when this process was started as a Windows box's ssh connector
-/// (`ProxyCommand` under `egress: gateway`); `None` otherwise.
-#[cfg(windows)]
+/// listener when this process was started as a box's ssh connector
+/// (`ProxyCommand` of a Windows box under `egress: gateway`, or of a box in
+/// a WSL distro, through the helper's forwarder); `None` otherwise.
 fn relay_if_invoked() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().collect();
     let (listener, leg) = relay_invocation(&args)?;
@@ -263,18 +274,44 @@ fn relay_if_invoked() -> Option<i32> {
     let Ok(mut to_socket) = stream.try_clone() else {
         return Some(255);
     };
-    // A pipe on both sides: the standard handles pass bytes unchanged (no
-    // console translation); `pump` flushes each chunk.
-    std::thread::spawn(move || {
-        let _ = pump(&mut std::io::stdin(), &mut to_socket);
-        let _ = to_socket.shutdown(std::net::Shutdown::Write);
-    });
-    let mut from_socket = stream;
-    Some(if pump(&mut from_socket, &mut std::io::stdout()).is_ok() {
-        0
-    } else {
-        255
-    })
+    #[cfg(windows)]
+    {
+        // A pipe on both sides: the standard handles pass bytes unchanged
+        // (no console translation); `pump` flushes each chunk.
+        std::thread::spawn(move || {
+            let _ = pump(&mut std::io::stdin(), &mut to_socket);
+            let _ = to_socket.shutdown(std::net::Shutdown::Write);
+        });
+        let mut from_socket = stream;
+        Some(if pump(&mut from_socket, &mut std::io::stdout()).is_ok() {
+            0
+        } else {
+            255
+        })
+    }
+    #[cfg(unix)]
+    {
+        // The raw descriptors, unbuffered, as for the socket connector.
+        // SAFETY: descriptors 0 and 1 are open for the life of the process;
+        // the files are never dropped, so they are never closed.
+        let (mut input, mut output) = unsafe {
+            use std::os::fd::FromRawFd;
+            (
+                std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(0)),
+                std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(1)),
+            )
+        };
+        std::thread::spawn(move || {
+            let _ = pump(&mut *input, &mut to_socket);
+            let _ = to_socket.shutdown(std::net::Shutdown::Write);
+        });
+        let mut from_socket = stream;
+        Some(if pump(&mut from_socket, &mut *output).is_ok() {
+            0
+        } else {
+            255
+        })
+    }
 }
 
 #[cfg(test)]
@@ -450,6 +487,30 @@ mod tests {
             "0.0.0.0:51834",
             "192.168.1.1:51834",
             "",
+        ] {
+            assert_eq!(
+                relay_invocation(&argv(&["agentdesktop", "--box-ssh-relay", listener, leg])),
+                None,
+                "{listener:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_relay_connector_refuses_ipv4_addresses_written_as_ipv6_a_scope_and_port_zero() {
+        let leg = "ssh-leg-0.agentdesktop.invalid:22";
+        for listener in [
+            "[::ffff:127.0.0.1]:51834",
+            "[::ffff:10.0.2.2]:51834",
+            "[::ffff:7f00:1]:51834",
+            "[::ffff:a00:202]:51834",
+            "[::127.0.0.1]:51834",
+            "[::10.0.2.2]:51834",
+            "[64:ff9b::a00:202]:51834",
+            "[::1%1]:51834",
+            "127.0.0.1:0",
+            "10.0.2.2:0",
+            "[::1]:0",
         ] {
             assert_eq!(
                 relay_invocation(&argv(&["agentdesktop", "--box-ssh-relay", listener, leg])),
