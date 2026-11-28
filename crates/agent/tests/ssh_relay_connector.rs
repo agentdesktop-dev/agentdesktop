@@ -186,3 +186,18 @@ fn the_connector_refuses_another_port_than_22_without_connecting() {
     );
     assert!(listener.accept().is_err(), "the connector connected");
 }
+
+#[test]
+fn the_socket_connector_of_a_linux_box_refuses_another_port_than_22() {
+    let dir = std::env::temp_dir().join(format!("connector-port-{}", std::process::id()));
+    let socket = dir.join("leg-0.sock");
+    let output = run_connector(&["--box-ssh-connect", socket.to_str().unwrap(), "2222"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(255), "{stderr}");
+    assert!(
+        stderr.contains("port 22 only") && stderr.contains("port 2222 was asked for"),
+        "{stderr}"
+    );
+    // Refused before it tried the socket.
+    assert!(!stderr.contains("cannot connect"), "{stderr}");
+}

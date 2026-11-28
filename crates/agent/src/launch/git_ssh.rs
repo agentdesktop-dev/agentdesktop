@@ -86,7 +86,8 @@ pub fn run_if_invoked() -> Option<i32> {
 
 /// The socket a connector invocation names, or `None` when `args` (the full
 /// argv, program first) is not one: exactly `<program> --box-ssh-connect
-/// <absolute socket path>`.
+/// <absolute socket path>`, optionally followed by the port ssh was asked
+/// for (digits only).
 #[cfg(unix)]
 pub(crate) fn connect_invocation(args: &[OsString]) -> Option<PathBuf> {
     match args {
@@ -94,8 +95,21 @@ pub(crate) fn connect_invocation(args: &[OsString]) -> Option<PathBuf> {
             let socket = PathBuf::from(socket);
             socket.is_absolute().then_some(socket)
         }
+        [_, flag, socket, port] if flag == super::BOX_SSH_CONNECT_ARG => {
+            let port = port.to_str()?;
+            let digits = (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+            let socket = PathBuf::from(socket);
+            (digits && socket.is_absolute()).then_some(socket)
+        }
         _ => None,
     }
+}
+
+/// Why the connector does not connect: the box's ssh was asked for a port
+/// other than 22; `None` for 22.
+pub(crate) fn port_refusal(port: &str) -> Option<String> {
+    (port != "22")
+        .then(|| format!("git over ssh in the box reaches port 22 only; port {port} was asked for"))
 }
 
 /// Connects standard input and output to a Unix socket when this process was
@@ -105,6 +119,13 @@ pub(crate) fn connect_invocation(args: &[OsString]) -> Option<PathBuf> {
 fn connect_if_invoked() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().collect();
     let socket = connect_invocation(&args)?;
+    if let Some(message) = args
+        .get(3)
+        .and_then(|port| port_refusal(&port.to_string_lossy()))
+    {
+        eprintln!("agentdesktop: {message}");
+        return Some(255);
+    }
     let stream = match std::os::unix::net::UnixStream::connect(&socket) {
         Ok(stream) => stream,
         Err(error) => {
@@ -198,9 +219,10 @@ pub(crate) const RELAY_REFUSAL: &str = "--box-ssh-relay takes a listener (a loop
 /// the box's ssh was asked for (`ssh -p`, `ssh://host:port/`). Legs reach
 /// port 22 only; `None` for port 22.
 pub(crate) fn relay_port_refusal(leg: &str) -> Option<String> {
-    let port = leg.rsplit_once(':').map_or("", |(_, port)| port);
-    (port != "22")
-        .then(|| format!("git over ssh in the box reaches port 22 only; port {port} was asked for"))
+    let Some((_, port)) = leg.rsplit_once(':') else {
+        return Some("git over ssh in the box reaches port 22 only; no port was given".to_owned());
+    };
+    port_refusal(port)
 }
 
 /// The request that asks the launch listener for a leg.
@@ -478,7 +500,28 @@ mod tests {
             connect_invocation(&argv(&["agentdesktop", "--box-ssh-connect", socket])),
             Some(PathBuf::from(socket))
         );
+        assert_eq!(
+            connect_invocation(&argv(&["agentdesktop", "--box-ssh-connect", socket, "22"])),
+            Some(PathBuf::from(socket))
+        );
+        assert_eq!(
+            connect_invocation(&argv(&[
+                "agentdesktop",
+                "--box-ssh-connect",
+                socket,
+                "2222"
+            ])),
+            Some(PathBuf::from(socket))
+        );
+        assert_eq!(port_refusal("22"), None);
+        assert_eq!(
+            port_refusal("2222").as_deref(),
+            Some("git over ssh in the box reaches port 22 only; port 2222 was asked for")
+        );
         for other in [
+            vec!["agentdesktop", "--box-ssh-connect", socket, "22x"],
+            vec!["agentdesktop", "--box-ssh-connect", socket, ""],
+            vec!["agentdesktop", "--box-ssh-connect", socket, "123456"],
             vec!["agentdesktop", "--box-ssh-connect"],
             vec!["agentdesktop", "--box-ssh-connect", "relative.sock"],
             vec!["agentdesktop", "--box-ssh-connect", socket, "extra"],
@@ -572,6 +615,10 @@ mod tests {
         assert_eq!(
             relay_port_refusal("ssh-leg-0.agentdesktop.invalid:22"),
             None
+        );
+        assert_eq!(
+            relay_port_refusal("ssh-leg-0.agentdesktop.invalid").as_deref(),
+            Some("git over ssh in the box reaches port 22 only; no port was given")
         );
         for (leg, port) in [
             ("ssh-leg-0.agentdesktop.invalid:2222", "2222"),

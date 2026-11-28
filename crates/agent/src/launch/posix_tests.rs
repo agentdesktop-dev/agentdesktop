@@ -622,7 +622,7 @@ fn the_posix_ssh_config_reaches_each_host_through_its_socket() {
         Path::new("/usr/local/bin/agentdesktop"),
     );
     assert!(contents.contains(&format!(
-        "Host github.com\n\tProxyCommand '/usr/local/bin/agentdesktop' --box-ssh-connect '{LAUNCH_DIR}/ssh/leg-0.sock'\n\tUserKnownHostsFile \"{LAUNCH_DIR}/known_hosts\"\n\tStrictHostKeyChecking accept-new\n"
+        "Host github.com\n\tProxyCommand '/usr/local/bin/agentdesktop' --box-ssh-connect '{LAUNCH_DIR}/ssh/leg-0.sock' %p\n\tUserKnownHostsFile \"{LAUNCH_DIR}/known_hosts\"\n\tStrictHostKeyChecking accept-new\n"
     )));
     assert!(contents.contains("Host git.example.com\n"));
     assert!(contents.contains("leg-1.sock"));
