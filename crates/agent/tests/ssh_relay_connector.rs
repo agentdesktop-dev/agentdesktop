@@ -111,4 +111,11 @@ fn the_connector_refuses_a_listener_that_is_not_loopback_or_the_boxs_gateway() {
         !stderr.contains("cannot connect the launch listener"),
         "{stderr}"
     );
+    // The connector's own refusal of the listener, not another error.
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--box-ssh-relay takes a listener") && stderr.contains("refused"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
 }

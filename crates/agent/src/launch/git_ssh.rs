@@ -190,6 +190,10 @@ fn relay_listener_ok(listener: std::net::SocketAddr) -> bool {
         }
 }
 
+/// What the connector says when it is called with the flag but not with a
+/// listener and a leg it accepts; it then connects nowhere.
+pub(crate) const RELAY_REFUSAL: &str = "--box-ssh-relay takes a listener (a loopback address or 10.0.2.2, with a port) and a leg without spaces; refused";
+
 /// The request that asks the launch listener for a leg.
 pub(crate) fn relay_leg_request(leg: &str) -> String {
     format!("CONNECT {leg} HTTP/1.1\r\nHost: {leg}\r\n\r\n")
@@ -263,7 +267,16 @@ pub(crate) fn open_relay_leg(
 /// a WSL distro, through the helper's forwarder); `None` otherwise.
 fn relay_if_invoked() -> Option<i32> {
     let args: Vec<OsString> = std::env::args_os().collect();
-    let (listener, leg) = relay_invocation(&args)?;
+    if args
+        .get(1)
+        .is_none_or(|flag| flag != super::BOX_SSH_RELAY_ARG)
+    {
+        return None;
+    }
+    let Some((listener, leg)) = relay_invocation(&args) else {
+        eprintln!("agentdesktop: {RELAY_REFUSAL}");
+        return Some(2);
+    };
     let stream = match open_relay_leg(listener, &leg) {
         Ok(stream) => stream,
         Err(message) => {
