@@ -466,3 +466,41 @@ fn a_launcher_script_is_recognised_by_its_hand_over_line() {
         "claude"
     ));
 }
+
+#[test]
+fn opencode_from_npm_resolves_by_the_name_npm_gives_its_linux_binary() {
+    let home = PathBuf::from("/home/dev");
+    let npm = PathBuf::from("/usr/local/lib/node_modules/opencode-ai/bin/opencode.exe");
+    let fs = FakeFs(vec![
+        npm.clone(),
+        PathBuf::from("/opt/anthropic/claude-code/claude.exe"),
+        PathBuf::from("/usr/local/lib/node_modules/@github/copilot/copilot.exe"),
+        PathBuf::from("/home/dev/.npm-global/lib/node_modules/opencode-ai/bin/opencode.exe"),
+    ]);
+    assert_eq!(
+        resolve_managed_program_posix(&OPENCODE, &npm, &home, &fs),
+        Ok(npm)
+    );
+    // Only OpenCode, and only that name; the home rule still holds.
+    for (profile, path, reason) in [
+        (
+            &CLAUDE_CODE,
+            "/opt/anthropic/claude-code/claude.exe",
+            "must name the program's executable claude",
+        ),
+        (
+            &COPILOT,
+            "/usr/local/lib/node_modules/@github/copilot/copilot.exe",
+            "must name the program's executable copilot",
+        ),
+        (
+            &OPENCODE,
+            "/home/dev/.npm-global/lib/node_modules/opencode-ai/bin/opencode.exe",
+            "must not be under the user's home",
+        ),
+    ] {
+        let error =
+            resolve_managed_program_posix(profile, Path::new(path), &home, &fs).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+}

@@ -103,7 +103,7 @@ pub(crate) fn resolve_managed_program_posix(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if name != wanted {
+    if name != wanted && !posix_other_names(profile).contains(&name.as_str()) {
         return Err(format!(
             "{field} must name the program's executable {wanted} (found {name})"
         ));
@@ -119,6 +119,16 @@ pub(crate) fn resolve_managed_program_posix(
         ));
     }
     Ok(canonical)
+}
+
+/// File names a program's Linux executable has besides the program's name.
+/// OpenCode's npm package (`opencode-ai`) installs its native Linux binary as
+/// `bin/opencode.exe`, and that file is what the process runs.
+fn posix_other_names(profile: &ProgramProfile) -> &'static [&'static str] {
+    match profile.program {
+        "opencode" => &["opencode.exe"],
+        _ => &[],
+    }
 }
 
 /// One fact about a running process, read host-side (Windows only in
