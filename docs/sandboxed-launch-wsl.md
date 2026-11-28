@@ -236,13 +236,36 @@ The paths watched for a program in a distro come from three places:
 - `launcher`: the `--executable` the program's WSL launcher in
   `/usr/local/bin` names.
 - `launch`: the executable a launch in that distro ran, as its helper
-  reported it. The daemon keeps these until it restarts.
+  reported it. The daemon keeps these until it restarts. This covers a WSL
+  launcher installed outside `/usr/local/bin` (for example `/usr/bin` or
+  `/opt/bin`), which the scanner does not read: its `--executable` is watched
+  from the first launch through it.
+
+The scan sees a program only by the image named in the policy, a launcher
+or a launch. A program started through an interpreter runs as that
+interpreter. Example: GitHub Copilot CLI installed with npm starts as
+`node`, and the program runs in a child process from the native binary
+`.../node_modules/@github/copilot/node_modules/@github/copilot-linux-x64/copilot`.
+Neither process is watched, so such a run is not counted. Set
+`containment.programs.copilot.linuxExecutable` to that native binary to make
+it visible.
+
+OpenCode installed with npm (`opencode-ai`) runs its native Linux binary
+`.../opencode-ai/bin/opencode.exe`. That file name is accepted for OpenCode as
+the policy's or the launcher's executable, like `opencode`. It must still not
+be under a home directory, so npm's global prefix must be a system path for
+it to be used.
 
 A process counts as a violation when it runs a watched path and is not in a
 box, whatever its uid in the distro. Every account in a distro belongs to
-the Windows user, who can become root there. Each process is counted once,
-by distro, pid and start time, and logged once with the distro, program,
-pid and uid.
+the Windows user, who can become root there. Each process is counted once
+while it runs and stays watched, by distro, pid and start time, and logged
+once with the distro, program, pid and uid: at most 16 one by one per scan,
+the rest as one line with their count.
+
+The daemon logs each change of a distro's scanner state: to `ok` at info,
+to any other state at warn with the reason. An unchanged state is not
+logged again.
 
 Once an hour, and on the first scan after a distro appears in the running
 list, the scanner also reports the posture: whether each program has a WSL
