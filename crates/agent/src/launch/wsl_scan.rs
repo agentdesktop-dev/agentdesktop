@@ -22,7 +22,7 @@ use agentdesktop_core::model::{WslPathPosture, WslPathSource, WslScannerState};
 use super::wrap::ViolationLedger;
 use super::wsl_scanner::{
     LauncherInfo, LauncherPosture, MAX_PATH_BYTES, SCAN_VERSION, ScanAnswer, ScanRequest,
-    ScannedProcess, VERSION_REFUSAL, WatchProgram, launch_path_ok,
+    ScannedProcess, VERSION_REFUSAL, WatchProgram, hidden_or_control, launch_path_ok,
 };
 
 /// How often violations are looked for: above the idle time of a distro
@@ -87,6 +87,14 @@ impl ExecFailure {
             .iter()
             .all(|text| stderr.contains(text))
     }
+
+    /// The first of `lines` that holds every text of the rule.
+    fn line<'a>(&self, lines: &[&'a str]) -> Option<&'a str> {
+        lines
+            .iter()
+            .copied()
+            .find(|line| self.stderr_contains.iter().all(|text| line.contains(text)))
+    }
 }
 
 /// Text that `wsl.exe` wrote: UTF-8 (with or without a byte order mark) or
@@ -128,20 +136,6 @@ fn utf16le(bytes: &[u8]) -> String {
         .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     String::from_utf16_lossy(&units)
-}
-
-/// Characters that change how text reads without showing: controls, line
-/// and paragraph separators and other whitespace than the space, zero-width
-/// characters and marks, and bidirectional embeddings, overrides and
-/// isolates.
-fn hidden_or_control(ch: char) -> bool {
-    ch.is_control()
-        || (ch.is_whitespace() && ch != ' ')
-        || matches!(ch,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{feff}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}')
 }
 
 /// At most [`MAX_REPORTED_CHARS`] characters of untrusted text, without
@@ -736,6 +730,8 @@ struct DistroMemory {
     posture_at: Option<u64>,
     /// The last posture answered, cut down to what was watched.
     posture: Option<LauncherPosture>,
+    /// The scanner state of the last scan: a change is logged.
+    state: Option<WslScannerState>,
 }
 
 /// What came of one call to a scanner.
@@ -847,7 +843,8 @@ impl WslScan {
                     ),
                 ),
             };
-        if started.elapsed() > COLD_START_HINT {
+        let timed_out = matches!(result, CallResult::NoAnswer(WslScannerState::Timeout, _));
+        if !timed_out && started.elapsed() > COLD_START_HINT {
             tracing::debug!(
                 distro,
                 seconds = started.elapsed().as_secs(),
@@ -890,13 +887,31 @@ impl WslScan {
         );
         let violations = wsl_violations(&processes, &watched);
         // Every process the scanner saw, boxed or not: one still running is
-        // not counted again when it comes back into the watch.
+        // not counted again while the scanner still reports it (a path that
+        // leaves the request drops its processes from the answer).
         let alive: Option<BTreeSet<(u32, u64)>> = (scanner == WslScannerState::Ok).then(|| {
             processes
                 .iter()
                 .map(|process| (process.pid, process.start_ticks))
                 .collect()
         });
+        if memory.state != Some(scanner) {
+            memory.state = Some(scanner);
+            let error = error.as_deref().unwrap_or("");
+            match scanner {
+                WslScannerState::Ok => tracing::info!(
+                    distro,
+                    version = agentdesktop_version.as_deref().unwrap_or(""),
+                    "WSL scan: the scanner in the distro answers"
+                ),
+                _ => tracing::warn!(
+                    distro,
+                    state = ?scanner,
+                    error,
+                    "WSL scan: the scanner in the distro gives no answer"
+                ),
+            }
+        }
         let record = WslScanRecord {
             wsl_version,
             scanner,
@@ -939,32 +954,40 @@ impl WslScan {
 /// What a call's output says: an answer, or the state of a scanner that
 /// gave none. Untrusted input: bounded, and never a panic.
 fn classify(output: &WslOutput) -> CallResult {
-    if output.exit_code != Some(0) {
-        let stderr = decode_text(&output.stderr);
-        let first_line = stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("");
-        let code = output
-            .exit_code
-            .map_or_else(|| "none".to_owned(), |code| code.to_string());
-        let state = if UNKNOWN_SUBCOMMAND.matches(output.exit_code, &stderr)
-            || stderr.contains(VERSION_REFUSAL)
-        {
-            WslScannerState::TooOld
-        } else if EXEC_TARGET_MISSING.matches(output.exit_code, &stderr) {
-            WslScannerState::Missing
-        } else {
-            WslScannerState::Failed
-        };
-        return CallResult::NoAnswer(state, reported(&format!("exit code {code}: {first_line}")));
-    }
+    // First: the production runner stops a call whose answer is too large,
+    // so its exit code says nothing.
     if output.stdout.len() > MAX_SCAN_ANSWER_BYTES {
         return CallResult::NoAnswer(
             WslScannerState::Failed,
             format!("the answer is larger than {MAX_SCAN_ANSWER_BYTES} bytes"),
         );
+    }
+    if output.exit_code != Some(0) {
+        let stderr = decode_text(&output.stderr);
+        let lines: Vec<&str> = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let code = output.exit_code.map_or_else(
+            || "ended without an exit code".to_owned(),
+            |code| format!("exit code {code}"),
+        );
+        // The line that decided the state; otherwise the last one, which is
+        // the scanner's own (wsl.exe writes its warnings first).
+        let (state, line) = if UNKNOWN_SUBCOMMAND.matches(output.exit_code, &stderr) {
+            (WslScannerState::TooOld, UNKNOWN_SUBCOMMAND.line(&lines))
+        } else if let Some(line) = lines.iter().find(|line| line.contains(VERSION_REFUSAL)) {
+            (WslScannerState::TooOld, Some(*line))
+        } else if EXEC_TARGET_MISSING.matches(output.exit_code, &stderr) {
+            (WslScannerState::Missing, EXEC_TARGET_MISSING.line(&lines))
+        } else {
+            (WslScannerState::Failed, None)
+        };
+        let message = line
+            .or_else(|| lines.last().copied())
+            .unwrap_or("no message");
+        return CallResult::NoAnswer(state, reported(&format!("{code}: {message}")));
     }
     #[derive(serde::Deserialize)]
     struct Version {

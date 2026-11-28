@@ -348,9 +348,10 @@ impl ViolationLedger {
     }
 
     /// Forgets the counted processes of `distro` that are not in `alive`,
-    /// every `(pid, startTicks)` a scanner answer reported, boxed or not:
-    /// those have ended. A process that is still running stays counted,
-    /// also while it is not a violation.
+    /// every `(pid, startTicks)` a scanner answer reported, boxed or not.
+    /// A process stays counted while the scanner still reports it, also
+    /// while it is not a violation; one whose path left the watch is
+    /// forgotten and counted again when the path is back.
     #[cfg_attr(not(windows), allow(dead_code))] // scan consumer: the Windows daemon (and tests)
     pub(crate) fn forget_ended_wsl_processes(
         &mut self,

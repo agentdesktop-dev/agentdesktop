@@ -1771,8 +1771,12 @@ fn failed_call(exit_code: Option<i32>, stderr: &[u8]) -> (WslScannerState, Optio
 
 #[test]
 fn a_missing_exec_target_as_wsl_reports_it_is_missing_and_anything_unclear_is_failed() {
-    let missing = b"<3>WSL (12) ERROR: CreateProcessCommon:640: execvpe(/usr/bin/agentdesktop) failed: No such file or directory\r\n";
+    // As WSL 3.0.5.0 writes it: exit code 1, UTF-8, LF.
+    let missing = b"<3>WSL (1605 - Relay) ERROR: CreateProcessCommon:881: execvpe(/usr/bin/agentdesktop) failed: No such file or directory\n";
     assert_eq!(failed_call(Some(1), missing).0, WslScannerState::Missing);
+    // An older form, with CRLF.
+    let older = b"<3>WSL (12) ERROR: CreateProcessCommon:640: execvpe(/usr/bin/agentdesktop) failed: No such file or directory\r\n";
+    assert_eq!(failed_call(Some(1), older).0, WslScannerState::Missing);
     let mut wide = Vec::new();
     for unit in String::from_utf8_lossy(missing).encode_utf16() {
         wide.extend(unit.to_le_bytes());
@@ -1991,14 +1995,130 @@ async fn an_answer_with_errors_is_ok_and_names_the_first_error() {
 }
 
 #[test]
-fn a_scanner_that_cannot_see_the_processes_is_failed_with_its_reason() {
+fn a_scanner_that_cannot_see_the_processes_is_failed_with_its_reason_not_a_wsl_warning() {
     let stderr = format!(
-        "{} : read the scanner's own user namespace: Permission denied\n",
+        "wsl: Processing /etc/fstab with mount -a failed.\n{}: read the scanner's own user namespace: Permission denied\n",
         crate::launch::wsl_scanner::BLIND_REFUSAL
     );
     let (state, error) = failed_call(Some(1), stderr.as_bytes());
     assert_eq!(state, WslScannerState::Failed);
-    assert!(error.unwrap().contains("own user namespace"));
+    let error = error.unwrap();
+    assert!(error.contains("own user namespace"), "{error}");
+    assert!(!error.contains("fstab"), "{error}");
+}
+
+#[test]
+fn the_error_of_a_missing_scanner_is_the_line_that_says_so() {
+    let stderr = b"wsl: Processing /etc/fstab with mount -a failed.\nwsl: another warning\n<3>WSL (1618 - Relay) ERROR: CreateProcessCommon:881: execvpe(/usr/bin/agentdesktop) failed: No such file or directory\n";
+    let (state, error) = failed_call(Some(1), stderr);
+    assert_eq!(state, WslScannerState::Missing);
+    let error = error.unwrap();
+    assert!(error.starts_with("exit code 1: <3>WSL"), "{error}");
+    assert!(error.contains("execvpe("), "{error}");
+}
+
+#[test]
+fn a_failed_call_without_a_message_or_an_exit_code_says_so() {
+    let (state, error) = failed_call(Some(142), b"");
+    assert_eq!(state, WslScannerState::Failed);
+    assert_eq!(error.unwrap(), "exit code 142: no message");
+    let (_, error) = failed_call(None, b"\n\n");
+    assert_eq!(error.unwrap(), "ended without an exit code: no message");
+}
+
+#[test]
+fn an_answer_cut_at_the_limit_says_it_was_too_large_whatever_the_exit_code() {
+    for code in [Some(0), Some(1), None] {
+        let result = classify(&WslOutput {
+            exit_code: code,
+            stdout: vec![b' '; MAX_SCAN_ANSWER_BYTES + 1],
+            stderr: Vec::new(),
+        });
+        let CallResult::NoAnswer(state, error) = result else {
+            panic!("an answer from an oversized call");
+        };
+        assert_eq!(state, WslScannerState::Failed);
+        assert!(error.contains("larger than"), "{code:?}: {error}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_scanner_state_is_logged_once_and_a_timeout_is_not_called_a_cold_start() {
+    let (logs, _guard) = crate::launch::tests::capture_logs();
+    let mut rig = Rig::one(answer(vec![]));
+    rig.tick(T0).await;
+    rig.tick(T0 + 60).await;
+    rig.runner.scanner("Ubuntu", Scanner::Hang);
+    rig.tick(T0 + 120).await;
+    rig.tick(T0 + 180).await;
+    rig.runner
+        .scanner("Ubuntu", Scanner::Stdout(answer(vec![])));
+    rig.tick(T0 + 240).await;
+    let text = logs.text();
+    let answers: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("the scanner in the distro answers"))
+        .collect();
+    let silent: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("the scanner in the distro gives no answer"))
+        .collect();
+    assert_eq!(answers.len(), 2, "{text}");
+    assert!(answers.iter().all(|line| line.contains("INFO")), "{text}");
+    assert_eq!(silent.len(), 1, "{text}");
+    assert!(
+        silent[0].contains("WARN") && silent[0].contains("Timeout"),
+        "{text}"
+    );
+    assert!(silent[0].contains("no answer within 15 seconds"), "{text}");
+    assert!(!text.contains("started by the call"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_launcher_outside_the_scanned_directory_is_watched_through_its_launches() {
+    // A wrap entry without `linuxExecutable`; the OpenCode launcher sits in
+    // /usr/bin, which the scanner does not read, and names
+    // /opt/opencode/opencode. The launch through it reports that path.
+    let launchers = serde_json::json!({"programs": {}, "paths": {}});
+    let mut rig = Rig::one(answer_with(
+        vec![proc_json(70, 700, "/opt/opencode/opencode", 1000, false)],
+        Some(launchers),
+    ));
+    let programs = [WrapProgram {
+        program: "opencode",
+        linux_executable: None,
+    }];
+    rig.scan.tick(&programs, T0).await;
+    let before = rig.program("Ubuntu", "opencode");
+    assert!(!before.watched);
+    assert_eq!(before.launcher_present, Some(false));
+    rig.launch_paths
+        .record("Ubuntu", "opencode", "/opt/opencode/opencode");
+    rig.scan.tick(&programs, T0 + 60).await;
+    let after = rig.program("Ubuntu", "opencode");
+    assert!(after.watched);
+    assert_eq!(
+        after.paths,
+        [path_posture(
+            "/opt/opencode/opencode",
+            WslPathSource::Launch,
+            None
+        )]
+    );
+    assert_eq!(after.violations, 1);
+}
+
+#[test]
+fn a_launch_path_with_an_invisible_or_direction_changing_character_is_not_kept() {
+    let paths = WslLaunchPaths::default();
+    for bad in [
+        "/opt/\u{202e}edualc",
+        "/opt/cla\u{200b}ude",
+        "/opt/cla\u{2028}ude",
+    ] {
+        paths.record("Ubuntu", "claude-code", bad);
+    }
+    assert!(paths.paths("Ubuntu", "claude-code").is_empty());
 }
 
 #[tokio::test(start_paused = true)]
