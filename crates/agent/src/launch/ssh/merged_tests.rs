@@ -825,6 +825,37 @@ async fn a_sign_request_for_a_key_never_listed_is_refused_through_a_connection_t
     assert!(c.windows.signed().is_empty() && c.distro.signed().is_empty());
 }
 
+/// A refusal from the merged agent may be the helper's own (a key never
+/// listed, an agent down), so the helper does not log it as an agent's.
+#[tokio::test(start_paused = true)]
+async fn a_refused_sign_through_a_connection_is_logged_as_a_failure_not_as_an_agents_refusal() {
+    let (logs, _guard) = crate::launch::ssh::test_support::capture_logs();
+    let c = conn(&["*"], &[(key(1), "w")], &[(key(2), "d")]);
+    c.windows.set(Behavior::Locked);
+    let replies = exchange(
+        &c,
+        vec![sign_request(&key(6)), list_request(), sign_request(&key(1))],
+    )
+    .await;
+    assert_eq!(replies[0].as_deref(), Some(&FAILURE[..]));
+    assert_eq!(replies[2].as_deref(), Some(&FAILURE[..]));
+    let signs: Vec<String> = logs
+        .lines_with("ssh agent request")
+        .into_iter()
+        .filter(|line| {
+            crate::launch::ssh::test_support::field(line, "op_name").as_deref()
+                == Some("sign_request")
+        })
+        .collect();
+    assert_eq!(signs.len(), 2, "{}", logs.text());
+    assert!(
+        signs.iter().all(|line| {
+            crate::launch::ssh::test_support::field(line, "decision").as_deref() == Some("failure")
+        }),
+        "{signs:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn once_the_channel_is_not_live_a_sign_request_gets_no_signature_and_reaches_no_agent() {
     let c = conn(&["*"], &[(key(1), "w")], &[(key(2), "d")]);
@@ -1261,7 +1292,10 @@ async fn refusals_in_the_helper_are_reported_and_reach_no_agent() {
     assert_eq!(
         refusals,
         vec![
-            ("refused:27".to_owned(), "-".to_owned()),
+            (
+                "refused:27".to_owned(),
+                "session-bind@openssh.com".to_owned()
+            ),
             ("sign_request".to_owned(), fingerprint(&key(5))),
             ("sign_request".to_owned(), fingerprint(&key(3))),
         ]

@@ -100,7 +100,9 @@ pub(crate) trait AgentUseReporter: Send + Sync {
     /// A sign of a distro key goes to the agent now (`key` its
     /// fingerprint): if the launch ends before its outcome is reported, the
     /// daemon still knows it was open.
-    fn sign_started(&self, _key: &str) {}
+    /// Waits for room, so that the start is not lost: the daemon then
+    /// knows the sign is open even when the launch ends before its outcome.
+    async fn sign_started(&self, _key: &str) {}
 }
 
 /// The Windows side of one box connection: the agent behind one `agent`
@@ -291,7 +293,7 @@ impl MergedUpstream {
                 // A request cancelled before the agent answered is still
                 // reported, as canceled.
                 let fingerprint = key_fingerprint(blob);
-                self.reporter.sign_started(&fingerprint);
+                self.reporter.sign_started(&fingerprint).await;
                 let mut pending = PendingReport {
                     reporter: self.reporter.as_ref(),
                     key: Some(fingerprint),
@@ -350,6 +352,11 @@ impl Drop for PendingReport<'_> {
 
 #[async_trait::async_trait]
 impl AgentUpstream for MergedUpstream {
+    /// Its FAILURE is its own refusal as often as an agent's.
+    fn is_agent(&self) -> bool {
+        false
+    }
+
     async fn round_trip(&self, request: &[u8]) -> Result<Vec<u8>> {
         let Some(payload) = validated_reply_payload(request) else {
             bail!("a request frame that does not parse");
@@ -738,14 +745,15 @@ impl AgentUseReporter for HelperChannel {
         self.count(op, "-", "rate_limited");
     }
 
-    fn sign_started(&self, key: &str) {
+    async fn sign_started(&self, key: &str) {
         if self
             .mux
-            .try_report_usage(serde_json::json!({"agentUse": {
+            .report_usage(serde_json::json!({"agentUse": {
                 "op": "sign_request",
                 "key": key,
                 "decision": "started",
             }}))
+            .await
             .is_err()
         {
             self.not_sent();

@@ -468,3 +468,69 @@ async fn requests_refused_for_the_rate_are_logged_as_the_helpers_with_a_count() 
     );
     assert_eq!(field(&line, "count").as_deref(), Some("7"), "{line}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_session_bind_refusal_is_named_as_on_every_other_launch() {
+    let (logs, _s, _guard) = reported(agent_use(
+        "refused:27",
+        "session-bind@openssh.com",
+        "refuse",
+    ))
+    .await;
+    let line = the_line(&logs);
+    assert_eq!(
+        field(&line, "request").as_deref(),
+        Some("extension:session-bind@openssh.com"),
+        "{line}"
+    );
+    assert_eq!(field(&line, "key").as_deref(), Some("-"), "{line}");
+    assert_eq!(field(&line, "source").as_deref(), Some("helper"), "{line}");
+}
+
+/// Signs started for more keys than are kept one by one share a bucket; an
+/// outcome for a key that never started, or one named `other`, does not
+/// take it down.
+#[tokio::test(start_paused = true)]
+async fn an_outcome_of_a_key_never_started_leaves_the_shared_bucket_alone() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 20).await;
+    let keys = SIGNS_COUNTED_KEYS + 3;
+    let mut sent = 0;
+    while sent < keys {
+        let mut burst = Vec::new();
+        for n in sent..(sent + 30).min(keys) {
+            burst.extend(wire::report(&agent_use(
+                "sign_request",
+                &format!("SHA256:k{n}"),
+                "started",
+            )));
+        }
+        sent = (sent + 30).min(keys);
+        s.raw.send(&burst).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut burst = wire::report(&agent_use("sign_request", "SHA256:never", "allow"));
+    burst.extend(wire::report(&agent_use("sign_request", "other", "allow")));
+    burst.extend(wire::report(&agent_use("sign_request", "other", "started")));
+    burst.extend(wire::report(&agent_use("sign_request", "other", "allow")));
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    drop(s.raw);
+    tokio::time::timeout(5 * SECOND, s.end)
+        .await
+        .unwrap()
+        .unwrap();
+    let open = logs.lines_with("open when the channel ended");
+    let summed: u64 = open
+        .iter()
+        .map(|line| field(line, "count").unwrap().parse::<u64>().unwrap())
+        .sum();
+    // Every key started and never done is still open at the end.
+    assert_eq!(summed, keys as u64, "{}", logs.text());
+    let other = open
+        .iter()
+        .find(|line| field(line, "key").as_deref() == Some("other"))
+        .expect("the shared bucket");
+    assert_eq!(field(other, "count").as_deref(), Some("3"), "{other}");
+}

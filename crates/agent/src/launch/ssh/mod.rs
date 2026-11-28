@@ -112,6 +112,13 @@ impl AgentPolicy {
 #[async_trait]
 pub(crate) trait AgentUpstream: Send + Sync {
     async fn round_trip(&self, request: &[u8]) -> Result<Vec<u8>>;
+
+    /// Whether a FAILURE reply is an agent's own refusal (a real agent), or
+    /// a refusal this side made for its own reasons (the merge of a box in
+    /// a distro: a key no agent listed, an agent that did not answer).
+    fn is_agent(&self) -> bool {
+        true
+    }
 }
 
 /// Whether the owner of a brokered connection still stands behind it: for
@@ -531,7 +538,9 @@ impl AgentLines {
     fn count_session_bind(&self, started: tokio::time::Instant) {
         let op_name = format!("refused:{SSH_AGENTC_EXTENSION}");
         if let Some(sink) = &self.refusals {
-            sink(&op_name, "-", "refuse");
+            // The extension's name goes along, so that the daemon names it
+            // as the broker does.
+            sink(&op_name, "session-bind@openssh.com", "refuse");
         }
         self.count(SSH_AGENTC_EXTENSION, "refuse", started);
     }
@@ -973,7 +982,11 @@ where
                 // The agent answered a sign with a refusal (a key it keeps
                 // for other destinations, a confirmation declined).
                 let decision = if op == SSH_AGENTC_SIGN_REQUEST && reply == FAILURE_FRAME {
-                    "agent_refused"
+                    if upstream.is_agent() {
+                        "agent_refused"
+                    } else {
+                        "failure"
+                    }
                 } else {
                     "allow"
                 };

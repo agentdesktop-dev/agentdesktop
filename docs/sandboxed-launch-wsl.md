@@ -261,7 +261,10 @@ How agent use is logged by the daemon:
   counted: at most one line per second for each outcome (`allow`,
   `upstream_unreachable`), with `count`. Refused `session-bind@openssh.com`
   extensions, which OpenSSH asks for on every connection, are counted the
-  same way. This also holds for launches on Windows and Linux.
+  same way. This also holds for launches on Windows and Linux. The
+  session-bind refusal has the same form wherever it is logged:
+  `request=extension:session-bind@openssh.com` and `key="-"`, for a box on
+  Windows, on Linux and in a distro.
 - Agent requests from the box are limited per launch: signs to 10 a
   second with a burst of 20, lists and all other requests together to 20 a
   second with a burst of 40. One ssh connection makes one list, one sign
@@ -299,10 +302,17 @@ How agent use is logged by the daemon:
   connections the agent socket closed (`op_name="connection"`,
   `decision="over_cap"` or `"other_uid"`) and notices
   (`decision="no_allowed_key"`, `"list_cut"`).
-- The helper tells the daemon when it sends a sign to the distro agent. A
-  sign still open when the launch ends (its session was revoked, the daemon
-  stops) is logged then, as `canceled`, with the line "open when the channel
-  ended".
+- The helper tells the daemon when it sends a sign to the distro agent,
+  waiting for room on the channel as for the sign's outcome. A sign still
+  open when the launch ends (its session was revoked, the daemon stops) is
+  logged then, as `canceled`, with the line "open when the channel ended".
+  A start the helper could not send because the channel had ended is
+  counted with the reports it could not send; after a revocation that count
+  does not reach the daemon either.
+- The helper's own log line for a sign answered with a refusal says
+  `decision=failure`: the refusal may come from either agent or from the
+  helper itself (a key not listed, an agent down). The daemon's line above
+  names the source.
 - The helper sends a sign's reply to the box only after the report of the
   sign is queued on the channel. One case is not logged: a sign completed
   at the instant the launch is revoked or the daemon stops (the report is

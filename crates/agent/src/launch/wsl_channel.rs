@@ -320,9 +320,15 @@ struct Reports {
     /// Signs of distro keys the helper said it started and has not yet
     /// reported as done, by key.
     signs_open: std::collections::BTreeMap<String, u64>,
+    /// The keys whose open signs are counted under `other`, with their
+    /// counts, so that only their outcomes take them off it.
+    signs_open_other: std::collections::BTreeMap<String, u64>,
     #[cfg(test)]
     origin: tokio::time::Instant,
 }
+
+/// The keys whose open signs are kept apart under `other`.
+const SIGNS_OPEN_OTHER_KEYS: usize = 1024;
 
 /// The outcomes a sign report can have; any other text is counted as
 /// `other`.
@@ -341,6 +347,7 @@ impl Reports {
             signs_logged: 0,
             signs_counted: std::collections::BTreeMap::new(),
             signs_open: std::collections::BTreeMap::new(),
+            signs_open_other: std::collections::BTreeMap::new(),
             #[cfg(test)]
             origin: tokio::time::Instant::now(),
         }
@@ -427,14 +434,21 @@ impl Reports {
         if used.op == "sign_request" && used.decision == "started" {
             // Not logged: remembered until its outcome comes, so that a sign
             // still open when the channel ends is logged then.
-            let key = if self.signs_open.len() < SIGNS_COUNTED_KEYS
-                || self.signs_open.contains_key(&used.key)
+            // A key named `other` is kept apart like any key past the bound,
+            // so that it cannot take down the bucket of those.
+            if used.key != "other"
+                && (self.signs_open.len() < SIGNS_COUNTED_KEYS
+                    || self.signs_open.contains_key(&used.key))
             {
-                used.key.clone()
+                *self.signs_open.entry(used.key.clone()).or_default() += used.count;
+            } else if self.signs_open_other.len() < SIGNS_OPEN_OTHER_KEYS
+                || self.signs_open_other.contains_key(&used.key)
+            {
+                *self.signs_open_other.entry(used.key.clone()).or_default() += used.count;
+                *self.signs_open.entry("other".to_owned()).or_default() += used.count;
             } else {
-                "other".to_owned()
-            };
-            *self.signs_open.entry(key).or_default() += used.count;
+                tracing::debug!(launch_id = %self.launch_id, "WSL channel: a sign start beyond the bound of open keys was not kept");
+            }
             return;
         }
         if used.op == "sign_request" && used.decision != "refuse" {
@@ -494,6 +508,14 @@ impl Reports {
             .strip_prefix("refused:")
             .and_then(|number| number.parse::<u8>().ok())
             .map(crate::launch::ssh::agent_message_name);
+        // The routine session-bind refusal is named as the broker names it
+        // for launches on Windows and Linux; its key is no key.
+        let session_bind = request == Some("extension") && used.key == "session-bind@openssh.com";
+        let (request, key) = if session_bind {
+            (Some("extension:session-bind@openssh.com"), "-")
+        } else {
+            (request, used.key.as_str())
+        };
         match request {
             Some(request) => tracing::info!(
                 launch_id = %self.launch_id,
@@ -501,7 +523,7 @@ impl Reports {
                 op_name = ?used.op,
                 request,
                 decision = ?used.decision,
-                key = ?used.key,
+                key = ?key,
                 count = used.count,
                 "WSL launch: ssh agent use, as its helper reports"
             ),
@@ -519,10 +541,18 @@ impl Reports {
 
     /// A sign of `key` ended: it is no longer open.
     fn sign_done(&mut self, key: &str, count: u64) {
-        let key = if self.signs_open.contains_key(key) {
-            key
+        // `other` is taken down only by an outcome of a key counted there.
+        let (key, count) = if self.signs_open.contains_key(key) && key != "other" {
+            (key, count)
+        } else if let Some(open) = self.signs_open_other.get_mut(key) {
+            let done = count.min(*open);
+            *open -= done;
+            if *open == 0 {
+                self.signs_open_other.remove(key);
+            }
+            ("other", done)
         } else {
-            "other"
+            return;
         };
         if let Some(open) = self.signs_open.get_mut(key) {
             *open = open.saturating_sub(count);
