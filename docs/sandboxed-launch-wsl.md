@@ -209,7 +209,7 @@ holds no key.
 box ssh -> SSH_AUTH_SOCK = <launch>/ssh/agent.sock (helper)
              -> Windows OpenSSH agent: a stream of the channel, filtered by the daemon
              -> your distro ssh agent (SSH_AUTH_SOCK of the launching shell), filtered by the helper
-box ssh -> ProxyCommand agentdesktop --box-ssh-relay 10.0.2.2:<port> ssh-leg-<n>.agentdesktop.invalid:22
+box ssh -> ProxyCommand <helper binary> --box-ssh-relay 10.0.2.2:<port> ssh-leg-<n>.agentdesktop.invalid:<ssh's port>
              -> forwarder -> channel -> relay on Windows -> host:22
 ```
 
@@ -223,9 +223,13 @@ box ssh -> ProxyCommand agentdesktop --box-ssh-relay 10.0.2.2:<port> ssh-leg-<n>
   launch (`StrictHostKeyChecking accept-new`). `known_hosts` holds the
   daemon's lines first, then your distro entries for the same hosts
   (`ssh-keygen -F`).
-- The box's ssh reaches a host through the agentdesktop binary of the distro
-  (`--box-ssh-relay`), the forwarder and the channel. The daemon dials the
-  host itself, only for the hosts of the snapshot and only on port 22.
+- The box's ssh reaches a host through the agentdesktop binary the launcher
+  started (`--box-ssh-relay`): with the packaged launchers that is
+  `/usr/local/bin/agentdesktop` or `/usr/bin/agentdesktop`, whichever the
+  launcher names. Then through the forwarder and the channel. The daemon
+  dials the host itself, only for the hosts of the snapshot and only on
+  port 22. The daemon dials before the box's connection is answered, so a
+  host it cannot reach is refused with the reason.
 - The agent socket serves only your uid and at most 8 connections. The box
   can list keys and sign. Adding, removing, locking and extension requests
   are refused.
@@ -248,9 +252,31 @@ Where the keys come from:
 - The ssh agent of the shell that starts the launch in the distro (its
   `SSH_AUTH_SOCK`). The helper filters its keys with the keys of the grant.
   The daemon logs the use of this agent with `source="distro"`, as the
-  helper reports it. Every sign is logged. Lists are counted: at most one
-  line per second for each outcome, with `count`. A sign still waiting when
-  the box ends is logged as `cancelled`.
+  helper reports it.
+
+How agent use is logged by the daemon:
+
+- Windows agent: one line per sign, as for a launch on Windows. Lists are
+  counted: at most one line per second for each outcome (`allow`,
+  `upstream_unreachable`), with `count`. This also holds for launches on
+  Windows and Linux.
+- Distro agent: signs are logged one by one, up to 100 a second per launch;
+  more are counted by key and outcome and written the next second and when
+  the launch ends. Lists are counted like the Windows agent's. Outcomes:
+  `allow`, `agent_refused` (the agent answered and refused, for example a
+  key added with a destination constraint), `upstream_unreachable` (no
+  answer, or not one that can be read), `cancelled` (the box went away
+  while the sign waited).
+- Refusals in the helper (adding, removing, locking, extensions, a sign for
+  a key that was not listed or is outside the keys) are logged with
+  `source="helper"` and `decision="refuse"`, counted like lists. So are box
+  connections the agent socket closed (`op_name="connection"`,
+  `decision="over_cap"` or `"other_uid"`).
+- The helper sends a sign's reply to the box only after the report of the
+  sign is queued on the channel. One case is not logged: a sign completed
+  at the instant the launch is revoked or the daemon stops (the report is
+  queued, the daemon no longer reads it). Reports the helper could not send
+  are counted and logged by the daemon with the end of the launch.
 
 A list asks both agents at once, 5 seconds each. An agent that is not
 running, locked, slow or answering wrongly lists nothing; the other agent's
@@ -258,15 +284,20 @@ keys are still listed. A key held by both agents is listed once and signed
 by the Windows agent. A key that was not listed is not signed.
 
 When no agent holds an allowed key, the box's ssh offers no key and the
-server answers `Permission denied (publickey)`. The helper then prints one
-line on your terminal, once per launch, for example:
+server answers `Permission denied (publickey)`. The helper lists both
+agents once before the box starts. If that list is empty, it prints one
+line on your terminal before the program starts, one of:
 
 ```
 agentdesktop: git over ssh: the Windows OpenSSH agent holds no key the policy allows, and this shell has no ssh agent (SSH_AUTH_SOCK is not set); start the Windows ssh-agent service and add a key, or start an agent in the distro
+agentdesktop: git over ssh: neither the Windows OpenSSH agent nor the ssh agent of this shell holds a key the policy allows; start the Windows ssh-agent service and add a key, or add an allowed key to the agent in the distro
 ```
 
 The usual causes: the Windows `ssh-agent` service is not running, no agent
-runs in the distro, or the keys there are not in `git.ssh.keys`.
+runs in the distro, or the keys there are not in `git.ssh.keys`. Nothing
+is written to the terminal while the program runs: if a list becomes empty
+later, the daemon logs it (`decision="no_allowed_key"`). The list before
+the start takes at most a few seconds, and only when an agent is slow.
 
 The box's ssh uses only the `ssh_config` of the launch. Your `~/.ssh/config`
 and the system's ssh configuration are not read in the box, and the box
@@ -274,20 +305,35 @@ cannot read `~/.ssh`.
 
 Limits:
 
-- Port 22 only.
+- Port 22 only. `ssh -p 2222 host` or a remote `ssh://host:2222/...` is
+  refused by the connector: `agentdesktop: git over ssh in the box reaches
+  port 22 only; port 2222 was asked for`.
 - The host name must resolve on Windows: the daemon dials the leg. A host
   only the distro knows (its `/etc/hosts`, a DNS server only the distro
-  uses) fails with the leg's connect error.
+  uses) fails with a line that names the cause, for example `agentdesktop:
+  the launch listener refused the ssh leg ssh-leg-1.agentdesktop.invalid:22:
+  HTTP/1.1 502 Bad Gateway: agentdesktop proxy: cannot connect to
+  distro-only.example:22: <the resolver's error>; the host name is resolved
+  where the agentdesktop daemon runs, not in the box`. The daemon logs the
+  leg with `outcome=failed` and the reason.
+- A host that is not in `git.ssh.hosts`: git says `fatal: remote error: ssh
+  remotes are not enabled for this host; use the https remote or add the
+  host to daemon.containment.git.ssh.hosts`; a plain `ssh` to it says
+  `ssh: Could not resolve hostname <host>` (the box has no DNS).
 - Keys added with destination constraints (`ssh-add -h`) cannot sign: they
   need the `session-bind` extension, which the box's agent refuses.
-- The box is offered at most 256 keys, the Windows agent's first. If the
-  agents hold more, the helper prints one line once per launch, and the
-  keys after the 256th are not offered.
+- The box is offered at most 256 keys, and at most 256 KiB of key list, the
+  Windows agent's keys first. If the agents hold more, the helper says so
+  once per launch (before the program starts, or later in the daemon log),
+  and the keys after the cut are not offered.
 - `ssh` must be installed in the distro, and the agentdesktop binary must be
   inside a read-only grant of the box (`/usr/bin/agentdesktop` is). Otherwise
   the helper prints one line and the launch runs without git over ssh.
 - Hosts and keys are those of the launch's grant. A configuration reload on
   Windows does not change a running launch.
+- When the launch's session is revoked or expires, open legs are cut and
+  logged with `outcome=canceled`, and the launch ends with the line "the
+  launch's session was revoked or expired; the launch ends".
 
 What a user in the distro can and cannot do:
 
@@ -370,16 +416,23 @@ The daemon logs each change of a distro's scanner state: to `ok` at info,
 to any other state at warn with the reason. An unchanged state is not
 logged again.
 
-Once an hour, and on the first scan after a distro appears in the running
-list, the scanner also reports the posture: whether each program has a WSL
-launcher, whether it names an executable, and for each watched path whether
-it is there, owned by root, and writable by another account.
+Once an hour, on the first scan after a distro appears in the running
+list, and on the first scan after a new path is watched (a launch reported
+an executable), the scanner also reports the posture: whether each program
+has a WSL launcher, whether it names an executable, and for each watched
+path whether it is there, owned by root, and writable by another account.
+Until the posture of a path has been asked for, its three facts are empty.
+The scanner looks for launchers in `/usr/local/bin` only: a launcher
+elsewhere (for example `/usr/bin`) shows as `launcherPresent: false`,
+though its executable is watched from its first launch on.
 
 `daemon-info` reports the result per distro under `containment.wslDistros`:
 the scanner state (`ok`, `missing`, `failed`, `timeout`, `tooOld`), the time
 of the scan, the agentdesktop version in the distro, and per program the
 watched paths, the posture and the violation count. A distro that stopped
-keeps its last result. The counts start at zero when the daemon restarts.
+keeps its last result; one that is no longer registered (unregistered) is
+dropped. The counts start at zero when the daemon restarts. A failed call
+with nothing on standard error names what its standard output began with.
 
 What the scan does not do:
 
