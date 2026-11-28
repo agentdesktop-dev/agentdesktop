@@ -390,3 +390,89 @@ async fn a_windows_sign_is_logged_with_the_session_in_the_shape_of_a_native_one(
     assert!(field(line, "source").is_none(), "{line}");
     assert!(!logs.text().contains(SIGN_PAYLOAD_MARKER));
 }
+
+// --- Streams the helper gives up on, and refusals in numbers
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_the_helper_resets_while_its_request_waits_frees_its_place_at_once() {
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.windows.set(Behavior::Hang);
+    for n in 0..AGENT_STREAMS_PER_LAUNCH as u32 {
+        r.open(1 + 2 * n).await;
+        r.send(1 + 2 * n, &sign_request(&key(1))).await;
+    }
+    for _ in 0..100 {
+        if r.windows.calls() == AGENT_STREAMS_PER_LAUNCH {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.windows.calls(), AGENT_STREAMS_PER_LAUNCH);
+    // The agent answers again; the helper gives up on the first stream.
+    r.windows.set(Behavior::Up);
+    r.raw.send(&wire::rst(1, 5)).await;
+    let reset_at = tokio::time::Instant::now();
+    let ninth = 1 + 2 * AGENT_STREAMS_PER_LAUNCH as u32;
+    let answer = r.ask(ninth, &list_request()).await;
+    assert_eq!(keys_of(&answer), vec![key(1)]);
+    assert!(
+        reset_at.elapsed() <= SECOND,
+        "the place came free only after {:?}",
+        reset_at.elapsed()
+    );
+}
+
+fn refusal_lines(logs: &LogCapture) -> Vec<String> {
+    logs.lines_with("ssh agent stream refused")
+}
+
+#[tokio::test(start_paused = true)]
+async fn streams_refused_over_the_budget_are_logged_once_a_second_with_a_count() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    for n in 0..AGENT_STREAMS_PER_LAUNCH as u32 {
+        let answer = r.ask(1 + 2 * n, &list_request()).await;
+        assert_eq!(keys_of(&answer), vec![key(1)]);
+    }
+    let first = 1 + 2 * AGENT_STREAMS_PER_LAUNCH as u32;
+    let mut burst = Vec::new();
+    // Fewer than the channel's own stream limit, so every one reaches the
+    // launch's agent streams.
+    for n in 0..150u32 {
+        burst.extend(wire::open(first + 2 * n, AGENT));
+    }
+    r.raw.send(&burst).await;
+    let last = first + 2 * 149;
+    let seen = r
+        .raw
+        .until(5 * SECOND, |got| got.frame_type == 5 && got.stream == last)
+        .await;
+    assert!(seen.is_some(), "the refusals were not all answered");
+    assert_eq!(refusal_lines(&logs).len(), 1, "{}", logs.text());
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.raw.send(&wire::open(last + 2, AGENT)).await;
+    let gone = r.answer(last + 2).await;
+    assert!(matches!(gone, Answer::Gone(_)), "{gone:?}");
+    let lines = refusal_lines(&logs);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(field(&lines[1], "not_logged").as_deref(), Some("149"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_streams_of_a_launch_without_ssh_hosts_are_refused_with_few_log_lines() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], false).await;
+    let mut burst = Vec::new();
+    for n in 0..100u32 {
+        burst.extend(wire::open(1 + 2 * n, AGENT));
+    }
+    r.raw.send(&burst).await;
+    let seen = r
+        .raw
+        .until(5 * SECOND, |got| got.frame_type == 5 && got.stream == 199)
+        .await;
+    assert!(seen.is_some());
+    assert_eq!(refusal_lines(&logs).len(), 1, "{}", logs.text());
+    assert_eq!(r.windows.calls(), 0);
+}

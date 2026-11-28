@@ -9,7 +9,8 @@
 //! never reaches the Windows agent, and operations other than list and sign
 //! are refused.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::{
     AgentPolicy, AgentUpstream, ConnectionBudget, Liveness, MAX_AGENT_CONNECTIONS,
@@ -21,6 +22,44 @@ use crate::launch::wsl_channel::StreamServer;
 /// Agent streams one launch may have open at once.
 pub(crate) const AGENT_STREAMS_PER_LAUNCH: usize = MAX_AGENT_CONNECTIONS;
 
+/// Refused agent streams of a launch, logged at most once a second: the
+/// first of a second with the count of those not logged before it.
+pub(crate) struct RefusedStreams {
+    launch_id: String,
+    state: Mutex<(Option<tokio::time::Instant>, u64)>,
+}
+
+impl RefusedStreams {
+    pub(crate) fn new(launch_id: String) -> Self {
+        Self {
+            launch_id,
+            state: Mutex::new((None, 0)),
+        }
+    }
+
+    fn refused(&self, stream: u32, reason: &str) {
+        let now = tokio::time::Instant::now();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (last, not_logged) = &mut *state;
+        if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+            *not_logged += 1;
+            return;
+        }
+        *last = Some(now);
+        let earlier = std::mem::take(not_logged);
+        tracing::info!(
+            launch_id = %self.launch_id,
+            stream,
+            reason,
+            not_logged = earlier,
+            "ssh agent stream refused"
+        );
+    }
+}
+
 /// The agent streams of one launch.
 pub(crate) struct AgentStreams {
     policy: AgentPolicy,
@@ -29,6 +68,7 @@ pub(crate) struct AgentStreams {
     budget: ConnectionBudget,
     session_id: String,
     launch_id: String,
+    refused: RefusedStreams,
 }
 
 impl AgentStreams {
@@ -48,6 +88,7 @@ impl AgentStreams {
             liveness,
             budget: ConnectionBudget::new(AGENT_STREAMS_PER_LAUNCH),
             session_id,
+            refused: RefusedStreams::new(launch_id.clone()),
             launch_id,
         }
     }
@@ -57,12 +98,8 @@ impl AgentStreams {
     /// which resets it.
     pub(crate) fn serve(&self, stream: Stream) {
         let Some(permit) = self.budget.try_acquire() else {
-            tracing::info!(
-                session = %self.session_id,
-                launch_id = %self.launch_id,
-                stream = stream.id(),
-                "ssh agent stream refused: the launch has {AGENT_STREAMS_PER_LAUNCH} open"
-            );
+            self.refused
+                .refused(stream.id(), "the launch has eight agent streams open");
             return;
         };
         if !self.liveness.live() {
@@ -73,19 +110,25 @@ impl AgentStreams {
         let liveness = self.liveness.clone();
         let session_id = self.session_id.clone();
         let launch_id = self.launch_id.clone();
-        // The task ends with the stream, or within a poll of the session
-        // ending; the stream is reset when it is dropped.
+        // The task ends with the stream: when the helper ends or resets it
+        // (also while a request waits on the agent, which frees the place
+        // at once), or within a poll of the session ending. The stream is
+        // reset when it is dropped.
+        let ended = stream.ended();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = broker_connection_live(
+            let broker = broker_connection_live(
                 stream,
                 windows_agent.as_ref(),
                 &policy,
                 liveness.as_ref(),
                 &session_id,
                 &launch_id,
-            )
-            .await;
+            );
+            tokio::select! {
+                _ = broker => {}
+                () = ended => {}
+            }
         });
     }
 }
@@ -96,11 +139,26 @@ impl AgentStreams {
 pub(crate) struct SshChannelStreams {
     relay: Arc<dyn StreamServer>,
     agent: Option<Arc<AgentStreams>>,
+    refused: RefusedStreams,
 }
 
 impl SshChannelStreams {
+    #[cfg(test)]
     pub(crate) fn new(relay: Arc<dyn StreamServer>, agent: Option<Arc<AgentStreams>>) -> Self {
-        Self { relay, agent }
+        Self::for_launch(relay, agent, "-".to_owned())
+    }
+
+    /// `new`, naming the launch in the log lines of refused streams.
+    pub(crate) fn for_launch(
+        relay: Arc<dyn StreamServer>,
+        agent: Option<Arc<AgentStreams>>,
+        launch_id: String,
+    ) -> Self {
+        Self {
+            relay,
+            agent,
+            refused: RefusedStreams::new(launch_id),
+        }
     }
 }
 
@@ -112,7 +170,11 @@ impl StreamServer for SshChannelStreams {
                 Some(agent) => agent.serve(stream),
                 // A launch without ssh hosts has no agent: the stream is
                 // dropped, which resets it.
-                None => drop(stream),
+                None => {
+                    self.refused
+                        .refused(stream.id(), "the launch has no ssh hosts");
+                    drop(stream);
+                }
             },
         }
     }

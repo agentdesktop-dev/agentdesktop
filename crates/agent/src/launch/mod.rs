@@ -2010,7 +2010,7 @@ fn grant_wsl_launch(
             host: state.host.clone(),
             handle: handle.clone(),
         }),
-        streams: Arc::new(ssh::agent_streams::SshChannelStreams::new(
+        streams: Arc::new(ssh::agent_streams::SshChannelStreams::for_launch(
             entry,
             ssh.as_ref().map(|ssh| {
                 Arc::new(ssh::agent_streams::AgentStreams::new(
@@ -2025,6 +2025,7 @@ fn grant_wsl_launch(
                     launch_id.clone(),
                 ))
             }),
+            launch_id.clone(),
         )),
         stopping,
     });
