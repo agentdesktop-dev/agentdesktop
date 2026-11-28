@@ -784,22 +784,20 @@ mod what_the_scanner_must_not_do {
     }
 }
 
-/// The deadline ends a scanner that blocks on its input.
+/// Forks a child that runs `prepare`, arms a one-second deadline and blocks
+/// reading a pipe that never ends; returns its wait status, or panics when
+/// it is still running after five seconds.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_scanner_blocked_on_its_input_ends_itself_at_its_deadline() {
-    assert!(
-        std::time::Duration::from_secs(u64::from(SCANNER_DEADLINE_SECONDS))
-            < crate::launch::wsl_scan::WSL_SCAN_TIMEOUT
-    );
+fn blocked_child_status(prepare: fn()) -> i32 {
     let mut fds = [0; 2];
     // SAFETY: `fds` has room for the two descriptors.
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    // SAFETY: the child only rearranges descriptors, arms the alarm, reads
-    // and exits; it never returns into the test harness.
+    // SAFETY: the child only rearranges its signal state and descriptors,
+    // arms the alarm, reads and exits; it never returns into the harness.
     let child = unsafe { libc::fork() };
     assert!(child >= 0);
     if child == 0 {
+        prepare();
         // SAFETY: both descriptors are valid in the child.
         unsafe {
             libc::dup2(fds[0], 0);
@@ -820,10 +818,11 @@ fn a_scanner_blocked_on_its_input_ends_itself_at_its_deadline() {
             break;
         }
         if std::time::Instant::now() > deadline {
-            // SAFETY: the child is ours.
+            // SAFETY: the child and the descriptors are ours.
             unsafe {
                 libc::kill(child, libc::SIGKILL);
                 libc::waitpid(child, &mut status, 0);
+                libc::close(fds[0]);
                 libc::close(fds[1]);
             }
             panic!("the scanner did not end at its deadline");
@@ -835,6 +834,72 @@ fn a_scanner_blocked_on_its_input_ends_itself_at_its_deadline() {
         libc::close(fds[0]);
         libc::close(fds[1]);
     }
+    status
+}
+
+/// The deadline ends a scanner that blocks on its input.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scanner_blocked_on_its_input_ends_itself_at_its_deadline() {
+    assert!(
+        std::time::Duration::from_secs(u64::from(SCANNER_DEADLINE_SECONDS))
+            < crate::launch::wsl_scan::WSL_SCAN_TIMEOUT
+    );
+    let status = blocked_child_status(|| {});
     assert!(libc::WIFSIGNALED(status), "status {status}");
     assert_eq!(libc::WTERMSIG(status), libc::SIGALRM);
+}
+
+/// A scanner started with SIGALRM ignored and blocked (both survive exec)
+/// still ends at its deadline.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scanner_started_with_the_alarm_ignored_and_blocked_still_ends_at_its_deadline() {
+    let status = blocked_child_status(|| {
+        // SAFETY: plain system calls on the child's own signal state.
+        unsafe {
+            libc::signal(libc::SIGALRM, libc::SIG_IGN);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGALRM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+    });
+    assert!(libc::WIFSIGNALED(status), "status {status}");
+    assert_eq!(libc::WTERMSIG(status), libc::SIGALRM);
+}
+
+#[cfg(unix)]
+mod path_rules {
+    use super::fixture::Host;
+    use super::*;
+
+    #[test]
+    fn a_launcher_executable_with_an_invisible_character_names_none() {
+        let host = Host::new();
+        host.launcher(
+            "claude",
+            "#!/bin/sh\nexec agentdesktop wsl-run --launcher \"$0\" --executable /opt/cla\u{202e}ude claude -- \"$@\"\n",
+        );
+        let answer = host.scan(&request(true, vec![watch("claude-code", &[])]));
+        let launcher = &answer.launchers.unwrap().programs["claude-code"];
+        assert!(launcher.is_wsl_launcher);
+        assert_eq!(launcher.executable, None);
+    }
+
+    #[test]
+    fn a_duplicate_path_does_not_count_against_the_limit_of_watched_paths() {
+        let host = Host::new();
+        let mut paths: Vec<String> = (0..MAX_WATCHED_PATHS)
+            .map(|index| format!("/opt/p{index}/claude"))
+            .collect();
+        paths.push(paths[0].clone());
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let answer = host.scan(&request(false, vec![watch("claude-code", &refs)]));
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        paths.push("/opt/one-more/claude".to_owned());
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let answer = host.scan(&request(false, vec![watch("claude-code", &refs)]));
+        assert_eq!(answer.errors.len(), 1, "{:?}", answer.errors);
+    }
 }

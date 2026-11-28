@@ -180,15 +180,16 @@ fn scan_and_blindness(request: &ScanRequest, env: &ScanEnv) -> (ScanAnswer, Opti
         .flat_map(|program| program.paths.iter().cloned())
         .chain(launcher_paths)
     {
+        if watched.contains(&path) {
+            continue;
+        }
         if watched.len() >= MAX_WATCHED_PATHS {
             errors.push(format!(
                 "more than {MAX_WATCHED_PATHS} watched paths; the rest are not scanned"
             ));
             break;
         }
-        if !watched.contains(&path) {
-            watched.push(path);
-        }
+        watched.push(path);
     }
     let (processes, blind) = if watched.is_empty() {
         (Vec::new(), None)
@@ -443,9 +444,24 @@ fn shell_words(line: &str) -> Vec<String> {
     words
 }
 
-/// An absolute path without control characters, of a sane length.
+/// An absolute path of a sane length, without control, invisible or
+/// direction-changing characters (it is shown in daemon-info as it is).
 pub(crate) fn launch_path_ok(path: &str) -> bool {
-    path.starts_with('/') && path.len() <= MAX_PATH_BYTES && !path.chars().any(char::is_control)
+    path.starts_with('/') && path.len() <= MAX_PATH_BYTES && !path.chars().any(hidden_or_control)
+}
+
+/// Characters that change how text reads without showing: controls, line
+/// and paragraph separators and other whitespace than the space, zero-width
+/// characters and marks, and bidirectional embeddings, overrides and
+/// isolates.
+pub(crate) fn hidden_or_control(ch: char) -> bool {
+    ch.is_control()
+        || (ch.is_whitespace() && ch != ' ')
+        || matches!(ch,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{feff}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}')
 }
 
 /// The longest path the scan handles, in bytes: Linux's `PATH_MAX`.
@@ -543,8 +559,17 @@ pub(crate) fn run_stdio() -> i32 {
 /// one blocked in a read.
 #[cfg(target_os = "linux")]
 fn arm_deadline(seconds: u32) {
-    // SAFETY: alarm has no preconditions.
+    // The disposition and the mask are inherited across exec: whoever
+    // started the scanner may have ignored or blocked SIGALRM. Both are
+    // reset first, so that the alarm does end the process.
+    // SAFETY: plain system calls on this process's own signal state; the
+    // set is initialised by sigemptyset before it is used.
     unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGALRM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
         libc::alarm(seconds);
     }
 }
@@ -568,9 +593,11 @@ fn read_request() -> std::io::Result<String> {
 fn own_binary_check() -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
 
-    let path = std::env::current_exe()
-        .map_err(|error| format!("{OWNER_REFUSAL}: find its own executable: {error}"))?;
-    let metadata = std::fs::metadata(&path)
+    // The name, for the message only.
+    let path = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+    // The file this process runs, not whatever has that name now (after an
+    // update the name may point to a new file, or the old one is deleted).
+    let metadata = std::fs::metadata("/proc/self/exe")
         .map_err(|error| format!("{OWNER_REFUSAL}: {}: {error}", path.display()))?;
     binary_owner_ok(&path, metadata.uid(), metadata.mode())
 }
