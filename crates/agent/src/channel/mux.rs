@@ -84,8 +84,12 @@ const CLOSE_GRACE: Duration = Duration::from_millis(500);
 const MAX_PENDING_REPORTS: usize = 64;
 /// `started` and `ended` received and not yet taken.
 const MAX_PENDING_LAUNCH_REPORTS: usize = 8;
-/// Sign uses of the distro agent received and not yet taken.
-const MAX_PENDING_SIGN_REPORTS: usize = 256;
+/// Sign uses of the distro agent received and not yet taken. An honest
+/// helper has at most eight box connections, each waiting until its report
+/// is in a send queue of eight.
+const MAX_PENDING_SIGN_REPORTS: usize = 32;
+/// The largest `agentUse` report kept; an honest one is a few hundred bytes.
+const MAX_AGENT_USE_REPORT_BYTES: usize = 1024;
 /// Answers the helper has received and not yet taken.
 const MAX_PENDING_ACKS: usize = 8;
 /// `RST` frames owed for refused `OPEN`s and dropped streams; an honest peer
@@ -282,6 +286,10 @@ struct State {
     reports_in: VecDeque<(ReportClass, serde_json::Value)>,
     /// Reports in `reports_in` per class: launch, sign, other.
     reports_in_counts: [usize; 3],
+    /// Reports dropped (a full class, or an `agentUse` report too large)
+    /// since the last line about them, and when that line was written.
+    reports_dropped: u64,
+    reports_dropped_logged: Option<tokio::time::Instant>,
     report_waker: Option<Waker>,
     acks_in: VecDeque<serde_json::Value>,
     ack_waker: Option<Waker>,
@@ -293,6 +301,29 @@ struct State {
 }
 
 impl State {
+    /// Counts a dropped report; one line a second at most, with the count.
+    fn report_dropped(&mut self) {
+        self.reports_dropped += 1;
+        let now = tokio::time::Instant::now();
+        if self
+            .reports_dropped_logged
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+        {
+            self.log_dropped_reports();
+            self.reports_dropped_logged = Some(now);
+        }
+    }
+
+    fn log_dropped_reports(&mut self) {
+        if self.reports_dropped > 0 {
+            tracing::warn!(
+                launch_id = %self.launch_id,
+                dropped = std::mem::take(&mut self.reports_dropped),
+                "WSL channel: reports dropped, too many were waiting or they were too large"
+            );
+        }
+    }
+
     fn take_report(&mut self) -> Option<serde_json::Value> {
         let (class, value) = self.reports_in.pop_front()?;
         self.reports_in_counts[class as usize] -= 1;
@@ -391,11 +422,13 @@ impl State {
                     ReportClass::Sign => MAX_PENDING_SIGN_REPORTS,
                     ReportClass::Other => MAX_PENDING_REPORTS,
                 };
-                if self.reports_in_counts[class as usize] < limit {
+                let too_large = value.get("agentUse").is_some()
+                    && value.to_string().len() > MAX_AGENT_USE_REPORT_BYTES;
+                if !too_large && self.reports_in_counts[class as usize] < limit {
                     self.reports_in_counts[class as usize] += 1;
                     self.reports_in.push_back((class, value));
                 } else {
-                    tracing::warn!(launch_id = %self.launch_id, "WSL channel: a report was dropped, too many are waiting");
+                    self.report_dropped();
                 }
                 if let Some(waker) = self.report_waker.take() {
                     waker.wake();
@@ -538,6 +571,7 @@ impl State {
             return false;
         }
         self.ending = Some(ending);
+        self.log_dropped_reports();
         if self.role == Role::Daemon {
             self.goaway_to_send = goaway;
         }
@@ -757,6 +791,8 @@ async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut input: R) {
         }
         if let Some(ending) = ended {
             shared.writer.notify_one();
+            // Who waits for room in a queue learns of the end at once.
+            shared.room.notify_waiters();
             shared.decided.send_replace(Some(ending));
             return;
         }
@@ -864,6 +900,8 @@ impl Mux {
             resets_out: VecDeque::new(),
             reports_in: VecDeque::new(),
             reports_in_counts: [0; 3],
+            reports_dropped: 0,
+            reports_dropped_logged: None,
             report_waker: None,
             acks_in: VecDeque::new(),
             ack_waker: None,

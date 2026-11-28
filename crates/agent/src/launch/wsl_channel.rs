@@ -29,6 +29,11 @@ const REBIND_RETRY: Duration = Duration::from_millis(2);
 /// `agentUse` reports other than signs logged per second and launch; the
 /// rest are counted. Sign reports are always logged.
 const AGENT_USE_LOGGED_PER_SECOND: u32 = 20;
+/// Sign reports logged one by one per second and launch; the rest are
+/// counted by key and outcome.
+const SIGNS_LOGGED_PER_SECOND: u32 = 100;
+/// The keys signs are counted by; further keys are counted as `other`.
+const SIGNS_COUNTED_KEYS: usize = 256;
 /// The largest count a coalesced `agentUse` report may carry.
 const AGENT_USE_MAX_COUNT: u64 = 1 << 32;
 
@@ -294,6 +299,10 @@ struct Reports {
     agent_use_second: Option<tokio::time::Instant>,
     agent_use_logged: u32,
     agent_use_skipped: u32,
+    signs_second: Option<tokio::time::Instant>,
+    signs_logged: u32,
+    /// Signs not logged one by one, counted by key and outcome.
+    signs_counted: std::collections::BTreeMap<(String, String), u64>,
 }
 
 impl Reports {
@@ -305,6 +314,9 @@ impl Reports {
             agent_use_second: None,
             agent_use_logged: 0,
             agent_use_skipped: 0,
+            signs_second: None,
+            signs_logged: 0,
+            signs_counted: std::collections::BTreeMap::new(),
         }
     }
 
@@ -370,8 +382,37 @@ impl Reports {
             tracing::debug!(launch_id = %self.launch_id, "WSL channel: a malformed agentUse report was ignored");
             return;
         };
-        if used.op != "sign_request" {
-            let now = tokio::time::Instant::now();
+        let now = tokio::time::Instant::now();
+        if used.op == "sign_request" && used.decision != "refuse" {
+            // Every sign is logged or counted: one by one up to a bound
+            // each second, the rest by key and outcome, written the next
+            // second and when the channel ends.
+            if self
+                .signs_second
+                .is_none_or(|since| now.duration_since(since) >= Duration::from_secs(1))
+            {
+                self.log_counted_signs();
+                self.signs_second = Some(now);
+                self.signs_logged = 0;
+            }
+            if self.signs_logged >= SIGNS_LOGGED_PER_SECOND {
+                let key = if self.signs_counted.len() < SIGNS_COUNTED_KEYS
+                    || self
+                        .signs_counted
+                        .contains_key(&(used.key.clone(), used.decision.clone()))
+                {
+                    used.key.clone()
+                } else {
+                    "other".to_owned()
+                };
+                *self
+                    .signs_counted
+                    .entry((key, used.decision.clone()))
+                    .or_default() += used.count;
+                return;
+            }
+            self.signs_logged += 1;
+        } else {
             let new_second = self
                 .agent_use_second
                 .is_none_or(|since| now.duration_since(since) >= Duration::from_secs(1));
@@ -388,10 +429,16 @@ impl Reports {
         }
         // The source and the launch are the daemon's own; what the helper
         // reported is cleaned text, quoted, so it can neither start a line
-        // nor pass for another field.
+        // nor pass for another field. A refusal, or an event of the box's
+        // agent socket, is the helper's own doing, not the distro agent's.
+        let source = if used.decision == "refuse" || used.op == "connection" {
+            "helper"
+        } else {
+            "distro"
+        };
         tracing::info!(
             launch_id = %self.launch_id,
-            source = "distro",
+            source,
             op_name = ?used.op,
             decision = ?used.decision,
             key = ?used.key,
@@ -400,9 +447,26 @@ impl Reports {
         );
     }
 
+    /// Logs the signs counted and not logged one by one, one line per key
+    /// and outcome.
+    fn log_counted_signs(&mut self) {
+        for ((key, decision), count) in std::mem::take(&mut self.signs_counted) {
+            tracing::info!(
+                launch_id = %self.launch_id,
+                source = "distro",
+                op_name = ?"sign_request",
+                decision = ?decision,
+                key = ?key,
+                count,
+                "WSL launch: ssh agent use, as its helper reports, counted"
+            );
+        }
+    }
+
     /// Logs the count of `agentUse` reports not logged since the last time,
     /// if any: on the next second, and when the channel ends.
     fn log_skipped(&mut self) {
+        self.log_counted_signs();
         if self.agent_use_skipped > 0 {
             tracing::info!(launch_id = %self.launch_id, skipped = self.agent_use_skipped, "WSL launch: ssh agent use reports not logged");
             self.agent_use_skipped = 0;

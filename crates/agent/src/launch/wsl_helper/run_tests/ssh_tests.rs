@@ -327,6 +327,15 @@ async fn with_agent_socket(
     let task = running_with_agent(&lab, agent_socket);
     daemon.handshake().await;
     daemon.report("started").await;
+    // Before the box starts, the helper lists the agents once; the
+    // Windows agent of this daemon holds no key.
+    let probe = daemon
+        .until(10 * SECOND, |got| got.frame_type == 2)
+        .await
+        .expect("no list before the box started");
+    let probe = probe.last().unwrap();
+    assert_eq!(probe.payload, list_request());
+    daemon.send(&wire::data(probe.stream, &frame(&identities_payload(&[]))));
     let path = launch_dir(&lab).join("ssh/agent.sock");
     wait_for(&path).await;
     let socket = tokio::net::UnixStream::connect(&path).await.unwrap();
@@ -480,7 +489,7 @@ async fn a_distro_key_the_grants_policy_does_not_allow_is_not_listed_and_never_s
 }
 
 #[tokio::test]
-async fn the_agent_socket_of_a_launch_serves_the_users_uid_only() {
+async fn the_agent_socket_of_a_launch_has_the_mode_of_the_users_alone() {
     let r = with_agent_socket(serde_json::json!(["*"]), None).await;
     let path = launch_dir(&r.lab).join("ssh/agent.sock");
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;

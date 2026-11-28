@@ -511,6 +511,10 @@ pub struct WslLaunchEnded {
     /// them than that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_paths_total: Option<u32>,
+    /// Reports of ssh agent use the helper could not send (no room, or the
+    /// channel had ended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_use_not_sent: Option<u64>,
 }
 
 /// State of the daemon's receiver for gateway usage.
@@ -1618,6 +1622,7 @@ mod tests {
             drift_paths: vec!["/a".into()],
             message: None,
             drift_paths_total: Some(100),
+            agent_use_not_sent: None,
         };
         let json = serde_json::to_value(&ended).unwrap();
         assert_eq!(json["driftPathsTotal"], 100, "{json}");
@@ -1670,6 +1675,7 @@ mod tests {
             drift_paths: Vec::new(),
             message: None,
             drift_paths_total: None,
+            agent_use_not_sent: None,
         };
         let json = serde_json::to_value(&ended).unwrap();
         assert_eq!(

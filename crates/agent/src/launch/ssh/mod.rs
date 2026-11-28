@@ -317,7 +317,7 @@ impl AgentLines {
     }
 
     /// `self`, passing every refusal to `sink` as well.
-    #[allow(dead_code)] // The helper's agent socket passes its refusals on.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn with_refusals(mut self, sink: RefusalSink) -> Self {
         self.refusals = Some(sink);
         self

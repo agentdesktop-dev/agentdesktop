@@ -872,6 +872,7 @@ async fn a_launch_path_stays_after_the_launch_ended() {
         drift_paths: vec![],
         message: None,
         drift_paths_total: None,
+        agent_use_not_sent: None,
     });
     past_two_poll_intervals().await;
     assert_eq!(h.only_launch().await.status, LaunchStatus::Exited);
@@ -891,6 +892,7 @@ async fn ended_on_the_channel_records_the_code_and_the_drift_and_revokes_the_ses
         drift_paths: vec!["/home/dev/ws/.git/config".to_owned()],
         message: Some("the box ended".to_owned()),
         drift_paths_total: Some(40),
+        agent_use_not_sent: None,
     });
     past_two_poll_intervals().await;
 

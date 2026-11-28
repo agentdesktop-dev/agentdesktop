@@ -1666,6 +1666,13 @@ impl wsl_channel::ChannelHost for WslChannelHost {
         if let Some(message) = ended.message.as_deref() {
             tracing::warn!(launch_id, %message, "WSL launch ended with a message from its helper");
         }
+        if let Some(not_sent) = ended.agent_use_not_sent.filter(|count| *count > 0) {
+            tracing::warn!(
+                launch_id,
+                not_sent,
+                "the WSL launch's helper could not report some ssh agent use"
+            );
+        }
         self.handle.ended(ended.exit_code);
     }
 

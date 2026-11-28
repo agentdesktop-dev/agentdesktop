@@ -987,6 +987,7 @@ struct Gated {
     gate: tokio::sync::Semaphore,
     reports: Reports,
     notices: Mutex<Vec<MergeNotice>>,
+    refusals: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -1003,6 +1004,20 @@ impl AgentUseReporter for Gated {
     fn notice(&self, notice: MergeNotice) {
         self.notices.lock().unwrap().push(notice);
     }
+
+    fn refused(&self, op: &str, key: &str) {
+        self.refusals
+            .lock()
+            .unwrap()
+            .push((op.to_owned(), key.to_owned()));
+    }
+
+    fn connection_refused(&self, why: &str) {
+        self.refusals
+            .lock()
+            .unwrap()
+            .push(("connection".to_owned(), why.to_owned()));
+    }
 }
 
 fn gated() -> Arc<Gated> {
@@ -1010,6 +1025,7 @@ fn gated() -> Arc<Gated> {
         gate: tokio::sync::Semaphore::new(0),
         reports: Reports::default(),
         notices: Mutex::new(Vec::new()),
+        refusals: Mutex::new(Vec::new()),
     })
 }
 
@@ -1156,6 +1172,94 @@ async fn a_connection_whose_peer_is_another_uid_is_closed_unread() {
     assert_eq!(c.windows.calls() + c.distro.calls(), 0);
     assert_eq!(c.connector.connects.load(Ordering::SeqCst), 0);
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_the_distro_agent_refuses_is_reported_as_refused_by_the_agent() {
+    let r = rig(&["*"], &[], &[(key(2), "d")]);
+    r.list().await;
+    r.distro.set(Behavior::Locked);
+    assert_eq!(r.sign(&key(2)).await, None);
+    let last = r.reports.all().pop().unwrap();
+    assert_eq!(
+        (last.op.as_str(), last.decision.as_str()),
+        ("sign_request", "agent_refused")
+    );
+    r.distro.set(Behavior::Down);
+    assert_eq!(r.sign(&key(2)).await, None);
+    assert_eq!(
+        r.reports.all().pop().unwrap().decision,
+        "upstream_unreachable"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_cancelled_while_its_report_waits_for_room_is_reported_as_cancelled() {
+    let reporter = gated();
+    let distro = FakeAgent::new("distro", &[(key(2), "d")]);
+    let merged = Arc::new(MergedUpstream::new(
+        FakeAgent::new("windows", &[]),
+        Some(distro.clone()),
+        policy(&["*"]),
+        reporter.clone(),
+    ));
+    merged.round_trip(&list_request()).await.unwrap();
+    let signing = {
+        let merged = merged.clone();
+        tokio::spawn(async move { merged.round_trip(&sign_request(&key(2))).await })
+    };
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(distro.signed(), vec![key(2)]);
+    signing.abort();
+    let _ = signing.await;
+    let last = reporter.reports.all().pop().expect("nothing reported");
+    assert_eq!(
+        (last.op.as_str(), last.decision.as_str(), last.key.as_str()),
+        ("sign_request", "cancelled", fingerprint(&key(2)).as_str())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusals_in_the_helper_are_reported_and_reach_no_agent() {
+    let reporter = gated();
+    let windows = FakeAgent::new("windows", &[(key(1), "w")]);
+    let ctx = BoxAgentContext {
+        policy: policy(&[&fingerprint(&key(1))]),
+        windows: Arc::new(FixedConnector {
+            agent: windows.clone(),
+            connects: AtomicUsize::new(0),
+        }),
+        distro: None,
+        liveness: Arc::new(Flag(Arc::new(AtomicBool::new(true)))),
+        reporter: reporter.clone(),
+        launch_id: "0123456789abcdef".to_owned(),
+        uid: own_uid(),
+    };
+    let (client, server) = duplex(1 << 16);
+    let script = async move {
+        let mut client = client;
+        let mut extension = vec![SSH_AGENTC_EXTENSION];
+        extension.extend(string(b"session-bind@openssh.com"));
+        for request in [
+            frame(&extension),
+            sign_request(&key(5)),
+            sign_request(&key(3)),
+        ] {
+            client.write_all(&request).await.unwrap();
+            assert_eq!(read_frame(&mut client).await.as_deref(), Some(&FAILURE[..]));
+        }
+    };
+    let _ = tokio::join!(serve_box_agent_connection(server, &ctx), script);
+    let refusals = reporter.refusals.lock().unwrap().clone();
+    assert_eq!(
+        refusals,
+        vec![
+            ("refused:27".to_owned(), "-".to_owned()),
+            ("sign_request".to_owned(), fingerprint(&key(5))),
+            ("sign_request".to_owned(), fingerprint(&key(3))),
+        ]
+    );
+    assert!(windows.signed().is_empty());
 }
 
 // --- The Windows agent behind a channel stream, and the channel as the helper holds it
@@ -1563,6 +1667,121 @@ mod channel {
             parse_identities(&reply).unwrap(),
             vec![(key(1), "w".to_owned())]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusals_are_counted_and_sent_once_a_second_and_the_rest_at_the_end() {
+        let (helper, daemon) = ends().await;
+        let channel = HelperChannel::new(helper);
+        for _ in 0..20 {
+            channel.refused("refused:27", "-");
+        }
+        channel.connection_refused("over_cap");
+        let first = tokio::time::timeout(5 * SECOND, daemon.next_report())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            serde_json::json!({"agentUse": {
+                "op": "refused:27", "key": "-", "decision": "refuse", "count": 1
+            }})
+        );
+        let connection = tokio::time::timeout(5 * SECOND, daemon.next_report())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(connection["agentUse"]["op"], "connection");
+        assert_eq!(connection["agentUse"]["decision"], "over_cap");
+        channel.flush_lists().await;
+        let rest = tokio::time::timeout(5 * SECOND, daemon.next_report())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rest["agentUse"]["count"], 19);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn once_quiet_a_notice_goes_to_the_daemon_and_not_to_the_terminal() {
+        let (helper, daemon) = ends().await;
+        let channel = HelperChannel::new(helper);
+        channel.quiet();
+        channel.notice(MergeNotice::NoAllowedKey { distro_asked: true });
+        let report = tokio::time::timeout(5 * SECOND, daemon.next_report())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report["agentUse"]["decision"], "no_allowed_key");
+        // Once per launch.
+        channel.notice(MergeNotice::NoAllowedKey { distro_asked: true });
+        tokio::time::sleep(SECOND).await;
+        assert!(daemon.queued_report().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_goaway_wakes_a_report_that_waits_for_room() {
+        let (helper, mut raw) = helper_with_raw_peer(512).await;
+        let channel = Arc::new(HelperChannel::new(helper.clone()));
+        // The peer reads nothing: the pipe fills, the writer blocks, and
+        // then the queue stays full.
+        let mut n = 0;
+        for _ in 0..20 {
+            while helper
+                .try_report_usage(serde_json::json!({"agentUse": {
+                    "op": "sign_request", "key": format!("SHA256:{n}"), "decision": "allow"
+                }}))
+                .is_ok()
+            {
+                n += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let waiting = {
+            let channel = channel.clone();
+            tokio::spawn(async move {
+                channel
+                    .distro_sign(DistroAgentUse {
+                        op: "sign_request".into(),
+                        key: "SHA256:last".into(),
+                        decision: "allow".into(),
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        raw.send(&crate::channel::wire::goaway("revoked")).await;
+        tokio::time::timeout(Duration::from_millis(100), waiting)
+            .await
+            .expect("the waiting report was not woken by the GOAWAY")
+            .unwrap();
+        assert_eq!(channel.unsent(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_that_found_no_room_or_no_channel_are_counted_as_not_sent() {
+        let (helper, daemon) = ends().await;
+        let channel = HelperChannel::new(helper.clone());
+        for _ in 0..5 {
+            channel.distro_request(DistroAgentUse {
+                op: "request_identities".into(),
+                key: "-".into(),
+                decision: "allow".into(),
+            });
+        }
+        daemon.close();
+        tokio::time::timeout(5 * SECOND, helper.closed())
+            .await
+            .unwrap();
+        channel.distro_request(DistroAgentUse {
+            op: "sign_request".into(),
+            key: "SHA256:k".into(),
+            decision: "cancelled".into(),
+        });
+        channel.flush_lists().await;
+        channel.count_unflushed();
+        // One sign, and the four lists counted after the first was sent.
+        assert_eq!(channel.unsent(), 5);
     }
 }
 

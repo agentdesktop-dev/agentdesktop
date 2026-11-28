@@ -221,3 +221,85 @@ async fn a_coalesced_report_is_logged_with_its_count_and_a_bad_count_is_malforme
     let line = the_line(&logs);
     assert_eq!(field(&line, "count").as_deref(), Some("12"), "{line}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn signs_past_the_bound_of_a_second_are_counted_by_key_and_written_at_the_end() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 20).await;
+    // Fewer at once than the daemon keeps waiting, a few times over.
+    for round in 0..5 {
+        let mut burst = Vec::new();
+        for n in 0..30 {
+            let key = if (round * 30 + n) % 2 == 0 {
+                "SHA256:even"
+            } else {
+                "SHA256:odd"
+            };
+            burst.extend(wire::report(&agent_use("sign_request", key, "allow")));
+        }
+        burst.extend(wire::report(&serde_json::json!({"unknown": round})));
+        s.raw.send(&burst).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    s.raw.send(&wire::report(&started_report())).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let one_by_one = logs
+        .lines_with(MARKER)
+        .into_iter()
+        .filter(|line| !line.contains("counted"))
+        .count();
+    assert_eq!(one_by_one, 100, "{}", logs.text());
+    drop(s.raw);
+    tokio::time::timeout(5 * SECOND, s.end)
+        .await
+        .unwrap()
+        .unwrap();
+    let counted: u64 = logs
+        .lines_with("as its helper reports, counted")
+        .iter()
+        .map(|line| field(line, "count").unwrap().parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(counted, 50, "{}", logs.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_use_report_larger_than_a_kilobyte_is_dropped_and_counted() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut burst = wire::report(&agent_use("sign_request", &"k".repeat(2000), "allow"));
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    assert!(logs.lines_with(MARKER).is_empty(), "{}", logs.text());
+    assert_eq!(
+        logs.lines_with("reports dropped").len(),
+        1,
+        "{}",
+        logs.text()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_logged_as_the_helpers_own_and_not_as_the_distro_agents() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut refusal = agent_use("refused:27", "-", "refuse");
+    refusal["agentUse"]["count"] = serde_json::json!(3);
+    let mut burst = wire::report(&refusal);
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let line = the_line(&logs);
+    assert_eq!(field(&line, "source").as_deref(), Some("helper"), "{line}");
+    assert_eq!(
+        field(&line, "op_name").as_deref(),
+        Some("refused:27"),
+        "{line}"
+    );
+    assert_eq!(
+        field(&line, "decision").as_deref(),
+        Some("refuse"),
+        "{line}"
+    );
+    assert_eq!(field(&line, "count").as_deref(), Some("3"), "{line}");
+}

@@ -653,9 +653,22 @@ async fn run_launch(
         let dirs = drop_windows_path_dirs(&env.mountinfo, env.path_dirs.clone());
         match super::wsl_ssh::find_program(&dirs, "ssh-keygen", &is_executable_file) {
             Some(program) => {
-                super::wsl_ssh::KeygenRunner::new(program)
-                    .lookup_all(&grant.ssh_hosts)
-                    .await
+                let runner = super::wsl_ssh::KeygenRunner::new(program);
+                // A signal or the end of the channel ends the wait, and the
+                // launch, before any box exists.
+                tokio::select! {
+                    found = runner.lookup_all(&grant.ssh_hosts) => found,
+                    () = any_signal(&mut signals) => {
+                        mux.close();
+                        let _ = client.kill().await;
+                        return Ok(STOPPED_EXIT);
+                    }
+                    ending = mux.closed() => {
+                        finish_client(&mut client, CLIENT_EXIT_WAIT).await;
+                        eprintln!("agentdesktop: {}", channel_end_line(&ending));
+                        return Ok(DAEMON_GONE_EXIT);
+                    }
+                }
             }
             None => super::wsl_ssh::Prefetched::default(),
         }
@@ -705,6 +718,11 @@ async fn run_launch(
         }}))
         .is_ok(),
     );
+    // What git over ssh will find is known before the box takes the
+    // terminal: a notice is written now, and later ones go to the daemon.
+    if let Some(ssh) = &ssh {
+        ssh.probe().await;
+    }
 
     // The box, on this terminal. It dies with this process.
     let terminal = super::console::save_terminal();
@@ -810,17 +828,16 @@ async fn run_launch(
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
-    // What the box's agent still had open is reported before the end.
+    // What the box's agent still had open is reported before the end, and
+    // the count of reports that could not be sent goes with it.
+    let mut report = ended_report(exit_code, &drift);
     if let Some(ssh) = ssh {
-        ssh.finish().await;
+        let unsent = ssh.finish().await;
+        if unsent > 0 {
+            report["ended"]["agentUseNotSent"] = serde_json::json!(unsent);
+        }
     }
-    end_launch(
-        &mux,
-        &mut client,
-        ended_report(exit_code, &drift),
-        answers_owed,
-    )
-    .await;
+    end_launch(&mux, &mut client, report, answers_owed).await;
     Ok(exit_code.unwrap_or(1))
 }
 
@@ -967,7 +984,12 @@ struct PreparedBox {
 struct DistroSsh {
     task: Option<tokio::task::JoinHandle<()>>,
     channel: std::sync::Arc<super::ssh::merged::HelperChannel>,
+    context: std::sync::Arc<super::ssh::merged::BoxAgentContext>,
 }
+
+/// How long the list before the box starts may take in all.
+#[cfg(target_os = "linux")]
+const SSH_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// How long the agent socket gets to end its connections when the launch
 /// ends, and the counted list reports to go out.
@@ -976,9 +998,26 @@ const SSH_AGENT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(
 
 #[cfg(target_os = "linux")]
 impl DistroSsh {
+    /// Lists both agents once, as the box's first list would, before the
+    /// box starts: a notice (no allowed key, too many keys) is written to
+    /// the terminal now. From then on notices go to the daemon.
+    async fn probe(&self) {
+        use super::ssh::AgentUpstream;
+        let merged = super::ssh::merged::MergedUpstream::new(
+            self.context.windows.connect(),
+            self.context.distro.clone(),
+            self.context.policy.clone(),
+            self.context.reporter.clone(),
+        );
+        let list = [0, 0, 0, 1, super::ssh::SSH_AGENTC_REQUEST_IDENTITIES];
+        let _ = tokio::time::timeout(SSH_PROBE_WAIT, merged.round_trip(&list)).await;
+        self.channel.quiet();
+    }
+
     /// Stops the socket and its connections (a request still open is
-    /// reported as cancelled) and sends the list reports still counted.
-    async fn finish(mut self) {
+    /// reported as cancelled) and sends the reports still counted. Returns
+    /// how many reports were not sent.
+    async fn finish(mut self) -> u64 {
         self.channel.stop();
         if let Some(mut task) = self.task.take()
             && tokio::time::timeout(SSH_AGENT_STOP_WAIT, &mut task)
@@ -988,6 +1027,8 @@ impl DistroSsh {
             task.abort();
         }
         let _ = tokio::time::timeout(SSH_AGENT_STOP_WAIT, self.channel.flush_lists()).await;
+        self.channel.count_unflushed();
+        self.channel.unsent()
     }
 }
 
@@ -1261,8 +1302,12 @@ fn start_distro_ssh(
         uid: unsafe { libc::geteuid() },
     });
     Ok(DistroSsh {
-        task: Some(tokio::spawn(merged::serve_box_agent(listener, context))),
+        task: Some(tokio::spawn(merged::serve_box_agent(
+            listener,
+            context.clone(),
+        ))),
         channel,
+        context,
     })
 }
 
