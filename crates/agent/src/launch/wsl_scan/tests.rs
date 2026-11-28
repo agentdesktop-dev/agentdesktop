@@ -2258,11 +2258,14 @@ fn a_failed_call_with_nothing_on_standard_error_names_what_standard_output_began
 #[tokio::test(start_paused = true)]
 async fn a_distro_that_is_no_longer_registered_leaves_the_results() {
     let mut rig = Rig::new(&[("Ubuntu", 2), ("Debian", 2)]);
+    let (logs, _guard) = crate::launch::ssh::test_support::capture_logs();
     rig.runner.running(&["Ubuntu", "Debian"]);
     rig.runner
         .scanner("Ubuntu", Scanner::Stdout(answer(vec![])));
-    rig.runner
-        .scanner("Debian", Scanner::Stdout(answer(vec![])));
+    rig.runner.scanner(
+        "Debian",
+        Scanner::Stdout(answer(vec![proc_json(77, 700, CLAUDE, 1000, false)])),
+    );
     rig.tick(T0).await;
     assert_eq!(rig.distros().len(), 2);
     // Debian was unregistered.
@@ -2277,6 +2280,20 @@ async fn a_distro_that_is_no_longer_registered_leaves_the_results() {
     scan.tick(&claude_programs(), T0 + 60).await;
     let names: Vec<String> = rig.distros().into_keys().collect();
     assert_eq!(names, ["Ubuntu"]);
+    // The violation had its own line, and the dropped counts one more.
+    assert_eq!(
+        logs.lines_with("a managed program runs outside a box in a WSL distro")
+            .len(),
+        1,
+        "{}",
+        logs.text()
+    );
+    let dropped = logs.lines_with("is no longer registered");
+    assert_eq!(dropped.len(), 1, "{}", logs.text());
+    assert_eq!(
+        crate::launch::ssh::test_support::field(&dropped[0], "violations").as_deref(),
+        Some("1")
+    );
 }
 
 #[tokio::test(start_paused = true)]

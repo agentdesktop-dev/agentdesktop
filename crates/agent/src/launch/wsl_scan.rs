@@ -790,11 +790,29 @@ impl WslScan {
             .map(|distro| distro.name.clone())
             .collect();
         self.distros.retain(|name, _| names.contains(name));
-        self.parts
-            .ledger
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .forget_unregistered_wsl_distros(&names);
+        {
+            let mut ledger = self
+                .parts
+                .ledger
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Its counts leave daemon-info: they are written once more.
+            for (distro, posture) in ledger.wsl_distros() {
+                if !names.contains(&distro) {
+                    let violations: u64 = posture
+                        .programs
+                        .values()
+                        .map(|program| program.violations)
+                        .sum();
+                    tracing::info!(
+                        distro,
+                        violations,
+                        "WSL scan: a distro is no longer registered; its results are dropped"
+                    );
+                }
+            }
+            ledger.forget_unregistered_wsl_distros(&names);
+        }
         let targets = scan_targets(&running, &registered);
         // A distro that left the list is asked for its posture when it is
         // back.
