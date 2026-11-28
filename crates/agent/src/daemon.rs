@@ -397,10 +397,11 @@ fn home_directory() -> anyhow::Result<PathBuf> {
 }
 
 /// Whether the daemon writes its own log files: the system daemon always,
-/// the user daemon when its standard output is neither a terminal nor the
-/// systemd journal; never with `--once`.
-fn writes_log_files(user: bool, once: bool, stdout_is_terminal: bool, journal: bool) -> bool {
-    !once && (!user || (!stdout_is_terminal && !journal))
+/// the user daemon when its standard output is neither a terminal nor
+/// captured on purpose (the systemd journal, or `AGENTDESKTOP_LOG_TO_STDOUT`
+/// set); never with `--once`.
+fn writes_log_files(user: bool, once: bool, stdout_is_terminal: bool, captured: bool) -> bool {
+    !once && (!user || (!stdout_is_terminal && !captured))
 }
 
 #[cfg(unix)]
@@ -524,11 +525,14 @@ where
     // keeps stdout.
     let log_files = {
         use std::io::IsTerminal;
+        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
         writes_log_files(
             args.user,
             args.once,
             std::io::stdout().is_terminal(),
-            std::env::var_os("JOURNAL_STREAM").is_some_and(|value| !value.is_empty()),
+            // The journal has the output of a systemd service; whoever sets
+            // AGENTDESKTOP_LOG_TO_STDOUT captures it themselves.
+            set("JOURNAL_STREAM") || set("AGENTDESKTOP_LOG_TO_STDOUT"),
         )
         .then(|| telemetry::LogFiles {
             dir: args.state_dir.join("logs"),

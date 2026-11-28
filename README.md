@@ -1537,7 +1537,8 @@ Where the daemon's log goes:
   no terminal and not to the systemd journal: for example as the scheduled
   task on Windows or a LaunchAgent on macOS. Started in a terminal, or as a
   systemd service (the journal has its output), it writes to standard output
-  as before.
+  as before. Whoever captures its output on purpose (a container's log, a
+  redirect) sets `AGENTDESKTOP_LOG_TO_STDOUT=1` to keep standard output.
 - `--once` writes to standard output.
 
 The directory is owner-only. Files are named `daemon.<YYYY-MM-DD>.<NNN>.log`
