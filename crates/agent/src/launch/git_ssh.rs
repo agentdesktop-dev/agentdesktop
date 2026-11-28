@@ -194,6 +194,15 @@ fn relay_listener_ok(listener: std::net::SocketAddr) -> bool {
 /// listener and a leg it accepts; it then connects nowhere.
 pub(crate) const RELAY_REFUSAL: &str = "--box-ssh-relay takes a listener (a loopback address or 10.0.2.2, with a port) and a leg without spaces; refused";
 
+/// Why the connector does not ask for `leg`: a port other than 22, which
+/// the box's ssh was asked for (`ssh -p`, `ssh://host:port/`). Legs reach
+/// port 22 only; `None` for port 22.
+pub(crate) fn relay_port_refusal(leg: &str) -> Option<String> {
+    let port = leg.rsplit_once(':').map_or("", |(_, port)| port);
+    (port != "22")
+        .then(|| format!("git over ssh in the box reaches port 22 only; port {port} was asked for"))
+}
+
 /// The request that asks the launch listener for a leg.
 pub(crate) fn relay_leg_request(leg: &str) -> String {
     format!("CONNECT {leg} HTTP/1.1\r\nHost: {leg}\r\n\r\n")
@@ -210,6 +219,20 @@ pub(crate) fn open_relay_leg(
     listener: std::net::SocketAddr,
     leg: &str,
 ) -> Result<std::net::TcpStream, String> {
+    open_relay_leg_within(listener, leg, RELAY_ANSWER_WAIT)
+}
+
+/// How long the connector waits for the launch listener's answer: the relay
+/// dials the host first (at most 10 seconds) and answers then.
+const RELAY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`open_relay_leg`] with the time the answer may take; a listener that
+/// accepts and never answers is an error once it has passed.
+pub(crate) fn open_relay_leg_within(
+    listener: std::net::SocketAddr,
+    leg: &str,
+    answer_wait: std::time::Duration,
+) -> Result<std::net::TcpStream, String> {
     use std::io::{Read, Write};
     let mut stream =
         std::net::TcpStream::connect_timeout(&listener, std::time::Duration::from_secs(10))
@@ -217,9 +240,17 @@ pub(crate) fn open_relay_leg(
     stream
         .write_all(relay_leg_request(leg).as_bytes())
         .map_err(|error| format!("cannot ask the launch listener for {leg}: {error}"))?;
+    let deadline = std::time::Instant::now() + answer_wait;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return Err(format!(
+                "the launch listener did not answer for {leg} within {} seconds",
+                answer_wait.as_secs()
+            ));
+        }
         if head.len() >= RELAY_HEAD_MAX {
             return Err("the launch listener's answer is too long".to_owned());
         }
@@ -231,6 +262,17 @@ pub(crate) fn open_relay_leg(
             }
             Ok(_) => head.push(byte[0]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(format!(
+                    "the launch listener did not answer for {leg} within {} seconds",
+                    answer_wait.as_secs()
+                ));
+            }
             Err(error) => return Err(format!("cannot read the launch listener's answer: {error}")),
         }
     }
@@ -240,6 +282,10 @@ pub(crate) fn open_relay_leg(
         .strip_prefix("HTTP/1.")
         .and_then(|rest| rest.get(2..5));
     if status == Some("200") {
+        // The leg's own stream has no time limit.
+        stream
+            .set_read_timeout(None)
+            .map_err(|error| format!("cannot use the leg for {leg}: {error}"))?;
         return Ok(stream);
     }
     // The listener explains a refusal in its body; best effort, bounded.
@@ -252,8 +298,16 @@ pub(crate) fn open_relay_leg(
         .min(4096);
     let mut body = vec![0u8; length];
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    // The relay's refusals are `{"error":{"message":..}}`: the message is
+    // what the user needs; anything else is shown as it came.
     let message = match stream.read_exact(&mut body) {
-        Ok(()) => format!(": {}", String::from_utf8_lossy(&body).trim()),
+        Ok(()) => {
+            let text = String::from_utf8_lossy(&body).trim().to_owned();
+            let named = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|json| json["error"]["message"].as_str().map(str::to_owned));
+            format!(": {}", named.unwrap_or(text))
+        }
         Err(_) => String::new(),
     };
     Err(format!(
@@ -277,6 +331,10 @@ fn relay_if_invoked() -> Option<i32> {
         eprintln!("agentdesktop: {RELAY_REFUSAL}");
         return Some(2);
     };
+    if let Some(message) = relay_port_refusal(&leg) {
+        eprintln!("agentdesktop: {message}");
+        return Some(255);
+    }
     let stream = match open_relay_leg(listener, &leg) {
         Ok(stream) => stream,
         Err(message) => {
@@ -510,6 +568,26 @@ mod tests {
     }
 
     #[test]
+    fn a_leg_for_another_port_than_22_is_refused_with_a_message_naming_the_port() {
+        assert_eq!(
+            relay_port_refusal("ssh-leg-0.agentdesktop.invalid:22"),
+            None
+        );
+        for (leg, port) in [
+            ("ssh-leg-0.agentdesktop.invalid:2222", "2222"),
+            ("ssh-leg-1.agentdesktop.invalid:443", "443"),
+            ("ssh-leg-1.agentdesktop.invalid:022", "022"),
+        ] {
+            let message = relay_port_refusal(leg).expect("a refusal");
+            assert!(message.contains("port 22 only"), "{message}");
+            assert!(
+                message.contains(&format!("port {port} was asked for")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn the_relay_connector_refuses_ipv4_addresses_written_as_ipv6_a_scope_and_port_zero() {
         let leg = "ssh-leg-0.agentdesktop.invalid:22";
         for listener in [
@@ -594,6 +672,40 @@ mod tests {
         let mut expected = relay_leg_request(leg).into_bytes();
         expected.extend_from_slice(b"\0\x01\r\n");
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn a_listener_that_accepts_and_never_answers_is_an_error_after_the_wait() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let held = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(stream);
+        });
+        let started = std::time::Instant::now();
+        let error = open_relay_leg_within(
+            address,
+            "ssh-leg-0.agentdesktop.invalid:22",
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        held.join().unwrap();
+    }
+
+    #[test]
+    fn the_relay_connector_shows_the_message_of_a_refusal_from_the_relay() {
+        let (address, _served) = answering_listener(
+            b"HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: 99\r\n\r\n{\"error\":{\"code\":\"ssh_leg_unreachable\",\"message\":\"cannot connect to h:22: no such host here\"}}     ",
+        );
+        let error = open_relay_leg(address, "ssh-leg-0.agentdesktop.invalid:22").unwrap_err();
+        assert!(error.contains("HTTP/1.1 502"), "{error}");
+        assert!(
+            error.ends_with(": cannot connect to h:22: no such host here"),
+            "{error}"
+        );
     }
 
     #[test]

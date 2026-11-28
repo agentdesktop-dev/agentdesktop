@@ -162,7 +162,7 @@ async fn with_ssh_hosts_the_launch_gets_an_agent_socket_an_ssh_config_known_host
         );
         assert!(
             ssh_config.contains(&format!(
-                "--box-ssh-relay 10.0.2.2:{port} ssh-leg-{index}.agentdesktop.invalid:22"
+                "--box-ssh-relay 10.0.2.2:{port} ssh-leg-{index}.agentdesktop.invalid:%p"
             )),
             "{ssh_config}"
         );

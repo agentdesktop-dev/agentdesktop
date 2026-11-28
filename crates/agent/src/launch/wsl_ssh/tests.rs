@@ -114,14 +114,24 @@ fn shell_words(text: &str) -> Vec<String> {
     words
 }
 
-/// What ssh runs for a `ProxyCommand` value: its `%%` is a `%`, then the
-/// shell splits it. A `%` that is not doubled would be a token of ssh's.
+/// What ssh runs for a `ProxyCommand` value when it connects to port 22:
+/// its `%%` is a `%`, its `%p` the port, then the shell splits it. Any other
+/// `%` would be a token of ssh's.
 fn proxy_argv(value: &str) -> Vec<String> {
+    proxy_argv_for_port(value, 22)
+}
+
+fn proxy_argv_for_port(value: &str, port: u16) -> Vec<String> {
     let mut expanded = String::new();
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         if c == '%' {
-            assert_eq!(chars.next(), Some('%'), "a lone % in {value:?}");
+            match chars.next() {
+                Some('%') => expanded.push('%'),
+                Some('p') => expanded.push_str(&port.to_string()),
+                other => panic!("a % token other than %% or %p in {value:?}: {other:?}"),
+            }
+            continue;
         }
         expanded.push(c);
     }
@@ -168,6 +178,13 @@ fn each_host_goes_through_the_connector_to_the_forwarder_and_the_leg_of_its_posi
                 "10.0.2.2:41234".to_owned(),
                 format!("ssh-leg-{index}.agentdesktop.invalid:22"),
             ],
+            "{host}: {text}"
+        );
+        // The port ssh was asked for reaches the connector, which refuses
+        // one other than 22.
+        assert_eq!(
+            proxy_argv_for_port(proxy[0], 2222)[3],
+            format!("ssh-leg-{index}.agentdesktop.invalid:2222"),
             "{host}: {text}"
         );
     }

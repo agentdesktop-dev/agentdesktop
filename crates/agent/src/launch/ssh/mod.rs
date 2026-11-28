@@ -927,7 +927,13 @@ const RELAY_LEG_PREFIX: &str = "ssh-leg-";
 
 /// The `CONNECT` authority of leg `index`.
 pub(crate) fn relay_leg_authority(index: usize) -> String {
-    format!("{RELAY_LEG_PREFIX}{index}{RELAY_LEG_DOMAIN}:22")
+    format!("{}:22", relay_leg_name(index))
+}
+
+/// The reserved host name of leg `index`, without a port.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn relay_leg_name(index: usize) -> String {
+    format!("{RELAY_LEG_PREFIX}{index}{RELAY_LEG_DOMAIN}")
 }
 
 /// Whether `host` is under `.invalid`, the relay's own names: such a name
