@@ -949,8 +949,8 @@ in the box; configure `git.credentials` for private remotes.
 
 **Git over ssh** (`daemon.containment.git.ssh`, Windows OpenSSH agent
 required; for a WSL launch see
-[docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md)): for each host in `git.ssh.hosts` (bare hostnames, port 22) the
-daemon binds a loopback leg (under `egress: gateway`, the box reaches the
+[docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md)): for each
+host in `git.ssh.hosts` (bare hostnames, port 22) the daemon binds a loopback leg (under `egress: gateway`, the box reaches the
 leg through its relay port instead, see **Egress through a gateway**) and
 writes a per-launch `ssh_config` and
 `known_hosts` (seeded from your `known_hosts` via `ssh-keygen -F`; unknown

@@ -247,13 +247,30 @@ Where the keys come from:
   whatever the helper asks.
 - The ssh agent of the shell that starts the launch in the distro (its
   `SSH_AUTH_SOCK`). The helper filters its keys with the keys of the grant.
-  Each request to it is logged by the daemon with `source="distro"`, as the
-  helper reports it.
+  The daemon logs the use of this agent with `source="distro"`, as the
+  helper reports it. Every sign is logged. Lists are counted: at most one
+  line per second for each outcome, with `count`. A sign still waiting when
+  the box ends is logged as `cancelled`.
 
 A list asks both agents at once, 5 seconds each. An agent that is not
 running, locked, slow or answering wrongly lists nothing; the other agent's
 keys are still listed. A key held by both agents is listed once and signed
 by the Windows agent. A key that was not listed is not signed.
+
+When no agent holds an allowed key, the box's ssh offers no key and the
+server answers `Permission denied (publickey)`. The helper then prints one
+line on your terminal, once per launch, for example:
+
+```
+agentdesktop: git over ssh: the Windows OpenSSH agent holds no key the policy allows, and this shell has no ssh agent (SSH_AUTH_SOCK is not set); start the Windows ssh-agent service and add a key, or start an agent in the distro
+```
+
+The usual causes: the Windows `ssh-agent` service is not running, no agent
+runs in the distro, or the keys there are not in `git.ssh.keys`.
+
+The box's ssh uses only the `ssh_config` of the launch. Your `~/.ssh/config`
+and the system's ssh configuration are not read in the box, and the box
+cannot read `~/.ssh`.
 
 Limits:
 
@@ -263,6 +280,9 @@ Limits:
   uses) fails with the leg's connect error.
 - Keys added with destination constraints (`ssh-add -h`) cannot sign: they
   need the `session-bind` extension, which the box's agent refuses.
+- The box is offered at most 256 keys, the Windows agent's first. If the
+  agents hold more, the helper prints one line once per launch, and the
+  keys after the 256th are not offered.
 - `ssh` must be installed in the distro, and the agentdesktop binary must be
   inside a read-only grant of the box (`/usr/bin/agentdesktop` is). Otherwise
   the helper prints one line and the launch runs without git over ssh.
