@@ -140,7 +140,7 @@ fn utf16le(bytes: &[u8]) -> String {
 
 /// At most [`MAX_REPORTED_CHARS`] characters of untrusted text, without
 /// control, invisible or direction-changing characters.
-fn reported(text: &str) -> String {
+pub(crate) fn reported(text: &str) -> String {
     text.chars()
         .map(|ch| if hidden_or_control(ch) { ' ' } else { ch })
         .take(MAX_REPORTED_CHARS)

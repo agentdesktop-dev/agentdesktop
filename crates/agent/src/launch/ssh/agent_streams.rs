@@ -4,15 +4,17 @@
 //! per launch, and end with the launch's session. The streams of kind `relay`
 //! go to the relay entry as before.
 //!
-//! Stubs: the bodies that do the work are not written yet; the module only
-//! gives the tests their types.
-
-// The stubs are not called from production code yet.
-#![allow(dead_code)]
+//! The helper is not trusted here: whatever it asks, the list it gets holds
+//! only the keys the daemon's configuration allows, a sign for any other key
+//! never reaches the Windows agent, and operations other than list and sign
+//! are refused.
 
 use std::sync::Arc;
 
-use super::{AgentPolicy, AgentUpstream, ConnectionBudget, Liveness, MAX_AGENT_CONNECTIONS};
+use super::{
+    AgentPolicy, AgentUpstream, ConnectionBudget, Liveness, MAX_AGENT_CONNECTIONS,
+    broker_connection_live,
+};
 use crate::channel::{Stream, StreamKind};
 use crate::launch::wsl_channel::StreamServer;
 
@@ -53,8 +55,38 @@ impl AgentStreams {
     /// Serves one stream: the broker on it, under the launch's policy, until
     /// the stream or the session ends. A stream over the budget is dropped,
     /// which resets it.
-    pub(crate) fn serve(&self, _stream: Stream) {
-        todo!("serve an agent stream")
+    pub(crate) fn serve(&self, stream: Stream) {
+        let Some(permit) = self.budget.try_acquire() else {
+            tracing::info!(
+                session = %self.session_id,
+                launch_id = %self.launch_id,
+                stream = stream.id(),
+                "ssh agent stream refused: the launch has {AGENT_STREAMS_PER_LAUNCH} open"
+            );
+            return;
+        };
+        if !self.liveness.live() {
+            return;
+        }
+        let policy = self.policy.clone();
+        let windows_agent = self.windows_agent.clone();
+        let liveness = self.liveness.clone();
+        let session_id = self.session_id.clone();
+        let launch_id = self.launch_id.clone();
+        // The task ends with the stream, or within a poll of the session
+        // ending; the stream is reset when it is dropped.
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = broker_connection_live(
+                stream,
+                windows_agent.as_ref(),
+                &policy,
+                liveness.as_ref(),
+                &session_id,
+                &launch_id,
+            )
+            .await;
+        });
     }
 }
 
@@ -74,11 +106,14 @@ impl SshChannelStreams {
 
 impl StreamServer for SshChannelStreams {
     fn serve(&self, kind: StreamKind, stream: Stream) {
-        // Stub: relay streams pass; agent streams are refused (dropped, so
-        // reset) whatever the launch has.
-        let _ = &self.agent;
-        if kind == StreamKind::Relay {
-            self.relay.serve(kind, stream);
+        match kind {
+            StreamKind::Relay => self.relay.serve(kind, stream),
+            StreamKind::Agent => match &self.agent {
+                Some(agent) => agent.serve(stream),
+                // A launch without ssh hosts has no agent: the stream is
+                // dropped, which resets it.
+                None => drop(stream),
+            },
         }
     }
 }

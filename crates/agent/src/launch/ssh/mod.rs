@@ -41,9 +41,7 @@ pub(crate) mod unix;
 /// Maximum agent message size (framing length): 256 KiB.
 pub const MAX_AGENT_MESSAGE: usize = 256 * 1024;
 
-/// Maximum concurrent pipe connections per launch.
-// Used by the Windows pipe server; off Windows only tests drive it.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Maximum concurrent agent connections per launch.
 pub const MAX_AGENT_CONNECTIONS: usize = 8;
 
 /// Maximum concurrent connections per TCP leg.
@@ -120,31 +118,31 @@ pub(crate) trait AgentUpstream: Send + Sync {
 /// the daemon, a live session; for the helper in a WSL distro, a channel that
 /// is open and has seen no `GOAWAY`. A connection whose owner is gone answers
 /// nothing and closes.
-#[allow(dead_code)] // Used once the stubs of the WSL agent path are filled in.
 pub(crate) trait Liveness: Send + Sync {
     fn live(&self) -> bool;
 }
 
-/// A session of the registry as the owner of a connection.
-#[allow(dead_code)] // Used once the stubs of the WSL agent path are filled in.
+/// A session of the registry as the owner of a connection, its expiry read
+/// on the daemon's clock.
 pub(crate) struct SessionLiveness {
     sessions: SessionRegistry,
     session_id: String,
+    clock: SessionClock,
 }
 
-#[allow(dead_code)] // As above.
 impl SessionLiveness {
-    pub(crate) fn new(sessions: SessionRegistry, session_id: String) -> Self {
+    pub(crate) fn new(sessions: SessionRegistry, session_id: String, clock: SessionClock) -> Self {
         Self {
             sessions,
             session_id,
+            clock,
         }
     }
 }
 
 impl Liveness for SessionLiveness {
     fn live(&self) -> bool {
-        self.sessions.live(&self.session_id, now_unix())
+        self.sessions.live(&self.session_id, (self.clock)())
     }
 }
 
@@ -174,8 +172,7 @@ enum RevocableRead {
 async fn read_revocable<C>(
     client: &mut C,
     buffer: &mut [u8],
-    sessions: &SessionRegistry,
-    session_id: &str,
+    liveness: &dyn Liveness,
 ) -> RevocableRead
 where
     C: AsyncRead + Unpin,
@@ -192,7 +189,7 @@ where
                 };
             }
             _ = poll.tick() => {
-                if !sessions.live(session_id, now_unix()) {
+                if !liveness.live() {
                     return RevocableRead::Revoked;
                 }
             }
@@ -215,12 +212,7 @@ enum RevocableWrite {
 /// completes immediately is not interrupted — the pre-write liveness gate
 /// for secret-carrying replies is the post-round-trip check at the call
 /// site (M1 fix), which runs with no await between it and this write.
-async fn write_revocable<C>(
-    client: &mut C,
-    bytes: &[u8],
-    sessions: &SessionRegistry,
-    session_id: &str,
-) -> RevocableWrite
+async fn write_revocable<C>(client: &mut C, bytes: &[u8], liveness: &dyn Liveness) -> RevocableWrite
 where
     C: AsyncWrite + Unpin,
 {
@@ -231,7 +223,7 @@ where
         tokio::select! {
             biased;
             _ = poll.tick() => {
-                if !sessions.live(session_id, now_unix()) {
+                if !liveness.live() {
                     return RevocableWrite::Revoked;
                 }
             }
@@ -323,7 +315,7 @@ fn filter_identities_answer(payload: &[u8], allowed: &BTreeSet<String>) -> Optio
 /// `false` when the write failed and the connection should close.
 async fn refuse_op<C>(
     client: &mut C,
-    sessions: &SessionRegistry,
+    liveness: &dyn Liveness,
     session_id: &str,
     launch_id: &str,
     op: u8,
@@ -333,7 +325,7 @@ where
     C: AsyncWrite + Unpin,
 {
     if !matches!(
-        write_revocable(client, &FAILURE_FRAME, sessions, session_id).await,
+        write_revocable(client, &FAILURE_FRAME, liveness).await,
         RevocableWrite::Written
     ) {
         return false;
@@ -373,7 +365,7 @@ fn validated_reply_payload(reply: &[u8]) -> Option<&[u8]> {
 // engine- and OS-neutral for the future unix-socket leg (AC 9).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) async fn broker_connection<C>(
-    mut client: C,
+    client: C,
     upstream: &dyn AgentUpstream,
     policy: &AgentPolicy,
     sessions: &SessionRegistry,
@@ -383,9 +375,44 @@ pub(crate) async fn broker_connection<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
+    let liveness = RegistryLiveness {
+        sessions,
+        session_id,
+    };
+    broker_connection_live(client, upstream, policy, &liveness, session_id, launch_id).await
+}
+
+/// A session of a registry the caller holds, as the owner of a connection.
+struct RegistryLiveness<'a> {
+    sessions: &'a SessionRegistry,
+    session_id: &'a str,
+}
+
+impl Liveness for RegistryLiveness<'_> {
+    fn live(&self) -> bool {
+        self.sessions.live(self.session_id, now_unix())
+    }
+}
+
+/// [`broker_connection`] with the owner's liveness behind a trait instead of
+/// a session registry: the same framing, the same op policy, the same key
+/// filter, the same per-request check and teardown within one
+/// [`REVOCATION_POLL`] of the owner going away, the same log line per
+/// request (`session_id` names the owner in it).
+pub(crate) async fn broker_connection_live<C>(
+    mut client: C,
+    upstream: &dyn AgentUpstream,
+    policy: &AgentPolicy,
+    liveness: &dyn Liveness,
+    session_id: &str,
+    launch_id: &str,
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
         let mut header = [0u8; 4];
-        match read_revocable(&mut client, &mut header, sessions, session_id).await {
+        match read_revocable(&mut client, &mut header, liveness).await {
             RevocableRead::Filled => {}
             // EOF, a truncated frame, or a dead session: close silently.
             RevocableRead::Closed | RevocableRead::Revoked => return Ok(()),
@@ -401,12 +428,12 @@ where
             return Ok(());
         }
         let mut payload = vec![0u8; declared];
-        match read_revocable(&mut client, &mut payload, sessions, session_id).await {
+        match read_revocable(&mut client, &mut payload, liveness).await {
             RevocableRead::Filled => {}
             RevocableRead::Closed | RevocableRead::Revoked => return Ok(()),
         }
         // Per-request session check (AC 2): a dead session answers nothing.
-        if !sessions.live(session_id, now_unix()) {
+        if !liveness.live() {
             return Ok(());
         }
         let started = tokio::time::Instant::now();
@@ -428,14 +455,14 @@ where
             | SSH_AGENTC_ADD_ID_CONSTRAINED
             | SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED
             | SSH_AGENTC_EXTENSION => {
-                if !refuse_op(&mut client, sessions, session_id, launch_id, op, started).await {
+                if !refuse_op(&mut client, liveness, session_id, launch_id, op, started).await {
                     return Ok(());
                 }
                 continue;
             }
             // Default-deny: an unknown request type is refused the same way.
             _ => {
-                if !refuse_op(&mut client, sessions, session_id, launch_id, op, started).await {
+                if !refuse_op(&mut client, liveness, session_id, launch_id, op, started).await {
                     return Ok(());
                 }
                 continue;
@@ -461,7 +488,7 @@ where
                 .is_some_and(|blob| policy.allows_key(&key_fingerprint(blob)))
         {
             if !matches!(
-                write_revocable(&mut client, &FAILURE_FRAME, sessions, session_id).await,
+                write_revocable(&mut client, &FAILURE_FRAME, liveness).await,
                 RevocableWrite::Written
             ) {
                 return Ok(());
@@ -488,7 +515,7 @@ where
                     });
                 }
                 _ = poll.tick() => {
-                    if !sessions.live(session_id, now_unix()) {
+                    if !liveness.live() {
                         emit_agent_line(
                             session_id, launch_id, op, op_name, "allow", &key, started,
                             "canceled",
@@ -500,7 +527,7 @@ where
         };
         // The round trip can complete in the same poll as a revoke (D7):
         // a dead session gets EOF, never the answer.
-        if !sessions.live(session_id, now_unix()) {
+        if !liveness.live() {
             emit_agent_line(
                 session_id, launch_id, op, op_name, "allow", &key, started, "canceled",
             );
@@ -534,7 +561,7 @@ where
         };
         match reply {
             Some(reply) => {
-                match write_revocable(&mut client, &reply, sessions, session_id).await {
+                match write_revocable(&mut client, &reply, liveness).await {
                     RevocableWrite::Written => {}
                     RevocableWrite::Closed => return Ok(()),
                     RevocableWrite::Revoked => {
@@ -550,7 +577,7 @@ where
             }
             None => {
                 if !matches!(
-                    write_revocable(&mut client, &FAILURE_FRAME, sessions, session_id).await,
+                    write_revocable(&mut client, &FAILURE_FRAME, liveness).await,
                     RevocableWrite::Written
                 ) {
                     return Ok(());
@@ -568,26 +595,6 @@ where
             }
         }
     }
-}
-
-/// [`broker_connection`] with the owner's liveness behind a trait instead of
-/// a session registry: the same framing, the same op policy, the same key
-/// filter, the same per-request check and teardown within one
-/// [`REVOCATION_POLL`] of the owner going away, the same log line per
-/// request (`session_id` names the owner in it). Stub: not implemented yet.
-#[allow(dead_code, clippy::too_many_arguments)] // Stub of the WSL agent path.
-pub(crate) async fn broker_connection_live<C>(
-    _client: C,
-    _upstream: &dyn AgentUpstream,
-    _policy: &AgentPolicy,
-    _liveness: &dyn Liveness,
-    _session_id: &str,
-    _launch_id: &str,
-) -> Result<()>
-where
-    C: AsyncRead + AsyncWrite + Unpin,
-{
-    todo!("broker_connection over a Liveness")
 }
 
 /// What a budget counts against its limit.

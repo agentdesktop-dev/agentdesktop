@@ -1555,7 +1555,6 @@ pub(crate) struct WslState {
     pub(crate) launch_paths: wsl_scan::WslLaunchPaths,
     /// The user's Windows OpenSSH agent, which the agent streams of the
     /// launches are brokered to.
-    #[allow(dead_code)] // Stub: read once the agent streams are wired in.
     pub(crate) windows_agent: Arc<dyn ssh::AgentUpstream>,
 }
 
@@ -1864,10 +1863,32 @@ async fn wsl_launch(
     };
     admit_session(&state, profile).await?;
 
+    // One snapshot of `git.ssh` for the launch: the grant's hosts and keys
+    // and the legs of its relay entry come from it.
+    let ssh = state
+        .git
+        .as_ref()
+        .and_then(|git| git.ssh.as_ref())
+        .filter(|ssh| !ssh.hosts.is_empty())
+        .cloned();
+
     // In a task of its own: a caller that disconnects now must not leave a
     // registered session and an open listener that nothing watches.
     let distro = request.distro;
     let granted = tokio::spawn(async move {
+        let ssh = match ssh {
+            Some(ssh) => {
+                // The seed read shells `ssh-keygen -F` on Windows: off the
+                // async runtime, as for a Windows launch.
+                let host = state.host.clone();
+                let hosts = ssh.hosts.clone();
+                let seeds = tokio::task::spawn_blocking(move || host.known_hosts_seed(&hosts))
+                    .await
+                    .unwrap_or_default();
+                Some(WslSsh { config: ssh, seeds })
+            }
+            None => None,
+        };
         grant_wsl_launch(
             state,
             wsl,
@@ -1880,6 +1901,7 @@ async fn wsl_launch(
                 managed_only,
             },
             box_port,
+            ssh,
         )
     });
     match granted.await {
@@ -1903,14 +1925,25 @@ struct WslProgram {
     managed_only: bool,
 }
 
+/// The git over ssh part of a WSL launch: the snapshot of `git.ssh` taken
+/// for it (hosts not empty) and the `known_hosts` seeds of those hosts.
+struct WslSsh {
+    config: agentdesktop_core::config::GitSshConfig,
+    seeds: Vec<String>,
+}
+
 /// The relay entry of a WSL launch: the box names it by the gateway address
 /// of its network under the forwarder's port; the pipe admitted the
-/// channel, so streams carry no peer to check.
-fn wsl_entry_spec(box_port: u16) -> crate::llm_proxy::ListenerSpec {
+/// channel, so streams carry no peer to check. With ssh hosts, the entry
+/// serves their legs (under `deny` too), the hosts the grant names.
+fn wsl_entry_spec(
+    box_port: u16,
+    ssh_legs: Option<Arc<ssh::RelaySshLegs>>,
+) -> crate::llm_proxy::ListenerSpec {
     crate::llm_proxy::ListenerSpec {
         alias: std::net::SocketAddr::from(([10, 0, 2, 2], box_port)),
         peer: crate::llm_proxy::peer::PeerRule::Channel,
-        ssh_legs: None,
+        ssh_legs,
     }
 }
 
@@ -1927,6 +1960,7 @@ fn grant_wsl_launch(
     model: Option<String>,
     program: WslProgram,
     box_port: u16,
+    ssh: Option<WslSsh>,
 ) -> Result<WslLaunchGrant, LaunchError> {
     let launch_id = format!("{:016x}", rand::random::<u64>());
     let internal = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
@@ -1944,7 +1978,15 @@ fn grant_wsl_launch(
         .launch_relay
         .as_ref()
         .ok_or_else(|| std::io::Error::other("no launch relay is available"))
-        .and_then(|relay| relay.open_entry(&session.id, wsl_entry_spec(box_port)));
+        .and_then(|relay| {
+            let legs = ssh.as_ref().map(|ssh| {
+                Arc::new(ssh::RelaySshLegs::new(
+                    ssh.config.hosts.clone(),
+                    launch_id.clone(),
+                ))
+            });
+            relay.open_entry(&session.id, wsl_entry_spec(box_port, legs))
+        });
     let entry = match entry {
         Ok(entry) => entry,
         Err(error) => {
@@ -1968,7 +2010,22 @@ fn grant_wsl_launch(
             host: state.host.clone(),
             handle: handle.clone(),
         }),
-        streams: entry,
+        streams: Arc::new(ssh::agent_streams::SshChannelStreams::new(
+            entry,
+            ssh.as_ref().map(|ssh| {
+                Arc::new(ssh::agent_streams::AgentStreams::new(
+                    &ssh.config.keys,
+                    wsl.windows_agent.clone(),
+                    Arc::new(ssh::SessionLiveness::new(
+                        state.sessions.clone(),
+                        session.id.clone(),
+                        session_clock(&state.host),
+                    )),
+                    session.id.clone(),
+                    launch_id.clone(),
+                ))
+            }),
+        )),
         stopping,
     });
     if let Err(error) = served {
@@ -2071,10 +2128,12 @@ fn grant_wsl_launch(
         managed_only: program.managed_only,
         executor: wsl.executor,
         program: profile.program.to_owned(),
-        // Stub: the grant does not carry the ssh setup yet.
-        ssh_hosts: Vec::new(),
-        ssh_keys: None,
-        ssh_known_hosts: Vec::new(),
+        ssh_keys: ssh.as_ref().map(|ssh| ssh.config.keys.clone()),
+        ssh_hosts: ssh
+            .as_ref()
+            .map(|ssh| ssh.config.hosts.clone())
+            .unwrap_or_default(),
+        ssh_known_hosts: ssh.map(|ssh| ssh.seeds).unwrap_or_default(),
     })
 }
 

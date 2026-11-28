@@ -373,12 +373,62 @@ impl Reports {
             self.agent_use_logged = 0;
             self.agent_use_skipped = 0;
         }
-        if self.agent_use_logged < AGENT_USE_LOGGED_PER_SECOND {
-            self.agent_use_logged += 1;
-            tracing::info!(launch_id = %self.launch_id, report = %report["agentUse"], "WSL launch: ssh agent use, as its helper reports");
-        } else {
+        if self.agent_use_logged >= AGENT_USE_LOGGED_PER_SECOND {
             self.agent_use_skipped += 1;
+            return;
         }
+        let Some(used) = AgentUse::from_report(&report["agentUse"]) else {
+            tracing::debug!(launch_id = %self.launch_id, "WSL channel: a malformed agentUse report was ignored");
+            return;
+        };
+        self.agent_use_logged += 1;
+        // The source and the launch are the daemon's own; what the helper
+        // reported is cleaned text, quoted, so it can neither start a line
+        // nor pass for another field.
+        tracing::info!(
+            launch_id = %self.launch_id,
+            source = "distro",
+            op_name = ?used.op,
+            decision = ?used.decision,
+            key = ?used.key,
+            "WSL launch: ssh agent use, as its helper reports"
+        );
+    }
+}
+
+/// An `agentUse` report as the daemon logs it: three texts, each cleaned of
+/// control, invisible and direction-changing characters and cut short.
+/// Nothing else the report carries is read.
+struct AgentUse {
+    op: String,
+    key: String,
+    decision: String,
+}
+
+impl AgentUse {
+    /// `None` unless the report is an object whose `op`, `key` and
+    /// `decision` are strings where present.
+    fn from_report(value: &serde_json::Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let text = |name: &str| -> Option<String> {
+            match object.get(name) {
+                None => Some("-".to_owned()),
+                Some(serde_json::Value::String(text)) => {
+                    let cleaned = super::wsl_scan::reported(text);
+                    Some(if cleaned.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        cleaned
+                    })
+                }
+                Some(_) => None,
+            }
+        };
+        Some(Self {
+            op: text("op")?,
+            key: text("key")?,
+            decision: text("decision")?,
+        })
     }
 }
 
