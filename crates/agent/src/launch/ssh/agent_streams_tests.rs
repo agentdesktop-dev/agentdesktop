@@ -890,14 +890,20 @@ fn lines_with_decision(logs: &LogCapture, op_name: &str, decision: &str) -> Vec<
         .collect()
 }
 
+/// The daemon's limit on a launch's agent streams, scaled from the box's.
+fn daemon_limit(box_limit: f64) -> usize {
+    (box_limit * HELPER_STREAM_RATE_FACTOR) as usize
+}
+
 #[tokio::test(start_paused = true)]
 async fn signs_past_the_burst_are_refused_at_once_counted_and_refilled_after_a_second() {
     let (logs, _guard) = capture_logs();
     let mut r = rig(&["*"], &[(key(1), "a")], true).await;
     r.open(1).await;
+    let burst = daemon_limit(SIGN_BURST);
     let mut served = 0;
     let mut refused = 0;
-    for _ in 0..25 {
+    for _ in 0..burst + 5 {
         r.send(1, &sign_request(&key(1))).await;
         match r.answer(1).await {
             Answer::Data(reply) if reply == FAILURE.to_vec() => refused += 1,
@@ -905,26 +911,27 @@ async fn signs_past_the_burst_are_refused_at_once_counted_and_refilled_after_a_s
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!((served, refused), (SIGN_BURST as usize, 5));
+    assert_eq!((served, refused), (burst, 5));
     assert_eq!(
         r.windows.signed().len(),
-        SIGN_BURST as usize,
+        burst,
         "a refused sign reached the agent"
     );
     // Every served sign has its own line; the refusals one counted line.
     assert_eq!(
         lines_with_decision(&logs, "sign_request", "allow").len(),
-        20
+        burst
     );
     let limited = lines_with_decision(&logs, "sign_request", "rate_limited");
     assert_eq!(limited.len(), 1, "{}", logs.text());
     assert_eq!(field(&limited[0], "count").as_deref(), Some("1"));
     assert_eq!(field(&limited[0], "session").as_deref(), Some(SESSION));
 
-    // A second later, ten more.
+    // A second later, a second's worth more.
     tokio::time::sleep(SECOND).await;
+    let per_second = daemon_limit(SIGNS_PER_SECOND);
     let mut again = 0;
-    for _ in 0..12 {
+    for _ in 0..per_second + 2 {
         r.send(1, &sign_request(&key(1))).await;
         if let Answer::Data(reply) = r.answer(1).await
             && reply != FAILURE.to_vec()
@@ -932,7 +939,7 @@ async fn signs_past_the_burst_are_refused_at_once_counted_and_refilled_after_a_s
             again += 1;
         }
     }
-    assert_eq!(again, SIGNS_PER_SECOND as usize);
+    assert_eq!(again, per_second);
     let limited = lines_with_decision(&logs, "sign_request", "rate_limited");
     assert_eq!(limited.len(), 2, "{}", logs.text());
     // The four counted in the first second and the first of this one.
@@ -943,8 +950,9 @@ async fn signs_past_the_burst_are_refused_at_once_counted_and_refilled_after_a_s
 async fn lists_and_other_requests_share_their_own_limit() {
     let mut r = rig(&["*"], &[(key(1), "a")], true).await;
     r.open(1).await;
+    let burst = daemon_limit(OTHER_REQUEST_BURST);
     let mut listed = 0;
-    for _ in 0..45 {
+    for _ in 0..burst + 5 {
         r.send(1, &list_request()).await;
         if let Answer::Data(reply) = r.answer(1).await
             && reply != FAILURE.to_vec()
@@ -952,7 +960,7 @@ async fn lists_and_other_requests_share_their_own_limit() {
             listed += 1;
         }
     }
-    assert_eq!(listed, OTHER_REQUEST_BURST as usize);
+    assert_eq!(listed, burst);
     // Signs have a limit of their own.
     r.send(1, &sign_request(&key(1))).await;
     let Answer::Data(reply) = r.answer(1).await else {
@@ -961,13 +969,54 @@ async fn lists_and_other_requests_share_their_own_limit() {
     assert_ne!(reply, FAILURE.to_vec());
 }
 
+/// A helper sends the daemon at most what its own limit lets through, and
+/// for a sign also a list to find the agent; all of it is served.
+#[tokio::test(start_paused = true)]
+async fn the_most_an_honest_helper_sends_is_never_limited() {
+    let (logs, _guard) = capture_logs();
+    let mut r = rig(&["*"], &[(key(1), "a")], true).await;
+    r.open(1).await;
+    for second in 0..3 {
+        let (signs, others) = if second == 0 {
+            (SIGN_BURST as usize, OTHER_REQUEST_BURST as usize)
+        } else {
+            (
+                SIGNS_PER_SECOND as usize,
+                OTHER_REQUESTS_PER_SECOND as usize,
+            )
+        };
+        for _ in 0..others + signs {
+            r.send(1, &list_request()).await;
+            let Answer::Data(reply) = r.answer(1).await else {
+                panic!("no answer")
+            };
+            assert_ne!(reply, FAILURE.to_vec(), "a list was limited");
+        }
+        for _ in 0..signs {
+            r.send(1, &sign_request(&key(1))).await;
+            let Answer::Data(reply) = r.answer(1).await else {
+                panic!("no answer")
+            };
+            assert_ne!(reply, FAILURE.to_vec(), "a sign was limited");
+        }
+        tokio::time::sleep(SECOND).await;
+    }
+    assert!(
+        lines_with_decision(&logs, "sign_request", "rate_limited").is_empty()
+            && lines_with_decision(&logs, "request_identities", "rate_limited").is_empty(),
+        "{}",
+        logs.text()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn each_launch_has_a_limit_of_its_own() {
     let mut first = rig(&["*"], &[(key(1), "a")], true).await;
     let mut second = rig(&["*"], &[(key(1), "a")], true).await;
+    let burst = daemon_limit(SIGN_BURST);
     for r in [&mut first, &mut second] {
         r.open(1).await;
-        for _ in 0..SIGN_BURST as usize {
+        for _ in 0..burst {
             r.send(1, &sign_request(&key(1))).await;
             let Answer::Data(reply) = r.answer(1).await else {
                 panic!("no answer")
@@ -975,6 +1024,6 @@ async fn each_launch_has_a_limit_of_its_own() {
             assert_ne!(reply, FAILURE.to_vec());
         }
     }
-    assert_eq!(first.windows.signed().len(), SIGN_BURST as usize);
-    assert_eq!(second.windows.signed().len(), SIGN_BURST as usize);
+    assert_eq!(first.windows.signed().len(), burst);
+    assert_eq!(second.windows.signed().len(), burst);
 }

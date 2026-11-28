@@ -358,11 +358,22 @@ pub(crate) struct RequestRate {
 
 impl RequestRate {
     pub(crate) fn new() -> Self {
+        Self::scaled(1.0)
+    }
+
+    /// The limits times `factor`: the daemon's bound on a helper's agent
+    /// streams is wider than the helper's own limit on its box, so that an
+    /// honest helper (its box at the limit, plus its own list before the
+    /// box starts) never reaches it.
+    pub(crate) fn scaled(factor: f64) -> Self {
         Self {
-            signs: std::sync::Mutex::new(Bucket::new(SIGNS_PER_SECOND, SIGN_BURST)),
+            signs: std::sync::Mutex::new(Bucket::new(
+                SIGNS_PER_SECOND * factor,
+                SIGN_BURST * factor,
+            )),
             others: std::sync::Mutex::new(Bucket::new(
-                OTHER_REQUESTS_PER_SECOND,
-                OTHER_REQUEST_BURST,
+                OTHER_REQUESTS_PER_SECOND * factor,
+                OTHER_REQUEST_BURST * factor,
             )),
         }
     }
@@ -449,7 +460,6 @@ impl AgentLines {
 
     /// `self`, counting requests against `rate` (the launch's, when its
     /// connections have lines of their own).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn with_rate(mut self, rate: Arc<RequestRate>) -> Self {
         self.rate = rate;
         self

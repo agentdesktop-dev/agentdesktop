@@ -14,10 +14,14 @@ use std::time::Duration;
 
 use super::{
     AgentLines, AgentPolicy, AgentUpstream, ConnectionBudget, Liveness, MAX_AGENT_CONNECTIONS,
-    broker_connection_logged,
+    RequestRate, broker_connection_logged,
 };
 use crate::channel::{Stream, StreamKind, StreamWatch};
 use crate::launch::wsl_channel::StreamServer;
+
+/// How much wider the daemon's limit on a helper's agent requests is than
+/// the helper's limit on its box.
+pub(crate) const HELPER_STREAM_RATE_FACTOR: f64 = 2.0;
 
 /// Agent streams one launch may have open at once.
 pub(crate) const AGENT_STREAMS_PER_LAUNCH: usize = MAX_AGENT_CONNECTIONS;
@@ -119,7 +123,12 @@ impl AgentStreams {
             liveness,
             budget: ConnectionBudget::new(AGENT_STREAMS_PER_LAUNCH),
             refused: RefusedStreams::new(launch_id.clone()),
-            lines: Arc::new(AgentLines::new(&session_id, &launch_id)),
+            // Twice the box's limit: the helper's limit on its box is the
+            // tighter one, and this bounds a helper that does not keep it.
+            lines: Arc::new(
+                AgentLines::new(&session_id, &launch_id)
+                    .with_rate(Arc::new(RequestRate::scaled(HELPER_STREAM_RATE_FACTOR))),
+            ),
         }
     }
 

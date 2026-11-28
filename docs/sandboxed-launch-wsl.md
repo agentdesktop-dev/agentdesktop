@@ -275,7 +275,11 @@ How agent use is logged by the daemon:
   line per second and request with `decision=rate_limited` and the count
   (`source="helper"` for a box in a distro). The same limits hold for
   launches on Windows and Linux. With them every served sign has a line of
-  its own; the count path above is only a backstop.
+  its own; the count path above is only a backstop. The helper applies
+  these limits to the box; the daemon applies twice them to the helper's
+  requests to the Windows agent (a list for each sign included), so an
+  honest helper never reaches the daemon's limit and a list is never empty
+  because of it.
 - A refused request keeps its number in `op_name` (`refused:17`) and has
   its name in `request` (`add_identity`, `remove_identity`,
   `remove_all_identities`, `lock`, `unlock`, `add_id_constrained`,
