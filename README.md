@@ -822,7 +822,8 @@ speak the channel, WSL launches are refused with a message naming the side to
 update. Every 60 seconds the daemon also looks for runs of a managed program
 outside a box in the running WSL 2 distros, through the distro's own
 agentdesktop run as root; it never starts a stopped distro, and a user in the
-distro can hide a run from it. See
+distro can hide a run from it. Git over ssh works in a WSL box too, with keys
+from the Windows OpenSSH agent and from an ssh agent in the distro. See
 [docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md) for what the
 distro needs, what the scan reports, and what is not provided yet.
 
@@ -947,7 +948,8 @@ too: credentials kept in `~\.gitconfig` or a credential manager are not used
 in the box; configure `git.credentials` for private remotes.
 
 **Git over ssh** (`daemon.containment.git.ssh`, Windows OpenSSH agent
-required): for each host in `git.ssh.hosts` (bare hostnames, port 22) the
+required; for a WSL launch see
+[docs/sandboxed-launch-wsl.md](docs/sandboxed-launch-wsl.md)): for each host in `git.ssh.hosts` (bare hostnames, port 22) the
 daemon binds a loopback leg (under `egress: gateway`, the box reaches the
 leg through its relay port instead, see **Egress through a gateway**) and
 writes a per-launch `ssh_config` and

@@ -199,6 +199,89 @@ Limits:
 - Programs in the box that ignore `HTTP_PROXY` and `HTTPS_PROXY` (Node.js
   `fetch` without `NODE_USE_ENV_PROXY=1`) cannot reach the network.
 
+## Git over ssh
+
+With `daemon.containment.git.ssh.hosts` set on the Windows daemon, git over
+ssh works in a WSL box for those hosts, as on Linux and Windows. The box
+holds no key.
+
+```
+box ssh -> SSH_AUTH_SOCK = <launch>/ssh/agent.sock (helper)
+             -> Windows OpenSSH agent: a stream of the channel, filtered by the daemon
+             -> your distro ssh agent (SSH_AUTH_SOCK of the launching shell), filtered by the helper
+box ssh -> ProxyCommand agentdesktop --box-ssh-relay 10.0.2.2:<port> ssh-leg-<n>.agentdesktop.invalid:22
+             -> forwarder -> channel -> relay on Windows -> host:22
+```
+
+- The grant names the hosts (a snapshot of `git.ssh.hosts` taken for the
+  launch), the keys (`git.ssh.keys` as configured) and the `known_hosts`
+  lines the daemon read for those hosts on Windows. It carries no key.
+- The helper writes `ssh_config`, `known_hosts` and the agent socket into the
+  launch directory before the box starts. The box gets `SSH_AUTH_SOCK` and
+  `GIT_SSH_COMMAND`. The socket's directory and `ssh_config` are read-only in
+  the box; `known_hosts` is writable, so a new host key is kept for the
+  launch (`StrictHostKeyChecking accept-new`). `known_hosts` holds the
+  daemon's lines first, then your distro entries for the same hosts
+  (`ssh-keygen -F`).
+- The box's ssh reaches a host through the agentdesktop binary of the distro
+  (`--box-ssh-relay`), the forwarder and the channel. The daemon dials the
+  host itself, only for the hosts of the snapshot and only on port 22.
+- The agent socket serves only your uid and at most 8 connections. The box
+  can list keys and sign. Adding, removing, locking and extension requests
+  are refused.
+
+Where the keys come from:
+
+- The Windows OpenSSH agent. Its service (`ssh-agent`) does not run by
+  default (it is stopped, with startup type Manual or Disabled). Start it on
+  Windows (the first two commands in an administrator PowerShell), or use an
+  agent in the distro:
+
+  ```powershell
+  Get-Service ssh-agent | Set-Service -StartupType Automatic
+  Start-Service ssh-agent
+  ssh-add $env:USERPROFILE\.ssh\id_ed25519
+  ```
+
+  The daemon filters its keys with `git.ssh.keys` for every request,
+  whatever the helper asks.
+- The ssh agent of the shell that starts the launch in the distro (its
+  `SSH_AUTH_SOCK`). The helper filters its keys with the keys of the grant.
+  Each request to it is logged by the daemon with `source="distro"`, as the
+  helper reports it.
+
+A list asks both agents at once, 5 seconds each. An agent that is not
+running, locked, slow or answering wrongly lists nothing; the other agent's
+keys are still listed. A key held by both agents is listed once and signed
+by the Windows agent. A key that was not listed is not signed.
+
+Limits:
+
+- Port 22 only.
+- The host name must resolve on Windows: the daemon dials the leg. A host
+  only the distro knows (its `/etc/hosts`, a DNS server only the distro
+  uses) fails with the leg's connect error.
+- Keys added with destination constraints (`ssh-add -h`) cannot sign: they
+  need the `session-bind` extension, which the box's agent refuses.
+- `ssh` must be installed in the distro, and the agentdesktop binary must be
+  inside a read-only grant of the box (`/usr/bin/agentdesktop` is). Otherwise
+  the helper prints one line and the launch runs without git over ssh.
+- Hosts and keys are those of the launch's grant. A configuration reload on
+  Windows does not change a running launch.
+
+What a user in the distro can and cannot do:
+
+- Can: change the helper, and with it the filter for the distro agent's keys
+  (these are the user's keys anyway). Use the box's agent socket or the
+  forwarder as the same uid while the launch runs: signatures with the
+  allowed Windows keys and legs to the allowed hosts, logged as the launch.
+  The same user can already run `ssh-add.exe` and `ssh.exe` through interop
+  with the whole Windows agent, so this adds nothing.
+- Cannot: get a Windows key outside `git.ssh.keys` (the daemon filters
+  again); add a host or change the port (the legs come from the daemon's
+  snapshot); reach a leg of another launch; make the daemon log a distro sign
+  as a Windows one.
+
 ## Violation scan in distros
 
 The Windows daemon looks for runs of a managed program outside a box in the
@@ -301,8 +384,6 @@ What the scan does not do:
 
 ## What is not provided in this version
 
-- Git over ssh: a WSL launch has no ssh agent broker. Git over HTTPS through
-  the relay works as on Linux.
 - A workspace on a Windows drive (`/mnt/c/...`): the launch is refused. Use a
   directory in the distro. Programs on Windows drives are not started either,
   and Windows entries in `PATH` are not searched.
