@@ -487,3 +487,41 @@ async fn the_agent_socket_of_a_launch_serves_the_users_uid_only() {
     assert_eq!(mode, 0o600);
     r.finish().await;
 }
+
+#[tokio::test]
+async fn a_distro_sign_still_open_when_the_box_ends_is_reported_before_the_end() {
+    let distro = FakeAgent::new("distro", &[(key(2), "d")]);
+    let mut r = with_agent_socket(serde_json::json!(["*"]), Some(distro.clone())).await;
+    r.socket.write_all(&list_request()).await.unwrap();
+    let (stream, _) = r.windows_request().await;
+    r.daemon
+        .send(&wire::data(stream, &frame(&identities_payload(&[]))));
+    assert_eq!(
+        keys_in(&read_frame(&mut r.socket).await.unwrap()),
+        vec![key(2)]
+    );
+
+    distro.set(Behavior::Hang);
+    r.socket.write_all(&sign_request(&key(2))).await.unwrap();
+    let end = tokio::time::Instant::now() + 10 * SECOND;
+    while distro.signed().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the sign never reached the agent"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The box ends with the sign still open.
+    std::fs::write(&r.go_file, b"").unwrap();
+    let frames = r.daemon.report("ended").await;
+    let cancelled = frames.iter().any(|got| {
+        got.frame_type == 6
+            && got.json()["agentUse"]["op"] == "sign_request"
+            && got.json()["agentUse"]["decision"] == "cancelled"
+            && got.json()["agentUse"]["key"] == fingerprint(&key(2))
+    });
+    assert!(cancelled, "{frames:?}");
+    r.daemon.send(&wire::ack_ok());
+    assert_eq!(finished(r.task, 20).await, 0);
+}

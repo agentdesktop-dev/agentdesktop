@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::*;
 
@@ -486,19 +487,20 @@ fn the_output_of_ssh_keygen_gives_its_entries_without_comments_or_blank_lines() 
     assert!(keygen_entries(b"\xff\xfe# not text\n").len() <= 1);
 }
 
-#[test]
-fn the_lookup_asks_ssh_keygen_for_the_host_when_it_is_installed() {
-    let installed = std::process::Command::new("ssh-keygen")
-        .arg("-?")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok();
-    if !installed {
+/// `ssh-keygen` on this machine, if there is one.
+fn installed_ssh_keygen() -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    find_program(&dirs, "ssh-keygen", &|path: &Path| path.is_file())
+}
+
+#[tokio::test]
+async fn the_lookup_asks_ssh_keygen_for_the_host_when_it_is_installed() {
+    let Some(program) = installed_ssh_keygen() else {
         eprintln!("ssh-keygen is not installed; skipped");
         return;
-    }
+    };
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("known_hosts");
     let entry = "git.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
@@ -507,12 +509,114 @@ fn the_lookup_asks_ssh_keygen_for_the_host_when_it_is_installed() {
         format!("other.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n{entry}\n"),
     )
     .unwrap();
-    let lookup = SshKeygenLookup {
+    let runner = KeygenRunner {
         file: Some(file.clone()),
+        ..KeygenRunner::new(program)
     };
-    assert_eq!(lookup.lookup("git.example.invalid"), [entry]);
-    assert!(lookup.lookup("none.example.invalid").is_empty());
-    // A name that is no bare host never reaches ssh-keygen.
-    assert!(lookup.lookup("-f/etc/passwd").is_empty());
-    assert!(lookup.lookup("*").is_empty());
+    let found = runner
+        .lookup_all(&hosts(&[
+            "git.example.invalid",
+            "none.example.invalid",
+            // A name that is no bare host never reaches ssh-keygen.
+            "-f/etc/passwd",
+            "*",
+        ]))
+        .await;
+    assert_eq!(found.lookup("git.example.invalid"), [entry]);
+    assert!(found.lookup("none.example.invalid").is_empty());
+    assert!(found.lookup("-f/etc/passwd").is_empty());
+    assert!(found.lookup("*").is_empty());
+}
+
+/// A stand-in for `ssh-keygen` running `body`.
+fn fake_keygen(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let source = dir.join("source");
+    std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let path = dir.join("ssh-keygen");
+    // Copied by a child process, so no descriptor open for writing is
+    // inherited by a fork elsewhere in the tests (ETXTBSY).
+    assert!(
+        std::process::Command::new("cp")
+            .arg(&source)
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_lookup_that_hangs_gives_nothing_within_its_limit_and_the_total_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = KeygenRunner {
+        per_host: Duration::from_millis(200),
+        total: Duration::from_millis(500),
+        ..KeygenRunner::new(fake_keygen(dir.path(), "sleep 30"))
+    };
+    let started = std::time::Instant::now();
+    let names: Vec<String> = (0..10).map(|n| format!("h{n}.example.invalid")).collect();
+    let found = runner.lookup_all(&names).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(names.iter().all(|name| found.lookup(name).is_empty()));
+}
+
+#[tokio::test]
+async fn the_output_read_from_one_lookup_is_capped_at_whole_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = "git.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEB";
+    let runner = KeygenRunner {
+        max_bytes: 4096,
+        ..KeygenRunner::new(fake_keygen(
+            dir.path(),
+            &format!("while :; do echo '{line}'; done"),
+        ))
+    };
+    let found = runner.lookup_all(&hosts(&["git.example.invalid"])).await;
+    let lines = found.lookup("git.example.invalid");
+    assert!(!lines.is_empty());
+    assert!(lines.len() <= 4096 / (line.len() + 1), "{}", lines.len());
+    assert!(lines.iter().all(|got| got == line));
+}
+
+#[test]
+fn ssh_keygen_is_found_like_ssh_in_the_directories_given() {
+    let present = |path: &Path| path == Path::new("/usr/bin/ssh-keygen");
+    assert_eq!(
+        find_program(&dirs(), "ssh-keygen", &present),
+        Some(PathBuf::from("/usr/bin/ssh-keygen"))
+    );
+    let none = |_: &Path| false;
+    assert_eq!(find_program(&dirs(), "ssh-keygen", &none), None);
+    // A relative directory never counts.
+    assert_eq!(
+        find_program(&[PathBuf::from("bin")], "ssh-keygen", &|_: &Path| true),
+        None
+    );
+}
+
+#[test]
+fn a_launch_directory_with_a_dollar_sign_is_refused() {
+    for dir in [
+        "/home/dev/${HOME}/state",
+        "/home/dev$x/state",
+        "/home/dev/$/state",
+    ] {
+        assert!(
+            ssh_config_for_distro(
+                Path::new(dir),
+                &hosts(&["git.example.com"]),
+                Path::new(CONNECTOR),
+                41234
+            )
+            .is_err(),
+            "{dir}"
+        );
+    }
 }

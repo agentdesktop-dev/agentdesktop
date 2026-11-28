@@ -58,9 +58,32 @@ pub(crate) struct DistroAgentUse {
     pub(crate) decision: String,
 }
 
+/// What the merge tells the user once per launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeNotice {
+    /// A merged list was empty; `distro_asked` says whether there was a
+    /// distro agent to ask.
+    NoAllowedKey { distro_asked: bool },
+    /// A merged list was cut at the limit; `left_out` keys were not listed.
+    ListCut { listed: usize, left_out: usize },
+}
+
 /// Where requests to the distro's agent are reported.
+#[async_trait::async_trait]
 pub(crate) trait AgentUseReporter: Send + Sync {
+    /// A request to the distro agent, reported without waiting (lists, and
+    /// a sign that was cancelled before it ended).
     fn distro_request(&self, used: DistroAgentUse);
+
+    /// A sign request the distro agent finished: the reply goes to the box
+    /// only once this has returned, so a report that waits for room holds
+    /// the box back instead of being lost.
+    async fn distro_sign(&self, used: DistroAgentUse) {
+        self.distro_request(used);
+    }
+
+    /// Something the user should know about the merged list.
+    fn notice(&self, _notice: MergeNotice) {}
 }
 
 /// The Windows side of one box connection: the agent behind one `agent`
@@ -173,6 +196,7 @@ impl MergedUpstream {
         let (windows, distro) = tokio::join!(windows, distro);
 
         let mut sources: HashMap<Vec<u8>, KeySource> = HashMap::new();
+        let mut left_out: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         // The payload so far: the type byte and the count.
         let mut size = 5usize;
@@ -188,12 +212,14 @@ impl MergedUpstream {
                     .map(|key| (key, KeySource::Distro)),
             );
         for ((blob, comment), source) in candidates {
-            if sources.contains_key(&blob) {
+            if sources.contains_key(&blob) || left_out.contains(&blob) {
                 continue;
             }
             let added = 8 + blob.len() + comment.len();
             if kept.len() >= MAX_MERGED_KEYS || size + added > MAX_AGENT_MESSAGE {
-                break;
+                // Counted only, up to what the two answers held.
+                left_out.insert(blob);
+                continue;
             }
             size += added;
             sources.insert(blob.clone(), source);
@@ -203,6 +229,16 @@ impl MergedUpstream {
             let mut listed = self.lock();
             listed.done = true;
             listed.sources = sources;
+        }
+        if kept.is_empty() {
+            self.reporter.notice(MergeNotice::NoAllowedKey {
+                distro_asked: self.distro.is_some(),
+            });
+        } else if !left_out.is_empty() {
+            self.reporter.notice(MergeNotice::ListCut {
+                listed: kept.len(),
+                left_out: left_out.len(),
+            });
         }
         let mut payload = vec![SSH_AGENT_IDENTITIES_ANSWER];
         payload.extend_from_slice(&(kept.len() as u32).to_be_bytes());
@@ -233,54 +269,54 @@ impl MergedUpstream {
                 let Some(agent) = self.distro.as_ref() else {
                     return FAILURE_FRAME.to_vec();
                 };
-                // Reported however the request ends, a cancelled one as
-                // unreachable.
+                // A request cancelled before the agent answered is still
+                // reported, as cancelled.
                 let mut pending = PendingReport {
                     reporter: self.reporter.as_ref(),
                     key: Some(key_fingerprint(blob)),
                 };
-                match agent.round_trip(request).await {
-                    Ok(reply) if is_sign_response(&reply) => {
-                        pending.finish(true);
-                        reply
-                    }
-                    _ => {
-                        pending.finish(false);
-                        FAILURE_FRAME.to_vec()
-                    }
+                let reply = agent.round_trip(request).await;
+                let answered = matches!(&reply, Ok(reply) if is_sign_response(reply));
+                let key = pending.key.take().unwrap_or_default();
+                // The reply waits for the report: a sign of a distro key is
+                // never answered without the daemon hearing of it.
+                self.reporter
+                    .distro_sign(DistroAgentUse {
+                        op: "sign_request".to_owned(),
+                        key,
+                        decision: if answered {
+                            "allow"
+                        } else {
+                            "upstream_unreachable"
+                        }
+                        .to_owned(),
+                    })
+                    .await;
+                match reply {
+                    Ok(reply) if answered => reply,
+                    _ => FAILURE_FRAME.to_vec(),
                 }
             }
         }
     }
 }
 
-/// The report of one sign request sent to the distro agent; when the request
-/// is dropped before it ends, it is reported as unreachable.
+/// A sign request on its way to the distro agent; dropped before the agent
+/// answered, it is reported as cancelled.
 struct PendingReport<'a> {
     reporter: &'a dyn AgentUseReporter,
     key: Option<String>,
 }
 
-impl PendingReport<'_> {
-    fn finish(&mut self, answered: bool) {
+impl Drop for PendingReport<'_> {
+    fn drop(&mut self) {
         if let Some(key) = self.key.take() {
             self.reporter.distro_request(DistroAgentUse {
                 op: "sign_request".to_owned(),
                 key,
-                decision: if answered {
-                    "allow"
-                } else {
-                    "upstream_unreachable"
-                }
-                .to_owned(),
+                decision: "cancelled".to_owned(),
             });
         }
-    }
-}
-
-impl Drop for PendingReport<'_> {
-    fn drop(&mut self) {
-        self.finish(false);
     }
 }
 
@@ -416,12 +452,97 @@ impl AgentUpstream for ChannelAgent {
 /// distro agent.
 pub(crate) struct HelperChannel {
     mux: Arc<Mux>,
+    /// Set when the launch ends: the agent socket and its connections stop.
+    stopped: std::sync::atomic::AtomicBool,
+    /// List reports not sent yet, by decision.
+    lists: Mutex<HashMap<String, ListReports>>,
+    /// The notices already shown in this launch.
+    shown: Mutex<std::collections::HashSet<&'static str>>,
 }
+
+/// List reports of one decision: at most one sent per
+/// [`LIST_REPORT_INTERVAL`], the others counted into the next.
+#[derive(Default)]
+struct ListReports {
+    last_sent: Option<tokio::time::Instant>,
+    pending: u64,
+}
+
+/// How often the helper sends a list report of one decision.
+pub(crate) const LIST_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 impl HelperChannel {
     pub(crate) fn new(mux: Arc<Mux>) -> Self {
-        Self { mux }
+        Self {
+            mux,
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            lists: Mutex::new(HashMap::new()),
+            shown: Mutex::new(std::collections::HashSet::new()),
+        }
     }
+
+    /// The launch ends: the channel no longer counts as live for the agent
+    /// socket, which stops.
+    pub(crate) fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Sends the list reports still counted, each decision with its count,
+    /// waiting for room; the caller sets the time limit.
+    pub(crate) async fn flush_lists(&self) {
+        let pending: Vec<(String, u64)> = {
+            let mut lists = self
+                .lists
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lists
+                .iter_mut()
+                .filter(|(_, reports)| reports.pending > 0)
+                .map(|(decision, reports)| (decision.clone(), std::mem::take(&mut reports.pending)))
+                .collect()
+        };
+        for (decision, count) in pending {
+            let _ = self.mux.report_usage(list_report(&decision, count)).await;
+        }
+    }
+
+    /// The line a notice prints, the first time it comes in this launch;
+    /// `None` after that.
+    pub(crate) fn notice_line(&self, notice: MergeNotice) -> Option<String> {
+        let kind = match notice {
+            MergeNotice::NoAllowedKey { .. } => "no-allowed-key",
+            MergeNotice::ListCut { .. } => "list-cut",
+        };
+        let first = self
+            .shown
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(kind);
+        first.then(|| notice_text(notice))
+    }
+}
+
+/// The text of a notice: what was asked and what the user can do. No key
+/// data.
+pub(crate) fn notice_text(notice: MergeNotice) -> String {
+    match notice {
+        MergeNotice::NoAllowedKey { distro_asked: true } => "git over ssh: neither the Windows OpenSSH agent nor the ssh agent of this shell holds a key the policy allows; start the Windows ssh-agent service and add a key, or add an allowed key to the agent in the distro".to_owned(),
+        MergeNotice::NoAllowedKey { distro_asked: false } => "git over ssh: the Windows OpenSSH agent holds no key the policy allows, and this shell has no ssh agent (SSH_AUTH_SOCK is not set); start the Windows ssh-agent service and add a key, or start an agent in the distro".to_owned(),
+        MergeNotice::ListCut { listed, left_out } => format!(
+            "git over ssh: the agents hold more keys than the box is offered; {listed} listed, {left_out} left out (the Windows agent's keys come first)"
+        ),
+    }
+}
+
+/// A list report standing for `count` lists of one decision.
+fn list_report(decision: &str, count: u64) -> serde_json::Value {
+    serde_json::json!({"agentUse": {
+        "op": "request_identities",
+        "key": "-",
+        "decision": decision,
+        "count": count,
+    }})
 }
 
 impl StreamOpener for HelperChannel {
@@ -435,21 +556,65 @@ impl StreamOpener for HelperChannel {
 }
 
 impl Liveness for HelperChannel {
-    /// True while the channel is open and no `GOAWAY` has been seen.
+    /// True while the channel is open, no `GOAWAY` has been seen, and the
+    /// launch has not ended.
     fn live(&self) -> bool {
-        !self.mux.is_ended()
+        !self.mux.is_ended() && !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
+#[async_trait::async_trait]
 impl AgentUseReporter for HelperChannel {
+    /// Lists are coalesced: at most one report per decision and
+    /// [`LIST_REPORT_INTERVAL`], carrying the count. Other reports are sent
+    /// as they come; one that finds no room, or a channel that has ended,
+    /// goes nowhere.
     fn distro_request(&self, used: DistroAgentUse) {
-        // A report on a channel that has ended goes nowhere; the launch
-        // ends with it.
-        let _ = self.mux.report(serde_json::json!({"agentUse": {
+        if used.op == "request_identities" {
+            let now = tokio::time::Instant::now();
+            let mut lists = self
+                .lists
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let reports = lists.entry(used.decision.clone()).or_default();
+            reports.pending = reports.pending.saturating_add(1);
+            let due = reports
+                .last_sent
+                .is_none_or(|sent| now.duration_since(sent) >= LIST_REPORT_INTERVAL);
+            if due
+                && self
+                    .mux
+                    .try_report_usage(list_report(&used.decision, reports.pending))
+                    .is_ok()
+            {
+                reports.last_sent = Some(now);
+                reports.pending = 0;
+            }
+            return;
+        }
+        let _ = self.mux.try_report_usage(serde_json::json!({"agentUse": {
             "op": used.op,
             "key": used.key,
             "decision": used.decision,
         }}));
+    }
+
+    async fn distro_sign(&self, used: DistroAgentUse) {
+        // Waits for room; returns at once on a channel that has ended.
+        let _ = self
+            .mux
+            .report_usage(serde_json::json!({"agentUse": {
+                "op": used.op,
+                "key": used.key,
+                "decision": used.decision,
+            }}))
+            .await;
+    }
+
+    fn notice(&self, notice: MergeNotice) {
+        if let Some(line) = self.notice_line(notice) {
+            eprintln!("agentdesktop: {line}");
+        }
     }
 }
 
@@ -501,11 +666,29 @@ where
     .await
 }
 
+/// The uid of the process at the other end of a box connection.
+pub(crate) type PeerUid = fn(&tokio::net::UnixStream) -> Option<u32>;
+
+fn socket_peer_uid(connection: &tokio::net::UnixStream) -> Option<u32> {
+    connection.peer_cred().ok().map(|peer| peer.uid())
+}
+
 /// Accepts the box's connections on `listener` until dropped or the owner
 /// goes away: a peer of another uid is closed unread, at most eight
 /// connections are held, and every connection goes to
-/// [`serve_box_agent_connection`]. Dropping it ends the connections.
+/// [`serve_box_agent_connection`]. When the owner goes away, the
+/// connections are ended and waited for, so a request they still had open
+/// is reported before this returns; dropping it ends them without waiting.
 pub(crate) async fn serve_box_agent(listener: tokio::net::UnixListener, ctx: Arc<BoxAgentContext>) {
+    serve_box_agent_with(listener, ctx, socket_peer_uid).await;
+}
+
+/// [`serve_box_agent`] with the way to read a peer's uid supplied.
+pub(crate) async fn serve_box_agent_with(
+    listener: tokio::net::UnixListener,
+    ctx: Arc<BoxAgentContext>,
+    peer_uid: PeerUid,
+) {
     let budget = ConnectionBudget::new(MAX_AGENT_CONNECTIONS);
     let mut connections = tokio::task::JoinSet::new();
     let mut poll = tokio::time::interval(REVOCATION_POLL);
@@ -516,7 +699,7 @@ pub(crate) async fn serve_box_agent(listener: tokio::net::UnixListener, ctx: Arc
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
-                if !connection.peer_cred().is_ok_and(|peer| peer.uid() == ctx.uid) {
+                if peer_uid(&connection) != Some(ctx.uid) {
                     tracing::info!(launch_id = %ctx.launch_id, "ssh agent socket client is another user; closed");
                     continue;
                 }
@@ -533,6 +716,7 @@ pub(crate) async fn serve_box_agent(listener: tokio::net::UnixListener, ctx: Arc
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             _ = poll.tick() => {
                 if !ctx.liveness.live() {
+                    connections.shutdown().await;
                     return;
                 }
             }

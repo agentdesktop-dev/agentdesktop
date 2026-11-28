@@ -980,6 +980,184 @@ async fn the_ninth_connection_is_closed_at_once_and_a_freed_slot_is_used_again()
     task.abort();
 }
 
+// --- Reports that wait, notices, and requests left open at the end
+
+/// Records reports; a sign's report is accepted only once the gate opens.
+struct Gated {
+    gate: tokio::sync::Semaphore,
+    reports: Reports,
+    notices: Mutex<Vec<MergeNotice>>,
+}
+
+#[async_trait::async_trait]
+impl AgentUseReporter for Gated {
+    fn distro_request(&self, used: DistroAgentUse) {
+        self.reports.distro_request(used);
+    }
+
+    async fn distro_sign(&self, used: DistroAgentUse) {
+        self.gate.acquire().await.unwrap().forget();
+        self.reports.distro_request(used);
+    }
+
+    fn notice(&self, notice: MergeNotice) {
+        self.notices.lock().unwrap().push(notice);
+    }
+}
+
+fn gated() -> Arc<Gated> {
+    Arc::new(Gated {
+        gate: tokio::sync::Semaphore::new(0),
+        reports: Reports::default(),
+        notices: Mutex::new(Vec::new()),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_distro_sign_is_answered_only_once_its_report_is_accepted() {
+    let windows = FakeAgent::new("windows", &[]);
+    let distro = FakeAgent::new("distro", &[(key(2), "d")]);
+    let reporter = gated();
+    let merged = Arc::new(MergedUpstream::new(
+        windows,
+        Some(distro.clone()),
+        policy(&["*"]),
+        reporter.clone(),
+    ));
+    merged.round_trip(&list_request()).await.unwrap();
+    let signing = {
+        let merged = merged.clone();
+        tokio::spawn(async move { merged.round_trip(&sign_request(&key(2))).await })
+    };
+    tokio::time::sleep(10 * SECOND).await;
+    assert!(
+        !signing.is_finished(),
+        "answered before the report was accepted"
+    );
+    assert_eq!(distro.signed(), vec![key(2)]);
+    reporter.gate.add_permits(1);
+    let reply = signing.await.unwrap().unwrap();
+    assert_eq!(signature_tag(&reply).as_deref(), Some(&b"distro"[..]));
+    let reports = reporter.reports.all();
+    assert_eq!(reports.last().unwrap().op, "sign_request");
+    assert_eq!(reports.last().unwrap().decision, "allow");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_merged_list_is_a_notice_naming_the_agents_asked() {
+    for (distro, asked) in [(true, true), (false, false)] {
+        let reporter = gated();
+        let merged = MergedUpstream::new(
+            FakeAgent::new("windows", &[(key(1), "w")]),
+            distro.then(|| FakeAgent::new("distro", &[]) as Arc<dyn AgentUpstream>),
+            policy(&[]),
+            reporter.clone(),
+        );
+        // The Windows key is not filtered here; with none at all the list
+        // is empty.
+        let empty = MergedUpstream::new(
+            FakeAgent::new("windows", &[]),
+            distro.then(|| FakeAgent::new("distro", &[(key(2), "d")]) as Arc<dyn AgentUpstream>),
+            policy(&[]),
+            reporter.clone(),
+        );
+        merged.round_trip(&list_request()).await.unwrap();
+        assert!(reporter.notices.lock().unwrap().is_empty());
+        empty.round_trip(&list_request()).await.unwrap();
+        assert_eq!(
+            *reporter.notices.lock().unwrap(),
+            vec![MergeNotice::NoAllowedKey {
+                distro_asked: asked
+            }]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_cut_at_the_limit_is_a_notice_with_the_counts() {
+    let blob = |n: u16| {
+        let mut bytes = [0u8; 32];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        let mut blob = string(b"ssh-ed25519");
+        blob.extend(string(&bytes));
+        blob
+    };
+    let windows: Vec<(Vec<u8>, &str)> = (0..200).map(|n| (blob(n), "w")).collect();
+    let distro: Vec<(Vec<u8>, &str)> = (200..400).map(|n| (blob(n), "d")).collect();
+    let reporter = gated();
+    let merged = MergedUpstream::new(
+        FakeAgent::new("windows", &windows),
+        Some(FakeAgent::new("distro", &distro)),
+        policy(&["*"]),
+        reporter.clone(),
+    );
+    merged.round_trip(&list_request()).await.unwrap();
+    assert_eq!(
+        *reporter.notices.lock().unwrap(),
+        vec![MergeNotice::ListCut {
+            listed: MAX_MERGED_KEYS,
+            left_out: 400 - MAX_MERGED_KEYS
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_distro_sign_still_open_when_the_socket_stops_is_reported_before_it_returns() {
+    let c = conn(&["*"], &[], &[(key(2), "d")]);
+    let (_dir, path, task) = socket(&c);
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    assert!(
+        unix_round_trip(&mut stream, &list_request())
+            .await
+            .is_some()
+    );
+    c.distro.set(Behavior::Hang);
+    stream.write_all(&sign_request(&key(2))).await.unwrap();
+    for _ in 0..500 {
+        if !c.distro.signed().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(c.distro.signed(), vec![key(2)]);
+    c.live.store(false, Ordering::SeqCst);
+    tokio::time::timeout(10 * SECOND, task)
+        .await
+        .expect("the socket did not stop")
+        .unwrap();
+    let reports = c.reports.all();
+    let last = reports.last().unwrap();
+    assert_eq!(
+        (last.op.as_str(), last.decision.as_str()),
+        ("sign_request", "cancelled")
+    );
+    assert_eq!(last.key, fingerprint(&key(2)));
+}
+
+/// The peer uid every connection is said to have: another than the
+/// socket's.
+fn another_uid(_: &tokio::net::UnixStream) -> Option<u32> {
+    Some(own_uid().wrapping_add(1))
+}
+
+#[tokio::test]
+async fn a_connection_whose_peer_is_another_uid_is_closed_unread() {
+    let c = conn(&["*"], &[(key(1), "w")], &[(key(2), "d")]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.sock");
+    let listener = unix::bind_private(&path).unwrap();
+    let task = tokio::spawn(serve_box_agent_with(listener, c.ctx.clone(), another_uid));
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let _ = stream.write_all(&list_request()).await;
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(10 * SECOND, stream.read_to_end(&mut rest)).await;
+    assert!(ended.is_ok(), "the connection was not closed");
+    assert!(rest.is_empty(), "{rest:?}");
+    assert_eq!(c.windows.calls() + c.distro.calls(), 0);
+    assert_eq!(c.connector.connects.load(Ordering::SeqCst), 0);
+    task.abort();
+}
+
 // --- The Windows agent behind a channel stream, and the channel as the helper holds it
 
 mod channel {
@@ -1224,6 +1402,167 @@ mod channel {
             key: "-".into(),
             decision: "allow".into(),
         });
+    }
+
+    /// A helper end whose peer is the test, raw: the daemon's `HELLO` is
+    /// sent, then nothing is read until the test reads.
+    async fn helper_with_raw_peer(capacity: usize) -> (Arc<Mux>, crate::channel::wire::Raw) {
+        use crate::channel::wire;
+        let (a, b) = duplex(capacity);
+        let helper = Arc::new(Mux::start(a, Role::Helper, LAUNCH));
+        let mut raw = wire::Raw { io: b };
+        raw.send(&wire::hello_daemon()).await;
+        tokio::time::timeout(5 * SECOND, helper.ready())
+            .await
+            .expect("no HELLO")
+            .expect("the channel ended");
+        (helper, raw)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_of_agent_use_never_takes_the_place_of_the_end_report() {
+        let (helper, mut raw) = helper_with_raw_peer(512).await;
+        let channel = HelperChannel::new(helper.clone());
+        for n in 0..200 {
+            channel.distro_request(DistroAgentUse {
+                op: if n % 2 == 0 {
+                    "request_identities"
+                } else {
+                    "sign_request"
+                }
+                .into(),
+                key: "-".into(),
+                decision: "allow".into(),
+            });
+        }
+        helper
+            .report(serde_json::json!({"ended": {"exitCode": 0, "integrityDrift": false}}))
+            .expect("the end report was refused");
+        let seen = raw
+            .until(10 * SECOND, |got| {
+                got.frame_type == 6 && got.json().get("ended").is_some()
+            })
+            .await;
+        assert!(seen.is_some(), "the end report never came");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_report_waits_for_room_and_is_not_lost() {
+        let (helper, mut raw) = helper_with_raw_peer(512).await;
+        let channel = Arc::new(HelperChannel::new(helper.clone()));
+        let used = |n: usize| DistroAgentUse {
+            op: "sign_request".into(),
+            key: format!("SHA256:key{n}"),
+            decision: "allow".into(),
+        };
+        let mut signs = Vec::new();
+        for n in 0..40 {
+            let channel = channel.clone();
+            let used = used(n);
+            signs.push(tokio::spawn(async move { channel.distro_sign(used).await }));
+        }
+        tokio::time::sleep(SECOND).await;
+        assert!(
+            signs.iter().any(|sign| !sign.is_finished()),
+            "every report was taken although nothing was read"
+        );
+        let seen = raw
+            .until(10 * SECOND, |got| {
+                got.frame_type == 6 && got.json()["agentUse"]["key"] == "SHA256:key39"
+            })
+            .await
+            .expect("the last sign report never came");
+        let reported = seen
+            .iter()
+            .filter(|got| got.frame_type == 6 && got.json()["agentUse"]["op"] == "sign_request")
+            .count();
+        assert_eq!(reported, 40);
+        for sign in signs {
+            sign.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lists_are_reported_once_a_second_with_a_count_and_the_rest_at_the_end() {
+        let (helper, daemon) = ends().await;
+        let channel = HelperChannel::new(helper);
+        let list = || DistroAgentUse {
+            op: "request_identities".into(),
+            key: "-".into(),
+            decision: "allow".into(),
+        };
+        for _ in 0..20 {
+            channel.distro_request(list());
+        }
+        let first = tokio::time::timeout(5 * SECOND, daemon.next_report())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["agentUse"]["count"], 1);
+        tokio::time::sleep(100 * Duration::from_millis(1)).await;
+        assert!(
+            daemon.queued_report().is_none(),
+            "more than one list report"
+        );
+        channel.flush_lists().await;
+        let rest = tokio::time::timeout(5 * SECOND, daemon.next_report())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rest["agentUse"]["count"], 19);
+        assert_eq!(rest["agentUse"]["decision"], "allow");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_is_shown_once_per_launch() {
+        let (helper, _daemon) = ends().await;
+        let channel = HelperChannel::new(helper);
+        let empty = MergeNotice::NoAllowedKey {
+            distro_asked: false,
+        };
+        let line = channel.notice_line(empty).expect("the first notice");
+        assert!(line.contains("SSH_AUTH_SOCK"), "{line}");
+        assert!(!line.contains('\n'));
+        assert_eq!(channel.notice_line(empty), None);
+        let cut = MergeNotice::ListCut {
+            listed: 256,
+            left_out: 3,
+        };
+        assert!(channel.notice_line(cut).unwrap().contains("3 left out"));
+        assert_eq!(channel.notice_line(cut), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_cancelled_midway_leaves_no_late_reply_for_the_next_one() {
+        let (helper, daemon) = ends().await;
+        let (late_tx, late_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            // The first stream answers only after the request was given up.
+            let (_, mut first) = daemon.accept().await.unwrap();
+            let _ = read_frame(&mut first).await;
+            let _ = late_rx.await;
+            let _ = first
+                .write_all(&frame(&identities_payload(&[(key(6), "late".to_owned())])))
+                .await;
+            // The next stream answers at once.
+            let (_, mut second) = daemon.accept().await.unwrap();
+            let _ = read_frame(&mut second).await;
+            let _ = second
+                .write_all(&frame(&identities_payload(&[(key(1), "w".to_owned())])))
+                .await;
+            std::future::pending::<()>().await;
+        });
+        let opener: Arc<dyn StreamOpener> = Arc::new(HelperChannel::new(helper));
+        let upstream = ChannelAgentConnector::new(opener).connect();
+        let cancelled =
+            tokio::time::timeout(MERGE_AGENT_TIMEOUT, upstream.round_trip(&list_request())).await;
+        assert!(cancelled.is_err());
+        let _ = late_tx.send(());
+        let reply = upstream.round_trip(&list_request()).await.unwrap();
+        assert_eq!(
+            parse_identities(&reply).unwrap(),
+            vec![(key(1), "w".to_owned())]
+        );
     }
 }
 

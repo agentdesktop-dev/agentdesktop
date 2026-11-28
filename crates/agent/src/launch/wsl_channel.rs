@@ -26,8 +26,11 @@ const CONNECT_RETRY: Duration = Duration::from_millis(50);
 const REBIND_WAIT: Duration = Duration::from_secs(1);
 /// A pause between two binds: short, since the name is free meanwhile.
 const REBIND_RETRY: Duration = Duration::from_millis(2);
-/// `agentUse` reports logged per second and launch; the rest are counted.
+/// `agentUse` reports other than signs logged per second and launch; the
+/// rest are counted. Sign reports are always logged.
 const AGENT_USE_LOGGED_PER_SECOND: u32 = 20;
+/// The largest count a coalesced `agentUse` report may carry.
+const AGENT_USE_MAX_COUNT: u64 = 1 << 32;
 
 /// The name of the per-launch pipe: it follows from the launch id, the grant
 /// does not carry it.
@@ -260,6 +263,7 @@ where
     // Reports received before the channel ended count, however it ended: an
     // `ended` among them records the exit.
     let ended = reports.take_queued(&mux, host.as_ref());
+    reports.log_skipped();
     // The pipe is closed once this returns, even when the peer reads nothing.
     let ending = mux.closed().await;
     let end = end.unwrap_or(if ended {
@@ -359,29 +363,29 @@ impl Reports {
         ended
     }
 
-    /// Logs `agentUse` at a bounded rate, counting what it does not log.
+    /// Logs `agentUse`: every sign; other uses at a bounded rate, counting
+    /// what is not logged.
     fn agent_use(&mut self, report: &serde_json::Value) {
-        let now = tokio::time::Instant::now();
-        let new_second = self
-            .agent_use_second
-            .is_none_or(|since| now.duration_since(since) >= Duration::from_secs(1));
-        if new_second {
-            if self.agent_use_skipped > 0 {
-                tracing::info!(launch_id = %self.launch_id, skipped = self.agent_use_skipped, "WSL launch: ssh agent use reports not logged");
-            }
-            self.agent_use_second = Some(now);
-            self.agent_use_logged = 0;
-            self.agent_use_skipped = 0;
-        }
-        if self.agent_use_logged >= AGENT_USE_LOGGED_PER_SECOND {
-            self.agent_use_skipped += 1;
-            return;
-        }
         let Some(used) = AgentUse::from_report(&report["agentUse"]) else {
             tracing::debug!(launch_id = %self.launch_id, "WSL channel: a malformed agentUse report was ignored");
             return;
         };
-        self.agent_use_logged += 1;
+        if used.op != "sign_request" {
+            let now = tokio::time::Instant::now();
+            let new_second = self
+                .agent_use_second
+                .is_none_or(|since| now.duration_since(since) >= Duration::from_secs(1));
+            if new_second {
+                self.log_skipped();
+                self.agent_use_second = Some(now);
+                self.agent_use_logged = 0;
+            }
+            if self.agent_use_logged >= AGENT_USE_LOGGED_PER_SECOND {
+                self.agent_use_skipped += 1;
+                return;
+            }
+            self.agent_use_logged += 1;
+        }
         // The source and the launch are the daemon's own; what the helper
         // reported is cleaned text, quoted, so it can neither start a line
         // nor pass for another field.
@@ -391,23 +395,36 @@ impl Reports {
             op_name = ?used.op,
             decision = ?used.decision,
             key = ?used.key,
+            count = used.count,
             "WSL launch: ssh agent use, as its helper reports"
         );
+    }
+
+    /// Logs the count of `agentUse` reports not logged since the last time,
+    /// if any: on the next second, and when the channel ends.
+    fn log_skipped(&mut self) {
+        if self.agent_use_skipped > 0 {
+            tracing::info!(launch_id = %self.launch_id, skipped = self.agent_use_skipped, "WSL launch: ssh agent use reports not logged");
+            self.agent_use_skipped = 0;
+        }
     }
 }
 
 /// An `agentUse` report as the daemon logs it: three texts, each cleaned of
-/// control, invisible and direction-changing characters and cut short.
-/// Nothing else the report carries is read.
+/// control, invisible and direction-changing characters and cut short, and
+/// how many uses it stands for (the helper coalesces lists). Nothing else
+/// the report carries is read.
 struct AgentUse {
     op: String,
     key: String,
     decision: String,
+    count: u64,
 }
 
 impl AgentUse {
     /// `None` unless the report is an object whose `op`, `key` and
-    /// `decision` are strings where present.
+    /// `decision` are strings and whose `count` is a whole number from 1 up
+    /// to a bound, where present.
     fn from_report(value: &serde_json::Value) -> Option<Self> {
         let object = value.as_object()?;
         let text = |name: &str| -> Option<String> {
@@ -424,10 +441,17 @@ impl AgentUse {
                 Some(_) => None,
             }
         };
+        let count = match object.get("count") {
+            None => 1,
+            Some(count) => count
+                .as_u64()
+                .filter(|count| (1..=AGENT_USE_MAX_COUNT).contains(count))?,
+        };
         Some(Self {
             op: text("op")?,
             key: text("key")?,
             decision: text("decision")?,
+            count,
         })
     }
 }

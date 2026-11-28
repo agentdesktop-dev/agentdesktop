@@ -645,6 +645,21 @@ async fn run_launch(
     )));
 
     let launch_dir = launches.join(&launch_id);
+    // The user's known_hosts entries of the ssh hosts, read with the
+    // distro's ssh-keygen before the box is prepared.
+    let user_known_hosts = if grant.ssh_hosts.is_empty() {
+        super::wsl_ssh::Prefetched::default()
+    } else {
+        let dirs = drop_windows_path_dirs(&env.mountinfo, env.path_dirs.clone());
+        match super::wsl_ssh::find_program(&dirs, "ssh-keygen", &is_executable_file) {
+            Some(program) => {
+                super::wsl_ssh::KeygenRunner::new(program)
+                    .lookup_all(&grant.ssh_hosts)
+                    .await
+            }
+            None => super::wsl_ssh::Prefetched::default(),
+        }
+    };
     let prepared = prepare_box(
         &env,
         &grant,
@@ -653,6 +668,7 @@ async fn run_launch(
         &launch_dir,
         forwarder_address,
         &mux,
+        &user_known_hosts,
     );
     let PreparedBox {
         executor,
@@ -661,7 +677,7 @@ async fn run_launch(
         posture,
         cwd,
         program_executable,
-        _ssh_agent,
+        ssh,
     } = match prepared {
         Ok(prepared) => prepared,
         Err(message) => {
@@ -794,6 +810,10 @@ async fn run_launch(
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
+    // What the box's agent still had open is reported before the end.
+    if let Some(ssh) = ssh {
+        ssh.finish().await;
+    }
     end_launch(
         &mux,
         &mut client,
@@ -851,16 +871,19 @@ async fn end_launch(
     report: serde_json::Value,
     answers_owed: usize,
 ) {
-    if mux.report(report).is_ok() {
-        let answers = async {
-            for _ in 0..=answers_owed {
-                if mux.next_ack().await.is_none() {
-                    return;
-                }
+    // The report waits for room in the queue, then for the answers, within
+    // one limit.
+    let ended = async {
+        if mux.report_when_room(report).await.is_err() {
+            return;
+        }
+        for _ in 0..=answers_owed {
+            if mux.next_ack().await.is_none() {
+                return;
             }
-        };
-        let _ = tokio::time::timeout(ENDED_ACK_WAIT, answers).await;
-    }
+        }
+    };
+    let _ = tokio::time::timeout(ENDED_ACK_WAIT, ended).await;
     mux.close();
     finish_client(client, CLIENT_EXIT_WAIT).await;
 }
@@ -935,9 +958,46 @@ struct PreparedBox {
     /// The program the box runs, as resolved: reported to the daemon, whose
     /// violation scan watches it.
     program_executable: PathBuf,
-    /// The box's ssh agent socket server, with git over ssh; it ends when
-    /// dropped.
-    _ssh_agent: Option<AbortOnDrop>,
+    /// The box's ssh agent, with git over ssh; it ends when dropped.
+    ssh: Option<DistroSsh>,
+}
+
+/// The box's ssh agent socket of a launch and the channel it reports on.
+#[cfg(target_os = "linux")]
+struct DistroSsh {
+    task: Option<tokio::task::JoinHandle<()>>,
+    channel: std::sync::Arc<super::ssh::merged::HelperChannel>,
+}
+
+/// How long the agent socket gets to end its connections when the launch
+/// ends, and the counted list reports to go out.
+#[cfg(target_os = "linux")]
+const SSH_AGENT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
+impl DistroSsh {
+    /// Stops the socket and its connections (a request still open is
+    /// reported as cancelled) and sends the list reports still counted.
+    async fn finish(mut self) {
+        self.channel.stop();
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(SSH_AGENT_STOP_WAIT, &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+        }
+        let _ = tokio::time::timeout(SSH_AGENT_STOP_WAIT, self.channel.flush_lists()).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DistroSsh {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 /// Builds the launch in the distro: the steps a Linux daemon runs for a
@@ -945,6 +1005,7 @@ struct PreparedBox {
 /// too (see [`start_distro_ssh`]), unless a check says it cannot work; then
 /// one line says why and the launch runs without it.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn prepare_box(
     env: &HelperEnv,
     grant: &WslLaunchGrant,
@@ -953,6 +1014,7 @@ fn prepare_box(
     launch_dir: &Path,
     relay: std::net::SocketAddr,
     mux: &std::sync::Arc<crate::channel::Mux>,
+    user_known_hosts: &super::wsl_ssh::Prefetched,
 ) -> Result<PreparedBox, String> {
     use super::engine::Engine;
     use super::plan::PathStyle;
@@ -1082,9 +1144,10 @@ fn prepare_box(
         }
     }
     let ssh_agent = match ssh_setup {
-        Some(ssh_config) => {
-            Some(start_distro_ssh(env, grant, launch_dir, &ssh_config, mux).map_err(prepare)?)
-        }
+        Some(ssh_config) => Some(
+            start_distro_ssh(env, grant, launch_dir, &ssh_config, mux, user_known_hosts)
+                .map_err(prepare)?,
+        ),
         None => None,
     };
     super::prepare_posix_placeholders(launch_dir, &mut launch_plan, &cwd, &host)
@@ -1115,7 +1178,7 @@ fn prepare_box(
         posture,
         cwd,
         program_executable: executable,
-        _ssh_agent: ssh_agent,
+        ssh: ssh_agent,
     })
 }
 
@@ -1132,19 +1195,22 @@ fn ssh_setup_checked(
     launch_dir: &Path,
     forwarder: std::net::SocketAddr,
 ) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let is_executable = |path: &Path| {
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    };
     let path_dirs = drop_windows_path_dirs(&env.mountinfo, env.path_dirs.clone());
     if let Some(line) =
-        super::wsl_ssh::ssh_setup_refusal(&path_dirs, &is_executable, connector, readonly)
+        super::wsl_ssh::ssh_setup_refusal(&path_dirs, &is_executable_file, connector, readonly)
     {
         return Err(line);
     }
     super::wsl_ssh::ssh_config_for_distro(launch_dir, &grant.ssh_hosts, connector, forwarder.port())
         .map_err(|message| format!("git over ssh is not set up for this launch: {message}"))
+}
+
+/// A regular file with an execute bit.
+#[cfg(target_os = "linux")]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 /// Git over ssh for the box, before it starts: the private `ssh` directory
@@ -1158,7 +1224,8 @@ fn start_distro_ssh(
     launch_dir: &Path,
     ssh_config: &str,
     mux: &std::sync::Arc<crate::channel::Mux>,
-) -> anyhow::Result<AbortOnDrop> {
+    user_known_hosts: &super::wsl_ssh::Prefetched,
+) -> anyhow::Result<DistroSsh> {
     use anyhow::Context;
 
     use super::ssh::{AgentPolicy, merged, unix};
@@ -1171,7 +1238,7 @@ fn start_distro_ssh(
     let lines = super::wsl_ssh::known_hosts_lines(
         &grant.ssh_known_hosts,
         &grant.ssh_hosts,
-        &super::wsl_ssh::SshKeygenLookup { file: None },
+        user_known_hosts,
     );
     let mut known = lines.join("\n");
     if !known.is_empty() {
@@ -1188,14 +1255,15 @@ fn start_distro_ssh(
         windows: std::sync::Arc::new(merged::ChannelAgentConnector::new(channel.clone())),
         distro: merged::distro_agent(env.ssh_auth_sock.as_deref()),
         liveness: channel.clone(),
-        reporter: channel,
+        reporter: channel.clone(),
         launch_id: grant.launch_id.clone(),
         // SAFETY: geteuid has no preconditions.
         uid: unsafe { libc::geteuid() },
     });
-    Ok(AbortOnDrop(tokio::spawn(merged::serve_box_agent(
-        listener, context,
-    ))))
+    Ok(DistroSsh {
+        task: Some(tokio::spawn(merged::serve_box_agent(listener, context))),
+        channel,
+    })
 }
 
 #[cfg(test)]

@@ -1021,3 +1021,67 @@ fn an_executor_that_does_not_answer_its_probe_in_time_is_refused_and_killed() {
     );
     assert_killed(&lingering, &lingering_pid);
 }
+
+/// The plan of a launch in a WSL distro whose helper is
+/// `/usr/bin/agentdesktop`, with ssh: the helper's directory is granted
+/// read-only, so the ssh check before the box starts finds the connector.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_plan_grants_the_helpers_directory_read_only_so_an_install_in_usr_bin_passes_the_ssh_check() {
+    let existing: BTreeSet<&str> = ["/usr/bin"].into();
+    let exists = |path: &Path| existing.contains(path.to_str().unwrap());
+    let is_dir = |_: &Path| false;
+    let plan = plan_program(
+        &LaunchInput {
+            style: PathStyle::Posix,
+            host_proxy: Some(relay()),
+            launch_id: "0123456789abcdef".into(),
+            executable: PathBuf::from("/opt/anthropic/claude-code/claude"),
+            client_exe_dir: PathBuf::from("/usr/bin"),
+            cwd: PathBuf::from("/ws"),
+            args: Vec::new(),
+            home: PathBuf::from(HOME),
+            state_dir: PathBuf::from("/home/dev/.local/state/agentdesktop"),
+            launch_dir: PathBuf::from(LAUNCH_DIR),
+            git_dir: None,
+            program_files_claude: None,
+            egress: deny(),
+            relay_base_url: crate::llm_proxy::sessions::sandbox_base_url(
+                MxcEngine.box_relay(PathStyle::Posix, relay()),
+            ),
+            pairing: "test-pairing".into(),
+            base_env: BTreeMap::new(),
+            ssh_enabled: true,
+            exists: &exists,
+            is_dir: &is_dir,
+            console: ConsolePlan::Window,
+        },
+        &profile::CLAUDE_CODE,
+        None,
+    );
+    assert!(
+        plan.readonly.contains(&PathBuf::from("/usr/bin")),
+        "{:?}",
+        plan.readonly
+    );
+    let ssh_present = |path: &Path| path == Path::new("/usr/bin/ssh");
+    assert_eq!(
+        super::wsl_ssh::ssh_setup_refusal(
+            &[PathBuf::from("/usr/bin")],
+            &ssh_present,
+            Path::new("/usr/bin/agentdesktop"),
+            &plan.readonly,
+        ),
+        None
+    );
+    // A helper elsewhere is not in the plan's grants.
+    assert!(
+        super::wsl_ssh::ssh_setup_refusal(
+            &[PathBuf::from("/usr/bin")],
+            &ssh_present,
+            Path::new("/home/dev/bin/agentdesktop"),
+            &plan.readonly,
+        )
+        .is_some()
+    );
+}

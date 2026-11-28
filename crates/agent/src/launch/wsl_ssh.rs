@@ -8,8 +8,9 @@
 //! connector, the helper's forwarder and the leg the daemon dials for the
 //! host's position in the grant.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use agentdesktop_core::config::is_bare_hostname;
 
@@ -43,16 +44,17 @@ pub(crate) fn ssh_config_for_distro(
             launch_dir.is_absolute()
                 && !text
                     .chars()
-                    .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+                    .any(|c| c.is_control() || matches!(c, '"' | '\\' | '$'))
         })
-        .ok_or("the launch directory must be an absolute path without double quotes, backslashes or control characters")?;
+        .ok_or("the launch directory must be an absolute path without double quotes, backslashes, dollar signs or control characters")?;
     if let Some(position) = hosts.iter().position(|host| !is_bare_hostname(host)) {
         return Err(format!(
             "ssh host {position} of the grant is not a bare host name"
         ));
     }
     // The shell runs `ProxyCommand` after ssh expanded its `%` tokens; the
-    // other values are read by ssh alone.
+    // other values are read by ssh alone, which expands `%` tokens and
+    // `${...}` in `UserKnownHostsFile` (hence no `$` in the directory).
     let connector = sh_quote(connector).replace('%', "%%");
     let known_hosts = known_hosts.replace('%', "%%");
     let mut contents =
@@ -121,32 +123,129 @@ pub(crate) fn keygen_entries(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The user's `known_hosts` read with `ssh-keygen -F <host>` (from `file`
-/// when given, otherwise ssh's default file). A host that is not a bare host
-/// name, a missing `ssh-keygen` or a host without entries gives nothing.
-pub(crate) struct SshKeygenLookup {
+/// How long one `ssh-keygen -F` may take.
+pub(crate) const KEYGEN_PER_HOST: Duration = Duration::from_secs(5);
+/// How long all of them may take together.
+pub(crate) const KEYGEN_TOTAL: Duration = Duration::from_secs(15);
+/// The most output read from one `ssh-keygen -F`.
+pub(crate) const KEYGEN_MAX_BYTES: usize = 256 * 1024;
+
+/// The user's `known_hosts` entries read with `ssh-keygen -F <host>`, run
+/// as a child process the runtime waits on (no thread is blocked), each
+/// within a time limit, all of them within another, and with a cap on the
+/// output read. A host that is not a bare host name, a run that fails, times
+/// out or cannot start gives nothing for that host.
+pub(crate) struct KeygenRunner {
+    /// The `ssh-keygen` to run, found in the distro's `PATH`.
+    pub(crate) program: PathBuf,
+    /// The `known_hosts` file to search (`-f`); ssh's default when `None`.
     pub(crate) file: Option<PathBuf>,
+    pub(crate) per_host: Duration,
+    pub(crate) total: Duration,
+    pub(crate) max_bytes: usize,
 }
 
-impl KnownHostsLookup for SshKeygenLookup {
-    fn lookup(&self, host: &str) -> Vec<String> {
+impl KeygenRunner {
+    /// A runner with the default limits.
+    pub(crate) fn new(program: PathBuf) -> Self {
+        Self {
+            program,
+            file: None,
+            per_host: KEYGEN_PER_HOST,
+            total: KEYGEN_TOTAL,
+            max_bytes: KEYGEN_MAX_BYTES,
+        }
+    }
+
+    /// The entries of each host, each host asked once, in order, until the
+    /// total time is spent.
+    pub(crate) async fn lookup_all(&self, hosts: &[String]) -> Prefetched {
+        let deadline = tokio::time::Instant::now() + self.total;
+        let mut found = HashMap::new();
+        for host in hosts {
+            if found.contains_key(host) {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let lines = self.lookup_one(host, self.per_host.min(left)).await;
+            found.insert(host.clone(), lines);
+        }
+        Prefetched(found)
+    }
+
+    async fn lookup_one(&self, host: &str, limit: Duration) -> Vec<String> {
+        use tokio::io::AsyncReadExt;
         if !is_bare_hostname(host) {
             return Vec::new();
         }
-        let mut command = std::process::Command::new("ssh-keygen");
+        let mut command = tokio::process::Command::new(&self.program);
         command.arg("-F").arg(host);
         if let Some(file) = &self.file {
             command.arg("-f").arg(file);
         }
-        match command
+        let Ok(mut child) = command
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()
-        {
-            Ok(output) if output.status.success() => keygen_entries(&output.stdout),
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            return Vec::new();
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return Vec::new();
+        };
+        let run = async {
+            let mut output = Vec::new();
+            stdout
+                .take(self.max_bytes as u64)
+                .read_to_end(&mut output)
+                .await
+                .ok()?;
+            let complete = output.len() < self.max_bytes;
+            let status = if complete {
+                child.wait().await.ok()?
+            } else {
+                // Cut: a last line may be partial, and the rest is not read.
+                let _ = child.kill().await;
+                let end = output
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |at| at + 1);
+                output.truncate(end);
+                return Some(output);
+            };
+            status.success().then_some(output)
+        };
+        match tokio::time::timeout(limit, run).await {
+            Ok(Some(output)) => keygen_entries(&output),
             _ => Vec::new(),
         }
     }
+}
+
+/// `known_hosts` entries already read, by host.
+#[derive(Default)]
+pub(crate) struct Prefetched(HashMap<String, Vec<String>>);
+
+impl KnownHostsLookup for Prefetched {
+    fn lookup(&self, host: &str) -> Vec<String> {
+        self.0.get(host).cloned().unwrap_or_default()
+    }
+}
+
+/// The first executable `name` in `dirs`.
+pub(crate) fn find_program(
+    dirs: &[PathBuf],
+    name: &str,
+    is_executable: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_absolute() && is_executable(path))
 }
 
 /// The one line the helper prints when it cannot set up ssh for the box

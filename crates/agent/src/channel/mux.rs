@@ -77,8 +77,15 @@ const BATCH: usize = 32 * 1024;
 /// blocked or not.
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// Reports the daemon has received and not yet taken; the helper sends a
-/// handful per launch, so a full queue means a helper that floods.
+/// handful per launch, so a full queue means a helper that floods. Reports
+/// are counted by class, so a flood of one class never takes the place of
+/// another: the launch's own (`started`, `ended`), sign uses of the distro
+/// agent, and the rest.
 const MAX_PENDING_REPORTS: usize = 64;
+/// `started` and `ended` received and not yet taken.
+const MAX_PENDING_LAUNCH_REPORTS: usize = 8;
+/// Sign uses of the distro agent received and not yet taken.
+const MAX_PENDING_SIGN_REPORTS: usize = 256;
 /// Answers the helper has received and not yet taken.
 const MAX_PENDING_ACKS: usize = 8;
 /// `RST` frames owed for refused `OPEN`s and dropped streams; an honest peer
@@ -89,6 +96,36 @@ const MAX_PENDING_RESETS: usize = 2 * MAX_STREAMS;
 /// few reports and the daemon answers two, so a full queue means a peer that
 /// floods without reading, and further ones are not sent.
 const MAX_PENDING_CONTROL: usize = 16;
+/// `agentUse` reports waiting to be sent (helper), apart from the control
+/// frames, so that they never take the place of `started` or `ended`.
+const MAX_PENDING_USAGE: usize = 8;
+
+/// The class of a report, for the bounds of the daemon's queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportClass {
+    Launch,
+    Sign,
+    Other,
+}
+
+fn report_class(value: &serde_json::Value) -> ReportClass {
+    if value.get("started").is_some() || value.get("ended").is_some() {
+        ReportClass::Launch
+    } else if value["agentUse"]["op"] == "sign_request" {
+        ReportClass::Sign
+    } else {
+        ReportClass::Other
+    }
+}
+
+/// Why a report was not queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportRefused {
+    /// The channel has ended.
+    Ended(Ending),
+    /// Its queue is full: the peer does not read fast enough.
+    Full,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handle {
@@ -242,16 +279,26 @@ struct State {
     accept_queue: VecDeque<u32>,
     accept_waker: Option<Waker>,
     resets_out: VecDeque<(u32, u8)>,
-    reports_in: VecDeque<serde_json::Value>,
+    reports_in: VecDeque<(ReportClass, serde_json::Value)>,
+    /// Reports in `reports_in` per class: launch, sign, other.
+    reports_in_counts: [usize; 3],
     report_waker: Option<Waker>,
     acks_in: VecDeque<serde_json::Value>,
     ack_waker: Option<Waker>,
     /// Encoded control frames to send (`REPORT` from the helper, `ACK` from
     /// the daemon), in order.
     control_out: VecDeque<Vec<u8>>,
+    /// Encoded `agentUse` reports to send (helper), after the control frames.
+    usage_out: VecDeque<Vec<u8>>,
 }
 
 impl State {
+    fn take_report(&mut self) -> Option<serde_json::Value> {
+        let (class, value) = self.reports_in.pop_front()?;
+        self.reports_in_counts[class as usize] -= 1;
+        Some(value)
+    }
+
     #[cfg(test)]
     fn open_count(&self) -> usize {
         self.streams
@@ -338,8 +385,15 @@ impl State {
                 if self.role != Role::Daemon {
                     return Err(Rule::Sender);
                 }
-                if self.reports_in.len() < MAX_PENDING_REPORTS {
-                    self.reports_in.push_back(value);
+                let class = report_class(&value);
+                let limit = match class {
+                    ReportClass::Launch => MAX_PENDING_LAUNCH_REPORTS,
+                    ReportClass::Sign => MAX_PENDING_SIGN_REPORTS,
+                    ReportClass::Other => MAX_PENDING_REPORTS,
+                };
+                if self.reports_in_counts[class as usize] < limit {
+                    self.reports_in_counts[class as usize] += 1;
+                    self.reports_in.push_back((class, value));
                 } else {
                     tracing::warn!(launch_id = %self.launch_id, "WSL channel: a report was dropped, too many are waiting");
                 }
@@ -509,6 +563,11 @@ impl State {
             // Nothing goes before HELLO, not even a GOAWAY.
             return self.ending.is_some();
         }
+        // Uses queued before a report go out before it: the last of them,
+        // queued as a launch ends, comes before `ended`.
+        while let Some(bytes) = self.usage_out.pop_front() {
+            batch.extend_from_slice(&bytes);
+        }
         while let Some(bytes) = self.control_out.pop_front() {
             batch.extend_from_slice(&bytes);
         }
@@ -597,6 +656,8 @@ fn push_frame(batch: &mut Vec<u8>, frame: &Frame) {
 struct Shared {
     state: Mutex<State>,
     writer: Notify,
+    /// Woken when the writer has taken the queued reports, and at the end.
+    room: Notify,
     hello: watch::Sender<bool>,
     decided: watch::Sender<Option<Ending>>,
     closed: watch::Sender<Option<Ending>>,
@@ -614,6 +675,7 @@ impl Shared {
     /// Ends the channel; for the daemon with a `GOAWAY` of `goaway`.
     fn end(&self, ending: Ending, goaway: Option<GoawayReason>) {
         let decided = self.lock().end(ending, goaway);
+        self.room.notify_waiters();
         if decided {
             self.writer.notify_one();
             self.decided.send_replace(Some(ending));
@@ -716,6 +778,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut output: W) {
     loop {
         batch.clear();
         let done = shared.lock().fill(&mut batch);
+        shared.room.notify_waiters();
         if !batch.is_empty() {
             let written = async {
                 output.write_all(&batch).await?;
@@ -800,14 +863,17 @@ impl Mux {
             accept_waker: None,
             resets_out: VecDeque::new(),
             reports_in: VecDeque::new(),
+            reports_in_counts: [0; 3],
             report_waker: None,
             acks_in: VecDeque::new(),
             ack_waker: None,
             control_out: VecDeque::new(),
+            usage_out: VecDeque::new(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             writer: Notify::new(),
+            room: Notify::new(),
             hello: watch::Sender::new(false),
             decided: watch::Sender::new(None),
             closed: watch::Sender::new(None),
@@ -901,6 +967,76 @@ impl Mux {
         self.queue_control(Frame::Report(value))
     }
 
+    /// Sends a report (helper), waiting while the queue of control frames
+    /// is full; the caller sets its own time limit.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn report_when_room(&self, value: serde_json::Value) -> Result<(), Ending> {
+        let mut bytes = Vec::new();
+        Frame::Report(value)
+            .encode(&mut bytes)
+            .map_err(|error| Ending::Protocol(error.rule))?;
+        loop {
+            let room = self.shared.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            match self.push_control(&bytes, false) {
+                Err(ReportRefused::Full) => room.await,
+                Err(ReportRefused::Ended(ending)) => return Err(ending),
+                Ok(()) => return Ok(()),
+            }
+        }
+    }
+
+    /// Queues an `agentUse` report (helper) apart from `started` and
+    /// `ended`; refused when its own queue is full.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn try_report_usage(&self, value: serde_json::Value) -> Result<(), ReportRefused> {
+        let mut bytes = Vec::new();
+        Frame::Report(value)
+            .encode(&mut bytes)
+            .map_err(|error| ReportRefused::Ended(Ending::Protocol(error.rule)))?;
+        self.push_control(&bytes, true)
+    }
+
+    /// Queues an `agentUse` report (helper), waiting while its queue is
+    /// full; the caller sets its own time limit.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn report_usage(&self, value: serde_json::Value) -> Result<(), Ending> {
+        let mut bytes = Vec::new();
+        Frame::Report(value)
+            .encode(&mut bytes)
+            .map_err(|error| Ending::Protocol(error.rule))?;
+        loop {
+            let room = self.shared.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            match self.push_control(&bytes, true) {
+                Err(ReportRefused::Full) => room.await,
+                Err(ReportRefused::Ended(ending)) => return Err(ending),
+                Ok(()) => return Ok(()),
+            }
+        }
+    }
+
+    fn push_control(&self, bytes: &[u8], usage: bool) -> Result<(), ReportRefused> {
+        let mut state = self.shared.lock();
+        if let Some(ending) = state.ending {
+            return Err(ReportRefused::Ended(ending));
+        }
+        let (queue, limit) = if usage {
+            (&mut state.usage_out, MAX_PENDING_USAGE)
+        } else {
+            (&mut state.control_out, MAX_PENDING_CONTROL)
+        };
+        if queue.len() >= limit {
+            return Err(ReportRefused::Full);
+        }
+        queue.push_back(bytes.to_vec());
+        drop(state);
+        self.shared.writer.notify_one();
+        Ok(())
+    }
+
     fn queue_control(&self, frame: Frame) -> Result<(), Ending> {
         let mut bytes = Vec::new();
         frame
@@ -927,7 +1063,7 @@ impl Mux {
     pub(crate) async fn next_report(&self) -> Option<serde_json::Value> {
         std::future::poll_fn(|cx| {
             let mut state = self.shared.lock();
-            if let Some(report) = state.reports_in.pop_front() {
+            if let Some(report) = state.take_report() {
                 return Poll::Ready(Some(report));
             }
             if state.ending.is_some() {
@@ -943,7 +1079,7 @@ impl Mux {
     /// waiting.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn queued_report(&self) -> Option<serde_json::Value> {
-        self.shared.lock().reports_in.pop_front()
+        self.shared.lock().take_report()
     }
 
     /// Answers a report (daemon).

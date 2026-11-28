@@ -132,3 +132,92 @@ async fn malformed_agent_use_reports_do_not_end_the_channel() {
     assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
     assert!(!s.end.is_finished(), "the channel ended");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_after_twenty_lists_in_the_same_second_is_still_logged() {
+    let (logs, guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut burst = Vec::new();
+    for _ in 0..25 {
+        burst.extend(wire::report(&agent_use("request_identities", "-", "allow")));
+    }
+    burst.extend(wire::report(&agent_use(
+        "sign_request",
+        "SHA256:signed",
+        "allow",
+    )));
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let signs: Vec<String> = logs
+        .lines_with(MARKER)
+        .into_iter()
+        .filter(|line| field(line, "op_name").as_deref() == Some("sign_request"))
+        .collect();
+    assert_eq!(signs.len(), 1, "{}", logs.text());
+    assert_eq!(field(&signs[0], "key").as_deref(), Some("SHA256:signed"));
+    drop(guard);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_not_logged_are_counted_when_the_channel_ends() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut burst = Vec::new();
+    for _ in 0..25 {
+        burst.extend(wire::report(&agent_use("request_identities", "-", "allow")));
+    }
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    drop(s.raw);
+    tokio::time::timeout(5 * SECOND, s.end)
+        .await
+        .expect("the channel did not end")
+        .unwrap();
+    let skipped = logs.lines_with("reports not logged");
+    assert_eq!(skipped.len(), 1, "{}", logs.text());
+    assert_eq!(field(&skipped[0], "skipped").as_deref(), Some("5"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_agent_use_reports_does_not_crowd_out_the_end_of_the_launch() {
+    let mut s = served(1 << 20).await;
+    let mut burst = Vec::new();
+    for _ in 0..200 {
+        burst.extend(wire::report(&agent_use("request_identities", "-", "allow")));
+    }
+    for _ in 0..100 {
+        burst.extend(wire::report(&agent_use(
+            "sign_request",
+            "SHA256:x",
+            "allow",
+        )));
+    }
+    burst.extend(wire::report(&ended_report(7)));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let ended = s.host.ended.lock().unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].exit_code, Some(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_coalesced_report_is_logged_with_its_count_and_a_bad_count_is_malformed() {
+    let (logs, _guard) = capture_logs();
+    let mut s = served(1 << 16).await;
+    let mut coalesced = agent_use("request_identities", "-", "allow");
+    coalesced["agentUse"]["count"] = serde_json::json!(12);
+    let mut bad = agent_use("request_identities", "-", "upstream_unreachable");
+    bad["agentUse"]["count"] = serde_json::json!("many");
+    let mut zero = agent_use("request_identities", "-", "upstream_unreachable");
+    zero["agentUse"]["count"] = serde_json::json!(0);
+    let mut burst = wire::report(&coalesced);
+    burst.extend(wire::report(&bad));
+    burst.extend(wire::report(&zero));
+    burst.extend(wire::report(&started_report()));
+    s.raw.send(&burst).await;
+    assert_eq!(ack(&mut s.raw).await, serde_json::json!({"ok": true}));
+    let line = the_line(&logs);
+    assert_eq!(field(&line, "count").as_deref(), Some("12"), "{line}");
+}
