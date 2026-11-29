@@ -310,6 +310,12 @@ the box opens in its own console window. Notes:
   handles it as when run directly) and the launcher keeps waiting. In the
   windowed fallback it stops the waiting launcher only; the boxed program
   keeps running in its window.
+- **A program that ends at once** (`claude --version`): its launch is
+  recorded as exited, in both cases. Only an executor that ends within 3
+  seconds with a code other than 0 is reported as a failed launch.
+- **The launcher is killed** (same-terminal case): when the launcher process
+  is gone, by a forced kill for example, the daemon stops the box and revokes
+  its session within a few seconds.
 - **Window close**: closing the terminal window (same-terminal case) or the
   box's own window (windowed fallback) ends the boxed program, the helper and
   the executor; the daemon records the launch as exited and revokes its relay

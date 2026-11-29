@@ -1276,16 +1276,23 @@ pub(crate) fn prepare_posix_placeholders(
 }
 
 /// Whether an executor exit within the early-exit watch is the program's own
-/// result rather than a failed box start: only in same-terminal mode, and only
-/// once the helper has written its started marker (the executor was spawned and
-/// in the job). Before that marker the exit is an attach-setup failure, whatever
-/// the code — the helper's failure exit is not distinguishable by value, since a
-/// program may legitimately exit with it (Copilot review).
-fn early_exit_is_program_result(console: &plan::ConsolePlan, launch_dir: &Path) -> bool {
-    matches!(console, plan::ConsolePlan::Attach { .. })
-        && launch_dir
+/// result rather than a failed box start.
+///
+/// In same-terminal mode: once the helper has written its started marker (the
+/// executor was spawned and in the job). Before that marker the exit is an
+/// attach-setup failure, whatever the code — the helper's failure exit is not
+/// distinguishable by value, since a program may legitimately exit with it.
+///
+/// In a window of its own: only exit code 0. The executor ends with 0 once
+/// the box it started has ended (`claude --version`); a box that could not
+/// start ends with another code.
+fn early_exit_is_program_result(console: &plan::ConsolePlan, launch_dir: &Path, code: i32) -> bool {
+    match console {
+        plan::ConsolePlan::Attach { .. } => launch_dir
             .join(crate::launch::console::ATTACH_STARTED_MARKER)
-            .exists()
+            .exists(),
+        plan::ConsolePlan::Window => code == 0,
+    }
 }
 
 fn stop_executor(child: &mut dyn LaunchChild, launch_id: &str) {
@@ -3044,8 +3051,9 @@ async fn start_launch(
             // In same-terminal mode a program that has already finished
             // (`claude --version`) needs no pipe and no listener: its exit is
             // its own result, handled by the early-exit watch below.
-            let program_result =
-                exited.is_some() && early_exit_is_program_result(&launch_plan.console, &launch_dir);
+            let program_result = exited.is_some_and(|code| {
+                early_exit_is_program_result(&launch_plan.console, &launch_dir, code)
+            });
             if !program_result {
                 let message = match exited {
                     Some(code) => format!(
@@ -3070,12 +3078,13 @@ async fn start_launch(
         match child.try_wait() {
             Ok(None) => {}
             Ok(Some(code)) => {
-                // In same-terminal mode a fast exit is the program's own,
-                // legitimate result (`claude --version`), shown on the
-                // caller's console; register the launch and let the poller
-                // record it. An exit before the helper's started marker is an
-                // attach-setup failure and stays a failed launch.
-                if early_exit_is_program_result(&launch_plan.console, &launch_dir) {
+                // A fast exit can be the program's own, legitimate result
+                // (`claude --version`); register the launch and let the
+                // poller record it. In same-terminal mode an exit before the
+                // helper's started marker is an attach-setup failure and
+                // stays a failed launch, as does any other code than 0 in a
+                // window.
+                if early_exit_is_program_result(&launch_plan.console, &launch_dir, code) {
                     break;
                 }
                 integrity_check.verify_and_log(&launch_id).await;

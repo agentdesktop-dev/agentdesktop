@@ -1182,22 +1182,54 @@ fn the_attach_command_line_runs_the_program_without_start() {
 fn a_fast_exit_is_the_programs_own_result_only_after_the_attach_marker() {
     // `claude --version` exits within the early-exit watch; in same-terminal
     // mode that is the program's own result once the helper has spawned the
-    // executor (its started marker is present), not a failed box start. Before
-    // the marker, and for every windowed launch, the early-exit failure path
-    // stays. The marker, not an exit-code value, is the discriminator, since a
-    // program may legitimately exit with the helper's failure code.
+    // executor (its started marker is present), not a failed box start. The
+    // marker, not an exit-code value, is the discriminator, since a program
+    // may legitimately exit with the helper's failure code.
     let dir = tempfile::tempdir().unwrap();
     let attach = crate::launch::plan::ConsolePlan::Attach { client_pid: 4242 };
-    let window = crate::launch::plan::ConsolePlan::Window;
-    assert!(!super::early_exit_is_program_result(&attach, dir.path()));
+    for code in [0, 1, crate::launch::console::ATTACH_FAILED_EXIT] {
+        assert!(!super::early_exit_is_program_result(
+            &attach,
+            dir.path(),
+            code
+        ));
+    }
     std::fs::write(
         dir.path()
             .join(crate::launch::console::ATTACH_STARTED_MARKER),
         [],
     )
     .unwrap();
-    assert!(super::early_exit_is_program_result(&attach, dir.path()));
-    assert!(!super::early_exit_is_program_result(&window, dir.path()));
+    for code in [0, 1, crate::launch::console::ATTACH_FAILED_EXIT] {
+        assert!(super::early_exit_is_program_result(
+            &attach,
+            dir.path(),
+            code
+        ));
+    }
+}
+
+#[test]
+fn a_fast_exit_in_a_window_is_the_programs_own_result_only_with_code_zero() {
+    // A windowed program that ends well within the watch ran; any other code
+    // stays a failed box start, with or without a marker in the directory.
+    let dir = tempfile::tempdir().unwrap();
+    let window = crate::launch::plan::ConsolePlan::Window;
+    assert!(super::early_exit_is_program_result(&window, dir.path(), 0));
+    for code in [1, -1, crate::launch::console::ATTACH_FAILED_EXIT] {
+        assert!(!super::early_exit_is_program_result(
+            &window,
+            dir.path(),
+            code
+        ));
+    }
+    std::fs::write(
+        dir.path()
+            .join(crate::launch::console::ATTACH_STARTED_MARKER),
+        [],
+    )
+    .unwrap();
+    assert!(!super::early_exit_is_program_result(&window, dir.path(), 1));
 }
 
 #[test]

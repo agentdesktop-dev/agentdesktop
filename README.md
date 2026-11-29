@@ -1422,7 +1422,11 @@ Closing the window (either form) ends the box: the console close reaches the
 boxed program, the helper and the executor, the launch is recorded as exited
 and its relay session is revoked, within a few seconds. In the attached form
 the recorded exit code is then `-1073741510` (`0xC000013A`, the console-close
-termination), not a program result.
+termination), not a program result. In the attached form the box also ends
+when its client process is gone without a console close (a forced kill): the
+daemon holds the client process open for the launch and stops the box once
+it has ended. A windowed box that ends within 3 seconds is a failed launch
+only when the executor's code is not 0.
 
 `agentdesktop daemon --user --hidden` re-executes the daemon without a console
 window (no window, no minimized state, no taskbar entry) and detaches it from

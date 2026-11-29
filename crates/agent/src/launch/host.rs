@@ -327,29 +327,31 @@ pub(crate) fn proxy_enforcement(executor: &Path) -> Result<(), String> {
 /// the launch's log file; no console window of its own.
 pub struct ProcessExecutor;
 
+/// Tells whether a launch's terminal client still runs.
+type ClientAlive = Box<dyn FnMut() -> bool + Send>;
+
 struct ProcessChild {
     child: Child,
     pid: u32,
     start_time: u64,
-    /// The client whose terminal the launch runs on (pid and start time):
-    /// the launch ends when that process does.
-    #[cfg(target_os = "linux")]
-    client: Option<(u32, u64)>,
+    /// The client whose terminal the launch runs on (its pid, and whether
+    /// that process still runs). When it is gone the box is stopped: nothing
+    /// can drive the program any more.
+    client: Option<(u32, ClientAlive)>,
 }
 
 impl LaunchChild for ProcessChild {
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        #[cfg(target_os = "linux")]
-        if let Some((client, started)) = self.client
-            && super::console::process_start_ticks(client) != Some(started)
+        if let Some((client, alive)) = &mut self.client
+            && !alive()
         {
-            // The terminal's owner is gone (interrupted, or the terminal
-            // closed): nothing can drive the program any more.
-            self.client = None;
+            // The terminal's owner is gone (interrupted, killed, or the
+            // terminal closed): nothing can drive the program any more.
             tracing::info!(
-                client,
+                client = *client,
                 "the launch's terminal client exited; stopping the box"
             );
+            self.client = None;
             let _ = self.child.kill();
         }
         Ok(self
@@ -384,6 +386,9 @@ impl Executor for ProcessExecutor {
         // and runs the executor there; the launch child is the helper.
         #[cfg(windows)]
         if let super::plan::ConsolePlan::Attach { client_pid } = console {
+            // Held open for the whole launch, so the pid cannot be reused.
+            let client = windows::open_client(client_pid)
+                .map_err(|error| io::Error::other(format!("the terminal client: {error:#}")))?;
             let mut child =
                 crate::launch::console::spawn_helper(client_pid, executor, request, log)?;
             let pid = child.id();
@@ -400,8 +405,7 @@ impl Executor for ProcessExecutor {
                 child,
                 pid,
                 start_time,
-                #[cfg(target_os = "linux")]
-                client: None,
+                client: Some((client_pid, Box::new(move || client.alive()))),
             }));
         }
         #[cfg(target_os = "linux")]
@@ -443,7 +447,10 @@ impl Executor for ProcessExecutor {
                 child,
                 pid,
                 start_time,
-                client: Some((client_pid, started)),
+                client: Some((
+                    client_pid,
+                    Box::new(move || process_start_ticks(client_pid) == Some(started)),
+                )),
             }));
         }
         #[cfg(all(not(windows), not(target_os = "linux")))]
@@ -488,7 +495,6 @@ impl Executor for ProcessExecutor {
             child,
             pid,
             start_time,
-            #[cfg(target_os = "linux")]
             client: None,
         }))
     }
@@ -1682,6 +1688,71 @@ mod tests {
         assert_eq!(env.client_exe_name(), "agentdesktop-windows-x64");
         assert_eq!(env.client_exe_dir(), PathBuf::from("/opt/x"));
     }
+
+    fn long_running() -> Command {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "300", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("300");
+            command
+        };
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        command
+    }
+
+    fn wait_for_exit(child: &mut ProcessChild) -> Option<i32> {
+        for _ in 0..100 {
+            if let Ok(Some(code)) = child.try_wait() {
+                return Some(code);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    }
+
+    #[test]
+    fn a_launch_runs_while_its_terminal_client_does_and_is_stopped_when_it_is_gone() {
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = alive.clone();
+        let child = long_running().spawn().expect("spawn");
+        let pid = child.id();
+        let mut child = ProcessChild {
+            child,
+            pid,
+            start_time: 0,
+            client: Some((
+                4242,
+                Box::new(move || seen.load(std::sync::atomic::Ordering::SeqCst)),
+            )),
+        };
+        for _ in 0..5 {
+            assert_eq!(child.try_wait().unwrap(), None);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(wait_for_exit(&mut child).is_some(), "the box is stopped");
+    }
+
+    #[test]
+    fn a_launch_without_a_terminal_client_is_not_stopped() {
+        let child = long_running().spawn().expect("spawn");
+        let pid = child.id();
+        let mut child = ProcessChild {
+            child,
+            pid,
+            start_time: 0,
+            client: None,
+        };
+        for _ in 0..5 {
+            assert_eq!(child.try_wait().unwrap(), None);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        assert!(wait_for_exit(&mut child).is_some());
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1701,6 +1772,7 @@ mod windows_tests {
             child,
             pid,
             start_time: 0,
+            client: None,
         };
 
         process_child.kill().expect("kill the process");
