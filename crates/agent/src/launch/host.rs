@@ -338,6 +338,8 @@ struct ProcessChild {
     /// that process still runs). When it is gone the box is stopped: nothing
     /// can drive the program any more.
     client: Option<(u32, ClientAlive)>,
+    /// Set once the box was stopped because that client is gone.
+    client_gone: bool,
 }
 
 impl LaunchChild for ProcessChild {
@@ -352,12 +354,18 @@ impl LaunchChild for ProcessChild {
                 "the launch's terminal client exited; stopping the box"
             );
             self.client = None;
+            self.client_gone = true;
             let _ = self.child.kill();
         }
-        Ok(self
+        let exited = self
             .child
             .try_wait()?
-            .map(|status| status.code().unwrap_or(-1)))
+            .map(|status| status.code().unwrap_or(-1));
+        // The code of a box the daemon stopped is not the program's result.
+        if self.client_gone && exited.is_some() {
+            return Err(io::Error::other(super::LaunchClientGone));
+        }
+        Ok(exited)
     }
 
     fn pid(&self) -> u32 {
@@ -406,6 +414,7 @@ impl Executor for ProcessExecutor {
                 pid,
                 start_time,
                 client: Some((client_pid, Box::new(move || client.alive()))),
+                client_gone: false,
             }));
         }
         #[cfg(target_os = "linux")]
@@ -451,6 +460,7 @@ impl Executor for ProcessExecutor {
                     client_pid,
                     Box::new(move || process_start_ticks(client_pid) == Some(started)),
                 )),
+                client_gone: false,
             }));
         }
         #[cfg(all(not(windows), not(target_os = "linux")))]
@@ -496,6 +506,7 @@ impl Executor for ProcessExecutor {
             pid,
             start_time,
             client: None,
+            client_gone: false,
         }))
     }
 }
@@ -1727,13 +1738,32 @@ mod tests {
                 4242,
                 Box::new(move || seen.load(std::sync::atomic::Ordering::SeqCst)),
             )),
+            client_gone: false,
         };
         for _ in 0..5 {
             assert_eq!(child.try_wait().unwrap(), None);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         alive.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(wait_for_exit(&mut child).is_some(), "the box is stopped");
+        // The stopped box reports no exit code of its own, on every system.
+        let mut ended = None;
+        for _ in 0..100 {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                other => {
+                    ended = Some(other);
+                    break;
+                }
+            }
+        }
+        let error = ended
+            .expect("the box is stopped")
+            .expect_err("no exit code");
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<crate::launch::LaunchClientGone>())
+        );
     }
 
     #[test]
@@ -1745,6 +1775,7 @@ mod tests {
             pid,
             start_time: 0,
             client: None,
+            client_gone: false,
         };
         for _ in 0..5 {
             assert_eq!(child.try_wait().unwrap(), None);
@@ -1773,6 +1804,7 @@ mod windows_tests {
             pid,
             start_time: 0,
             client: None,
+            client_gone: false,
         };
 
         process_child.kill().expect("kill the process");

@@ -1711,6 +1711,20 @@ impl std::fmt::Display for LaunchRevoked {
 
 impl std::error::Error for LaunchRevoked {}
 
+/// Why a launch ended without an exit code of its program: the process that
+/// asked for it (the terminal client, or the client of a launch in a distro)
+/// is gone, and the daemon ended the box.
+#[derive(Debug)]
+pub(crate) struct LaunchClientGone;
+
+impl std::fmt::Display for LaunchClientGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client process of the launch is gone")
+    }
+}
+
+impl std::error::Error for LaunchClientGone {}
+
 /// What a [`RemoteChild`] and its [`RemoteHandle`] share: the reported end
 /// of the launch.
 #[derive(Default)]
@@ -1799,10 +1813,10 @@ impl LaunchChild for RemoteChild {
             Some(None) if self.state.revoked.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(io::Error::other(LaunchRevoked))
             }
+            // A killed helper ends the channel without a report and takes
+            // its Windows client with it.
+            Some(None) | None if !self.client.alive() => Err(io::Error::other(LaunchClientGone)),
             Some(None) => Err(io::Error::other("the launch ended without an exit code")),
-            None if !self.client.alive() => {
-                Err(io::Error::other("the client process of the launch is gone"))
-            }
             None => Ok(None),
         }
     }
@@ -3452,6 +3466,20 @@ async fn poll_task(
                 tracing::info!(
                     launch_id,
                     "the launch's session was revoked or expired; the launch ends"
+                );
+                stop_executor(child.as_mut(), &launch_id);
+                None
+            }
+            // The same record on every system: no exit code, since the
+            // program did not end by itself.
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<LaunchClientGone>()) =>
+            {
+                tracing::info!(
+                    launch_id,
+                    "the client process of the launch is gone; the launch ends"
                 );
                 stop_executor(child.as_mut(), &launch_id);
                 None

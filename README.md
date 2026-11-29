@@ -1425,7 +1425,8 @@ the recorded exit code is then `-1073741510` (`0xC000013A`, the console-close
 termination), not a program result. In the attached form the box also ends
 when its client process is gone without a console close (a forced kill): the
 daemon holds the client process open for the launch and stops the box once
-it has ended. A windowed box that ends within 3 seconds is a failed launch
+it has ended. A launch that ended this way is recorded without an exit code
+(`exitCode: null`), on Windows, Linux and in a distro alike. A windowed box that ends within 3 seconds is a failed launch
 only when the executor's code is not 0.
 
 `agentdesktop daemon --user --hidden` re-executes the daemon without a console

@@ -548,7 +548,39 @@ fn a_remote_child_whose_client_is_not_alive_has_exited_without_a_code() {
     let client = Arc::new(FakeClientProcess::new(CLIENT_PID));
     let (mut child, _handle) = remote(&client);
     client.die();
-    assert!(child.try_wait().is_err(), "exited, code unknown");
+    let error = child.try_wait().expect_err("exited, code unknown");
+    assert!(is_client_gone(&error));
+}
+
+fn is_client_gone(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<crate::launch::LaunchClientGone>())
+}
+
+#[test]
+fn an_end_without_a_code_is_a_gone_client_only_when_the_client_has_ended() {
+    // A killed helper ends the channel without a report and its Windows
+    // client ends with it: recorded like a killed terminal client elsewhere.
+    let client = Arc::new(FakeClientProcess::new(CLIENT_PID));
+    let (mut child, handle) = remote(&client);
+    handle.ended(None);
+    let error = child.try_wait().expect_err("no code");
+    assert!(!is_client_gone(&error), "the client still runs");
+    client.die();
+    let error = child.try_wait().expect_err("no code");
+    assert!(is_client_gone(&error));
+}
+
+#[test]
+fn a_revoked_launch_stays_revoked_when_its_client_has_ended() {
+    let client = Arc::new(FakeClientProcess::new(CLIENT_PID));
+    let (mut child, handle) = remote(&client);
+    handle.revoked();
+    handle.ended(None);
+    client.die();
+    let error = child.try_wait().expect_err("no code");
+    assert!(!is_client_gone(&error));
 }
 
 #[test]
