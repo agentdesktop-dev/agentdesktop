@@ -342,6 +342,23 @@ struct ProcessChild {
     client_gone: bool,
 }
 
+/// Whether `status` is the end `Child::kill` gives a box. On Unix that is
+/// the kill signal, which a program that ended by itself does not report.
+/// On Windows a terminated process has an ordinary exit code, so every end
+/// after the stop counts as the daemon's.
+fn stopped_by_the_daemon(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        true
+    }
+}
+
 impl LaunchChild for ProcessChild {
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
         let code = |status: std::process::ExitStatus| status.code().unwrap_or(-1);
@@ -366,8 +383,12 @@ impl LaunchChild for ProcessChild {
             let _ = self.child.kill();
         }
         match self.child.try_wait()? {
-            // The code of a box the daemon stopped is not the program's result.
-            Some(_) if self.client_gone => Err(io::Error::other(super::LaunchClientGone)),
+            // The code of a box the daemon stopped is not the program's
+            // result. A box that ended by itself just before the stop
+            // reached it still reports its own code.
+            Some(status) if self.client_gone && stopped_by_the_daemon(status) => {
+                Err(io::Error::other(super::LaunchClientGone))
+            }
             exited => Ok(exited.map(code)),
         }
     }
@@ -1794,6 +1815,54 @@ mod tests {
         };
         assert_eq!(child.try_wait().unwrap(), Some(7));
         assert_eq!(child.try_wait().unwrap(), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_box_that_ends_by_itself_as_its_client_goes_reports_its_code() {
+        // The client is seen gone while the box still runs, and the box ends
+        // by itself before the stop reaches it: the stop finds a box that
+        // has already ended.
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 7"]);
+        let child = command.stdin(Stdio::null()).spawn().expect("spawn");
+        let pid = child.id();
+        let mut looks = 0;
+        let mut child = ProcessChild {
+            child,
+            pid,
+            start_time: 0,
+            client: None,
+            client_gone: false,
+        };
+        // Wait for the end without reaping it, then let the daemon look
+        // with a client that is gone.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        assert_eq!(waited, 0);
+        child.client_gone = true;
+        while looks < 3 {
+            assert_eq!(child.try_wait().unwrap(), Some(7));
+            looks += 1;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_kill_signal_counts_as_a_stop_by_the_daemon() {
+        let mut own = Command::new("sh");
+        own.args(["-c", "exit 1"]);
+        let status = own.status().expect("status");
+        assert!(!stopped_by_the_daemon(status));
+        let mut interrupted = Command::new("sh");
+        interrupted.args(["-c", "kill -INT $$"]);
+        let status = interrupted.status().expect("status");
+        assert!(!stopped_by_the_daemon(status));
+        let mut child = long_running().spawn().expect("spawn");
+        child.kill().expect("kill");
+        let status = child.wait().expect("wait");
+        assert!(stopped_by_the_daemon(status));
     }
 
     #[test]
