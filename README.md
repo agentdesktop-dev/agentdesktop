@@ -1139,19 +1139,23 @@ ends with its daemon: when the daemon stops or is restarted, for whatever
 reason, the operating system ends the boxes it started (a job object on
 Windows, the parent-death signal on Linux), and a waiting `run --wait` prints
 that the session was ended and exits with code 3. At startup the daemon
-removes what earlier launches left behind and ends a box it still finds. Residual risk: on Windows a read-only file inside
-a read-write folder can be replaced from the box (write a temp file, rename over
-it; Claude Code's own atomic save does this). That covers every read-only entry
-above that sits inside a writable folder: `~\.claude\settings.json` (hooks,
-`apiKeyHelper`), `~\.claude\hooks`, `~\.claude\plugins`, the workspace's
+removes what earlier launches left behind and ends a box it still finds. Residual risk: a read-only entry is
+protected against writing, not against moving the folder that holds it. From
+inside a box an in-place write to such a file, a rename of another file over it
+(also with the Windows `ReplaceFile` call), a hard link to it and
+delete-and-recreate are refused; measured on Windows, Linux and in a WSL distro
+for the workspace's `.mcp.json` and `.claude\settings.json`, and on Windows for
+`~\.claude\settings.json`. What the box can do, on all three, is rename the
+folder that holds a read-only entry (the workspace's `.claude`) and create a new
+folder with files of its own in its place. That reaches the workspace's
 `.claude\settings*.json` and `.claude\hooks` (which can also be committed to the
-repository), `.mcp.json`, the workspace-root `HEAD`, and `.git\config`,
+repository). Not measured for the other entries above: `~\.claude\hooks`,
+`~\.claude\plugins`, the workspace-root `HEAD`, and `.git\config`,
 `.git\config.worktree`, `.git\hooks` and `.git\commondir`. A `.git` file (worktree or
-submodule) is box-writable (a rewrite
-is not prevented). The boxed agent can
+submodule) is box-writable on all three (a rewrite of its `gitdir:` line
+is not prevented; measured with a worktree). The boxed agent can
 change these, and the next unboxed session reads them (Claude Code outside the box;
-git outside the box, where `core.fsmonitor` and `core.hooksPath` run code). The
-read-only grant stops in-place writes but not replacement. The daemon detects such
+git outside the box, where `core.fsmonitor` and `core.hooksPath` run code). The daemon detects such
 changes but does not prevent them. At launch it records the content hash and file
 identity of each root file and of every child in a recursively hashed folder (up to
 1000 entries and 10 MiB per folder; a larger or deeper folder, such as a
