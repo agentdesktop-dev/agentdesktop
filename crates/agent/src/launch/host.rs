@@ -344,6 +344,14 @@ struct ProcessChild {
 
 impl LaunchChild for ProcessChild {
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        let code = |status: std::process::ExitStatus| status.code().unwrap_or(-1);
+        // A box that has ended by itself reports its own code, whatever
+        // became of the client since: the two often end together.
+        if !self.client_gone
+            && let Some(status) = self.child.try_wait()?
+        {
+            return Ok(Some(code(status)));
+        }
         if let Some((client, alive)) = &mut self.client
             && !alive()
         {
@@ -357,15 +365,11 @@ impl LaunchChild for ProcessChild {
             self.client_gone = true;
             let _ = self.child.kill();
         }
-        let exited = self
-            .child
-            .try_wait()?
-            .map(|status| status.code().unwrap_or(-1));
-        // The code of a box the daemon stopped is not the program's result.
-        if self.client_gone && exited.is_some() {
-            return Err(io::Error::other(super::LaunchClientGone));
+        match self.child.try_wait()? {
+            // The code of a box the daemon stopped is not the program's result.
+            Some(_) if self.client_gone => Err(io::Error::other(super::LaunchClientGone)),
+            exited => Ok(exited.map(code)),
         }
-        Ok(exited)
     }
 
     fn pid(&self) -> u32 {
@@ -1764,6 +1768,32 @@ mod tests {
                 .get_ref()
                 .is_some_and(|inner| inner.is::<crate::launch::LaunchClientGone>())
         );
+    }
+
+    #[test]
+    fn a_box_that_ended_by_itself_reports_its_code_when_its_client_is_gone_too() {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/c", "exit 7"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 7"]);
+            command
+        };
+        let mut child = command.stdin(Stdio::null()).spawn().expect("spawn");
+        let pid = child.id();
+        // The program has ended before the daemon looks, and so has the client.
+        child.wait().expect("wait");
+        let mut child = ProcessChild {
+            child,
+            pid,
+            start_time: 0,
+            client: Some((4242, Box::new(|| false))),
+            client_gone: false,
+        };
+        assert_eq!(child.try_wait().unwrap(), Some(7));
+        assert_eq!(child.try_wait().unwrap(), Some(7));
     }
 
     #[test]
