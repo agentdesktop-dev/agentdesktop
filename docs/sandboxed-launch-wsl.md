@@ -520,3 +520,7 @@ What the scan does not do:
 - A box that is running when the daemon stops is stopped (the helper says
   "the Windows agentdesktop daemon ended the launch"); it is not picked up
   again by the next daemon.
+- A helper that is killed cannot clean up: its box ends and the daemon
+  records the launch as ended without an exit code, but the launch
+  directory stays in the distro until the next launch from that distro
+  removes it. The session it names is revoked by then.

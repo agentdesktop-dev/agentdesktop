@@ -285,6 +285,9 @@ to `agentdesktop run`, not to the program:
   handles itself.
 - Outside it (`claude -p ...`), Ctrl+C ends `agentdesktop run`, and the daemon
   then stops the box. Closing the terminal does the same.
+- Claude Code hands the terminal back about a second before it has ended.
+  A Ctrl+C pressed in that second ends `agentdesktop run` in the same way;
+  the launch is then recorded without an exit code.
 - Resizing the terminal window reaches the program within a quarter of a
   second: the daemon watches the terminal's size and signals the box.
 

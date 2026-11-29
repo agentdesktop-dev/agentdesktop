@@ -1144,8 +1144,9 @@ protected against writing, not against moving the folder that holds it. From
 inside a box an in-place write to such a file, a rename of another file over it
 and delete-and-recreate are refused; measured on Windows, Linux and in a WSL distro
 for the workspace's `.mcp.json` and `.claude\settings.json`, and on Windows for
-`~\.claude\settings.json`. On Windows the `ReplaceFile` call and a hard link to
-such a file are refused too; a hard link was not tried on Linux. What the box can do, on all three, is rename the
+`~\.claude\settings.json`. A hard link to such a file is refused on all three
+as well, and on Windows so are the `ReplaceFile` call and the rename calls
+`MoveFileExW` and `SetFileInformationByHandle`. What the box can do, on all three, is rename the
 folder that holds a read-only entry (the workspace's `.claude`) and create a new
 folder with files of its own in its place. That reaches the workspace's
 `.claude\settings*.json` and `.claude\hooks` (which can also be committed to the
