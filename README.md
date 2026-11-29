@@ -1142,10 +1142,10 @@ that the session was ended and exits with code 3. At startup the daemon
 removes what earlier launches left behind and ends a box it still finds. Residual risk: a read-only entry is
 protected against writing, not against moving the folder that holds it. From
 inside a box an in-place write to such a file, a rename of another file over it
-(also with the Windows `ReplaceFile` call), a hard link to it and
-delete-and-recreate are refused; measured on Windows, Linux and in a WSL distro
+and delete-and-recreate are refused; measured on Windows, Linux and in a WSL distro
 for the workspace's `.mcp.json` and `.claude\settings.json`, and on Windows for
-`~\.claude\settings.json`. What the box can do, on all three, is rename the
+`~\.claude\settings.json`. On Windows the `ReplaceFile` call and a hard link to
+such a file are refused too; a hard link was not tried on Linux. What the box can do, on all three, is rename the
 folder that holds a read-only entry (the workspace's `.claude`) and create a new
 folder with files of its own in its place. That reaches the workspace's
 `.claude\settings*.json` and `.claude\hooks` (which can also be committed to the
