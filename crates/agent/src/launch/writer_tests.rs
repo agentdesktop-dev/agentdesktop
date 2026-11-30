@@ -137,7 +137,7 @@ fn the_current_process_is_alive_only_with_its_own_start_time() {
     assert!(handle.is_ok());
     // The daemon's own process: alive with the true creation time, dead with
     // any other (a reused pid is not the launch).
-    let current = std::process::Command::new("cmd.exe")
+    let mut current = std::process::Command::new("cmd.exe")
         .args(["/d", "/c", "ping -n 3 127.0.0.1 >NUL"])
         .spawn()
         .unwrap();
@@ -145,6 +145,8 @@ fn the_current_process_is_alive_only_with_its_own_start_time() {
     assert!(host::process_alive(current.id(), start));
     assert!(!host::process_alive(current.id(), start.wrapping_add(1)));
     assert!(!host::process_alive(pid, 0));
+    let _ = current.kill();
+    let _ = current.wait();
 }
 
 // ------------------------------------------------- handler path (regression)
