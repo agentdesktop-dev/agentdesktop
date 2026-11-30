@@ -33,7 +33,10 @@ impl Provider for Goose {
 
     async fn discover(&self) -> Discovery {
         Discovery {
-            agents: discovery::discover().into_iter().collect(),
+            agents: discovery::discover()
+                .into_iter()
+                .chain(discovery::discover_desktop())
+                .collect(),
             model_runtimes: Vec::new(),
         }
     }

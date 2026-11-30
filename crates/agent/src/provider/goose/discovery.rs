@@ -21,6 +21,67 @@ pub(super) fn discover() -> Option<Agent> {
     })
 }
 
+/// Goose Desktop shares the CLI's configuration, so it is inventoried but never
+/// managed. Only known install locations are checked; `PATH` would find the CLI.
+pub(super) fn discover_desktop() -> Option<Agent> {
+    let executable = desktop_executable_candidates()
+        .into_iter()
+        .find(|candidate| candidate.is_file())?;
+    Some(Agent {
+        version: desktop_version(&executable),
+        executable,
+        kind: DESKTOP_ID.to_owned(),
+        mcp_servers: Vec::new(),
+        skills: Vec::new(),
+    })
+}
+
+pub(super) const DESKTOP_ID: &str = "goose-desktop";
+
+fn desktop_executable_candidates() -> Vec<PathBuf> {
+    let mut candidates = BTreeSet::new();
+    #[cfg(target_os = "macos")]
+    {
+        candidates.insert(PathBuf::from(
+            "/Applications/Goose.app/Contents/MacOS/Goose",
+        ));
+        for home in metadata::user_home_dirs() {
+            candidates.insert(home.join("Applications/Goose.app/Contents/MacOS/Goose"));
+        }
+    }
+    #[cfg(windows)]
+    for home in metadata::user_home_dirs() {
+        candidates.insert(home.join("AppData/Local/Programs/Goose/Goose.exe"));
+    }
+    #[cfg(windows)]
+    for root in [
+        metadata::env_path("ProgramFiles"),
+        metadata::env_path("ProgramFiles(x86)"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        candidates.insert(root.join("Goose/Goose.exe"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    candidates.extend([
+        PathBuf::from("/opt/Goose/goose"),
+        PathBuf::from("/usr/lib/goose/goose"),
+    ]);
+    candidates.into_iter().collect()
+}
+
+fn desktop_version(executable: &Path) -> Option<String> {
+    let mut archives = BTreeSet::new();
+    if let Some(directory) = executable.parent() {
+        archives.insert(directory.join("resources/app.asar"));
+        archives.insert(directory.join("../Resources/app.asar"));
+    }
+    archives
+        .into_iter()
+        .find_map(|archive| metadata::electron_asar_version(&archive, "Goose"))
+}
+
 fn executable_candidates() -> Vec<PathBuf> {
     let mut candidates = BTreeSet::new();
     for home in metadata::user_home_dirs() {
@@ -62,7 +123,50 @@ fn version(executable: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::version;
+    use super::{desktop_version, version};
+
+    /// Writes a minimal ASAR whose only file is a `package.json` for `product`.
+    fn write_asar(path: &std::path::Path, product: &str, app_version: &str) {
+        let contents = format!(r#"{{"productName":"{product}","version":"{app_version}"}}"#);
+        let index = format!(
+            r#"{{"files":{{"package.json":{{"size":{},"offset":"0"}}}}}}"#,
+            contents.len()
+        );
+        let json_size = index.len() as u32;
+        // Header pickle: payload size (4), then the string length prefix and JSON.
+        let mut header = Vec::new();
+        header.extend(4_u32.to_le_bytes());
+        header.extend(json_size.to_le_bytes());
+        header.extend(index.as_bytes());
+        let mut bytes = Vec::new();
+        bytes.extend(4_u32.to_le_bytes());
+        bytes.extend((header.len() as u32).to_le_bytes());
+        bytes.extend(&header);
+        bytes.extend(contents.as_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn reads_desktop_version_from_the_packaged_asar() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("Goose");
+        std::fs::write(&executable, "").unwrap();
+        let resources = root.path().join("resources");
+        std::fs::create_dir(&resources).unwrap();
+        write_asar(&resources.join("app.asar"), "Goose", "2.4.1");
+        assert_eq!(desktop_version(&executable).as_deref(), Some("2.4.1"));
+    }
+
+    #[test]
+    fn ignores_an_asar_for_a_different_product() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("Goose");
+        std::fs::write(&executable, "").unwrap();
+        let resources = root.path().join("resources");
+        std::fs::create_dir(&resources).unwrap();
+        write_asar(&resources.join("app.asar"), "Other", "9.9.9");
+        assert_eq!(desktop_version(&executable), None);
+    }
 
     #[cfg(unix)]
     #[test]

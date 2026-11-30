@@ -75,7 +75,9 @@ Goose's command-auth hook invokes the Agentdesktop credential helper and
 refreshes credentials on demand. Both files are written owner-only and
 redacted from dry-run diffs. `programs.goose.dynamicModels` controls whether
 Goose discovers models dynamically; it defaults to `false`, exposing only the
-configured model.
+configured model. Goose Desktop is discovered as a separate `goose-desktop` agent
+but not managed: it reads the same configuration as the CLI, so the CLI's
+management covers both.
 
 ✅ Implemented · ◯ Not implemented · — Not applicable
 
