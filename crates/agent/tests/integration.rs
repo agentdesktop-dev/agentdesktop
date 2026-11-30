@@ -20,3 +20,5 @@ mod grok;
 
 #[path = "../src/provider/copilot/integration_tests.rs"]
 mod copilot;
+
+mod ssh_relay_connector;

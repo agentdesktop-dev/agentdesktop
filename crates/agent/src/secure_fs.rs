@@ -4,6 +4,15 @@ use anyhow::{Context, bail};
 
 /// Creates a daemon state directory and restricts it to its owner.
 pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
+    // A link (a symbolic link, or on Windows a junction or mount point) is
+    // refused by name before anything follows it: its access is not the
+    // directory's own.
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!(
+            "private directory {} is a link (a symbolic link, junction or mount point); it must be a plain directory",
+            path.display()
+        );
+    }
     fs::create_dir_all(path)
         .with_context(|| format!("create private directory {}", path.display()))?;
     let metadata = fs::symlink_metadata(path)
@@ -108,4 +117,23 @@ pub fn atomic_write(path: &Path, contents: &[u8], _mode: u32) -> anyhow::Result<
         "could not allocate a unique temporary file for {}",
         path.display()
     )
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    #[test]
+    fn a_private_directory_that_is_a_link_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("logs");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = super::ensure_private_dir(&link).unwrap_err().to_string();
+        assert!(error.contains("is a link"), "{error}");
+        assert!(error.contains("must be a plain directory"), "{error}");
+        // A dangling one too.
+        std::fs::remove_dir(&target).unwrap();
+        let error = super::ensure_private_dir(&link).unwrap_err().to_string();
+        assert!(error.contains("is a link"), "{error}");
+    }
 }

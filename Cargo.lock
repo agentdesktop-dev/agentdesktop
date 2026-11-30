@@ -82,12 +82,14 @@ dependencies = [
  "sha1",
  "sha2 0.11.1",
  "similar",
+ "socket2",
  "tempfile",
  "testcontainers",
  "tokio",
  "tokio-stream",
  "toml 1.1.6+spec-1.1.0",
  "tonic",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -106,8 +108,10 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -169,6 +173,7 @@ dependencies = [
  "serde-transcode",
  "serde_json",
  "serde_json_path_to_error",
+ "tempfile",
  "tracing-appender",
  "tracing-subscriber",
  "url",

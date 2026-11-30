@@ -1,0 +1,13 @@
+#!/bin/sh
+# Managed launcher for Copilot CLI on Linux. Install it as `copilot` in a
+# directory that precedes the vendor binary on PATH (see
+# docs/sandboxed-launch-linux.md). Rendered by your organization's own package
+# build; neither this file nor the program binary is distributed by the
+# agentdesktop project.
+# Every Copilot CLI box carries the session pairing in COPILOT_PROVIDER_HEADERS: refuse to start
+# a boxed launch from inside a box.
+if [ -n "$COPILOT_PROVIDER_HEADERS" ]; then
+  echo "copilot: refusing to launch copilot from inside an agentdesktop box" >&2
+  exit 1
+fi
+exec "{{agentdesktopPath}}" --socket "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agentdesktop.sock" run --wait copilot -- "$@"

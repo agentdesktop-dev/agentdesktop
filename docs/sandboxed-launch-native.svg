@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2060" height="1326" viewBox="-20 -20 2060 1326" font-family="Helvetica, Arial, sans-serif"><defs><marker id="a1e1e1e" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L11,5 L0,10" fill="none" stroke="#1e1e1e" stroke-width="1.6"/></marker><marker id="s1e1e1e" markerWidth="12" markerHeight="10" refX="2" refY="5" orient="auto"><path d="M11,0 L0,5 L11,10" fill="none" stroke="#1e1e1e" stroke-width="1.6"/></marker><marker id="ae03131" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L11,5 L0,10" fill="none" stroke="#e03131" stroke-width="1.6"/></marker><marker id="se03131" markerWidth="12" markerHeight="10" refX="2" refY="5" orient="auto"><path d="M11,0 L0,5 L11,10" fill="none" stroke="#e03131" stroke-width="1.6"/></marker><marker id="a1971c2" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L11,5 L0,10" fill="none" stroke="#1971c2" stroke-width="1.6"/></marker><marker id="s1971c2" markerWidth="12" markerHeight="10" refX="2" refY="5" orient="auto"><path d="M11,0 L0,5 L11,10" fill="none" stroke="#1971c2" stroke-width="1.6"/></marker><marker id="a2f9e44" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L11,5 L0,10" fill="none" stroke="#2f9e44" stroke-width="1.6"/></marker><marker id="s2f9e44" markerWidth="12" markerHeight="10" refX="2" refY="5" orient="auto"><path d="M11,0 L0,5 L11,10" fill="none" stroke="#2f9e44" stroke-width="1.6"/></marker><marker id="a868e96" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto"><path d="M0,0 L11,5 L0,10" fill="none" stroke="#868e96" stroke-width="1.6"/></marker><marker id="s868e96" markerWidth="12" markerHeight="10" refX="2" refY="5" orient="auto"><path d="M11,0 L0,5 L11,10" fill="none" stroke="#868e96" stroke-width="1.6"/></marker></defs><rect x="-20" y="-20" width="2060" height="1326" fill="#ffffff"/><text x="0" y="26" font-size="26" fill="#1e1e1e" text-anchor="start" font-weight="bold">agentdesktop sandboxed launch: architecture (Linux native and Windows native)</text>
+<text x="0" y="56" font-size="16" fill="#868e96" text-anchor="start">One daemon per user holds session, policy and credential. The harness runs in an OS box whose only way out is the daemon&#x27;s relay.</text>
+<text x="0" y="76" font-size="16" fill="#868e96" text-anchor="start">egress: gateway works on Linux, on Windows native and for WSL launches (WSL diagram). egress: allow exists on Windows only and is not drawn.</text>
+<rect x="0" y="110" width="360" height="440" rx="10" fill="#e7f5ff" stroke="#1971c2" stroke-width="1" stroke-dasharray="8 6"/>
+<text x="14" y="138" font-size="18" fill="#1971c2" text-anchor="start" font-weight="bold">User session</text>
+<rect x="30" y="160" width="300" height="70" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="180" y="191" font-size="16" fill="#1e1e1e" text-anchor="middle">Terminal</text>
+<text x="180" y="211" font-size="16" fill="#1e1e1e" text-anchor="middle">the user types: claude</text>
+<rect x="30" y="290" width="300" height="80" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="180" y="326" font-size="16" fill="#1e1e1e" text-anchor="middle">Launcher &quot;claude&quot;</text>
+<text x="180" y="346" font-size="16" fill="#1e1e1e" text-anchor="middle">(opencode, copilot likewise)</text>
+<rect x="30" y="430" width="300" height="80" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="180" y="466" font-size="16" fill="#1e1e1e" text-anchor="middle">agentdesktop run</text>
+<text x="180" y="486" font-size="16" fill="#1e1e1e" text-anchor="middle">(client, waits for the box)</text>
+<polyline points="180,230 180,290" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<polyline points="180,370 180,430" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<rect x="0" y="610" width="360" height="470" rx="10" fill="#ebfbee" stroke="#2f9e44" stroke-width="1" stroke-dasharray="8 6"/>
+<text x="14" y="638" font-size="18" fill="#2f9e44" text-anchor="start" font-weight="bold">Box (MXC executor)</text>
+<text x="14" y="672" font-size="14" fill="#2f9e44" text-anchor="start">bubblewrap on Linux, AppContainer on Windows</text>
+<rect x="30" y="690" width="300" height="90" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="180" y="731" font-size="16" fill="#1e1e1e" text-anchor="middle">Harness: Claude Code,</text>
+<text x="180" y="751" font-size="16" fill="#1e1e1e" text-anchor="middle">OpenCode or Copilot CLI</text>
+<rect x="30" y="810" width="300" height="70" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="180" y="841" font-size="16" fill="#1e1e1e" text-anchor="middle">Tools, MCP servers, git, ssh,</text>
+<text x="180" y="861" font-size="16" fill="#1e1e1e" text-anchor="middle">browser</text>
+<text x="30" y="914" font-size="14" fill="#1e1e1e" text-anchor="start">Sees: workspace and own state (read-write),</text>
+<text x="30" y="932" font-size="14" fill="#1e1e1e" text-anchor="start">system directories (read-only)</text>
+<text x="30" y="949" font-size="14" fill="#1e1e1e" text-anchor="start">Does not see: home directory, credentials, keys</text>
+<text x="30" y="966" font-size="14" fill="#1e1e1e" text-anchor="start">Network: only this launch&#x27;s relay port</text>
+<text x="30" y="984" font-size="14" fill="#1e1e1e" text-anchor="start">(Windows, egress: deny: all of host loopback)</text>
+<text x="30" y="1002" font-size="14" fill="#1e1e1e" text-anchor="start">Ends when its daemon stops</text>
+<ellipse cx="272" cy="635" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="272" y="640" font-size="14" fill="#e03131" text-anchor="middle">E2</text>
+<ellipse cx="322" cy="635" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="322" y="640" font-size="14" fill="#e03131" text-anchor="middle">E3</text>
+<polyline points="180,780 180,810" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<rect x="520" y="110" width="560" height="1090" rx="10" fill="#fff9db" stroke="#e67700" stroke-width="1" stroke-dasharray="8 6"/>
+<text x="534" y="138" font-size="18" fill="#e67700" text-anchor="start" font-weight="bold">agentdesktop daemon (runs as the user, outside the box)</text>
+<rect x="550" y="170" width="500" height="80" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="800" y="206" font-size="16" fill="#1e1e1e" text-anchor="middle">Launch API on a Unix socket / named pipe</text>
+<text x="800" y="226" font-size="16" fill="#1e1e1e" text-anchor="middle">admits or refuses a launch</text>
+<rect x="550" y="290" width="235" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="668" y="326" font-size="16" fill="#1e1e1e" text-anchor="middle">Policy and sessions</text>
+<text x="668" y="346" font-size="16" fill="#1e1e1e" text-anchor="middle">one session and pairing</text>
+<text x="668" y="366" font-size="16" fill="#1e1e1e" text-anchor="middle">per launch</text>
+<rect x="815" y="290" width="235" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="932" y="326" font-size="16" fill="#1e1e1e" text-anchor="middle">Gateway credential</text>
+<text x="932" y="346" font-size="16" fill="#1e1e1e" text-anchor="middle">sign-in, kept and renewed</text>
+<text x="932" y="366" font-size="16" fill="#1e1e1e" text-anchor="middle">here</text>
+<rect x="550" y="440" width="500" height="120" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="800" y="486" font-size="16" fill="#1e1e1e" text-anchor="middle">Relay: a listener of its own per launch</text>
+<text x="800" y="506" font-size="16" fill="#1e1e1e" text-anchor="middle">(Windows under egress: deny: the daemon&#x27;s shared listener)</text>
+<text x="800" y="526" font-size="16" fill="#1e1e1e" text-anchor="middle">model API · git over HTTPS · outbound requests (CONNECT)</text>
+<rect x="550" y="610" width="500" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="800" y="646" font-size="16" fill="#1e1e1e" text-anchor="middle">ssh agent broker and ssh legs</text>
+<text x="800" y="666" font-size="16" fill="#1e1e1e" text-anchor="middle">list and sign only · allowed keys · configured hosts, port 22</text>
+<text x="800" y="686" font-size="16" fill="#1e1e1e" text-anchor="middle">the keys stay in the user&#x27;s ssh agent</text>
+<rect x="550" y="760" width="500" height="90" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="800" y="801" font-size="16" fill="#1e1e1e" text-anchor="middle">Box start: MXC request with mounts, proxy address (the</text>
+<text x="800" y="821" font-size="16" fill="#1e1e1e" text-anchor="middle">relay port) and environment</text>
+<rect x="550" y="900" width="500" height="90" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="800" y="941" font-size="16" fill="#1e1e1e" text-anchor="middle">Violation scan and wrap posture: harness processes started</text>
+<text x="800" y="961" font-size="16" fill="#1e1e1e" text-anchor="middle">outside the box</text>
+<rect x="550" y="1040" width="235" height="110" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="668" y="1083" font-size="14" fill="#1e1e1e" text-anchor="middle">Integrity watch</text>
+<text x="668" y="1100" font-size="14" fill="#1e1e1e" text-anchor="middle">managed settings,</text>
+<text x="668" y="1118" font-size="14" fill="#1e1e1e" text-anchor="middle">harness config</text>
+<rect x="815" y="1040" width="235" height="110" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="932" y="1083" font-size="14" fill="#1e1e1e" text-anchor="middle">Daemon stop ends its boxes</text>
+<text x="932" y="1100" font-size="14" fill="#1e1e1e" text-anchor="middle">Windows: kill-on-close job</text>
+<text x="932" y="1118" font-size="14" fill="#1e1e1e" text-anchor="middle">Linux: parent-death signal</text>
+<ellipse cx="1042" cy="170" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1042" y="175" font-size="14" fill="#e03131" text-anchor="middle">E1</text>
+<ellipse cx="1042" cy="290" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1042" y="295" font-size="14" fill="#e03131" text-anchor="middle">E5</text>
+<ellipse cx="1042" cy="440" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1042" y="445" font-size="14" fill="#e03131" text-anchor="middle">E4</text>
+<ellipse cx="992" cy="440" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="992" y="445" font-size="14" fill="#e03131" text-anchor="middle">E7</text>
+<ellipse cx="1042" cy="610" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1042" y="615" font-size="14" fill="#e03131" text-anchor="middle">E12</text>
+<ellipse cx="992" cy="610" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="992" y="615" font-size="14" fill="#e03131" text-anchor="middle">E13</text>
+<ellipse cx="1042" cy="900" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1042" y="905" font-size="14" fill="#e03131" text-anchor="middle">E10</text>
+<ellipse cx="777" cy="1040" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="777" y="1045" font-size="14" fill="#e03131" text-anchor="middle">E8</text>
+<ellipse cx="1042" cy="1040" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1042" y="1045" font-size="14" fill="#e03131" text-anchor="middle">E9</text>
+<polyline points="330,470 550,220" fill="none" stroke="#1971c2" stroke-width="2" marker-end="url(#a1971c2)"/>
+<text x="425" y="272" font-size="14" fill="#1971c2" text-anchor="middle">1 launch request</text>
+<polyline points="550,810 330,765" fill="none" stroke="#2f9e44" stroke-width="2" marker-end="url(#a2f9e44)"/>
+<text x="440" y="814" font-size="14" fill="#2f9e44" text-anchor="middle">2 starts the box</text>
+<polyline points="330,705 550,510" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<text x="440" y="476" font-size="14" fill="#1e1e1e" text-anchor="middle">3 model, git (HTTPS),</text>
+<text x="440" y="494" font-size="14" fill="#1e1e1e" text-anchor="middle">outbound: with the</text>
+<text x="440" y="511" font-size="14" fill="#1e1e1e" text-anchor="middle">session pairing</text>
+<polyline points="330,735 550,665" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<text x="455" y="666" font-size="14" fill="#1e1e1e" text-anchor="middle">4 git over ssh</text>
+<rect x="1380" y="110" width="640" height="680" rx="10" fill="#f3f0ff" stroke="#6741d9" stroke-width="1" stroke-dasharray="8 6"/>
+<text x="1394" y="138" font-size="18" fill="#6741d9" text-anchor="start" font-weight="bold">Outside the device</text>
+<rect x="1410" y="170" width="300" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="1560" y="216" font-size="16" fill="#1e1e1e" text-anchor="middle">LLM gateway (agentgateway)</text>
+<text x="1560" y="236" font-size="16" fill="#1e1e1e" text-anchor="middle">identity, budgets, logs</text>
+<rect x="1780" y="170" width="210" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="1885" y="226" font-size="16" fill="#1e1e1e" text-anchor="middle">Model provider</text>
+<rect x="1410" y="340" width="300" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="1560" y="376" font-size="16" fill="#1e1e1e" text-anchor="middle">Egress listener (agentgateway)</text>
+<text x="1560" y="396" font-size="16" fill="#1e1e1e" text-anchor="middle">allowlist; only with egress:</text>
+<text x="1560" y="416" font-size="16" fill="#1e1e1e" text-anchor="middle">gateway</text>
+<rect x="1780" y="340" width="210" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="1885" y="396" font-size="16" fill="#1e1e1e" text-anchor="middle">Allowed hosts</text>
+<rect x="1780" y="520" width="210" height="100" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="1885" y="576" font-size="16" fill="#1e1e1e" text-anchor="middle">Git servers</text>
+<polyline points="1050,470 1410,220" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<text x="1195" y="259" font-size="14" fill="#1e1e1e" text-anchor="middle">5 model requests: HTTPS,</text>
+<text x="1195" y="276" font-size="14" fill="#1e1e1e" text-anchor="middle">credential added here</text>
+<polyline points="1710,220 1780,220" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<polyline points="1050,500 1410,390" fill="none" stroke="#e03131" stroke-width="2" marker-end="url(#ae03131)"/>
+<text x="1262" y="482" font-size="14" fill="#e03131" text-anchor="middle">6 outbound requests: CONNECT</text>
+<text x="1262" y="500" font-size="14" fill="#e03131" text-anchor="middle">+ credential, session, program</text>
+<polyline points="1710,390 1780,390" fill="none" stroke="#e03131" stroke-width="2" marker-end="url(#ae03131)"/>
+<polyline points="1050,540 1410,560 1780,560" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<text x="1595" y="546" font-size="14" fill="#1e1e1e" text-anchor="middle">7 git over HTTPS (allow list)</text>
+<polyline points="1050,660 1410,600 1780,600" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<text x="1595" y="624" font-size="14" fill="#1e1e1e" text-anchor="middle">8 git over ssh: legs dialled by the daemon, port 22</text>
+<rect x="1410" y="690" width="300" height="70" rx="10" fill="#ffffff" stroke="#1e1e1e" stroke-width="2"/>
+<text x="1560" y="721" font-size="16" fill="#1e1e1e" text-anchor="middle">Controller: the daemon&#x27;s</text>
+<text x="1560" y="741" font-size="16" fill="#1e1e1e" text-anchor="middle">configuration</text>
+<polyline points="1410,725 1080,760" fill="none" stroke="#1e1e1e" stroke-width="2" marker-end="url(#a1e1e1e)"/>
+<text x="1240" y="726" font-size="14" fill="#1e1e1e" text-anchor="middle">policy</text>
+<ellipse cx="1292" cy="418" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1292" y="423" font-size="14" fill="#e03131" text-anchor="middle">E6</text>
+<text x="1380" y="846" font-size="16" fill="#e03131" text-anchor="start" font-weight="bold">Enforcement points (table: sandboxed-launch-overview.md)</text>
+<ellipse cx="1402" cy="875" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="880" font-size="14" fill="#e03131" text-anchor="middle">E1</text>
+<text x="1434" y="879" font-size="14" fill="#1e1e1e" text-anchor="start">Launch admission (daemon)</text>
+<ellipse cx="1402" cy="911" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="916" font-size="14" fill="#e03131" text-anchor="middle">E2</text>
+<text x="1434" y="915" font-size="14" fill="#1e1e1e" text-anchor="start">Box file system (MXC executor)</text>
+<ellipse cx="1402" cy="947" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="952" font-size="14" fill="#e03131" text-anchor="middle">E3</text>
+<text x="1434" y="951" font-size="14" fill="#1e1e1e" text-anchor="start">Box network (MXC executor)</text>
+<ellipse cx="1402" cy="983" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="988" font-size="14" fill="#e03131" text-anchor="middle">E4</text>
+<text x="1434" y="987" font-size="14" fill="#1e1e1e" text-anchor="start">Relay session (daemon (relay))</text>
+<ellipse cx="1402" cy="1019" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1024" font-size="14" fill="#e03131" text-anchor="middle">E5</text>
+<text x="1434" y="1023" font-size="14" fill="#1e1e1e" text-anchor="start">Credential (daemon)</text>
+<ellipse cx="1402" cy="1055" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1060" font-size="14" fill="#e03131" text-anchor="middle">E6</text>
+<text x="1434" y="1059" font-size="14" fill="#1e1e1e" text-anchor="start">Outbound requests (relay, then agentgateway)</text>
+<ellipse cx="1402" cy="1091" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1096" font-size="14" fill="#e03131" text-anchor="middle">E7</text>
+<text x="1434" y="1095" font-size="14" fill="#1e1e1e" text-anchor="start">Git over HTTPS (daemon (relay git route))</text>
+<ellipse cx="1402" cy="1127" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1132" font-size="14" fill="#e03131" text-anchor="middle">E8</text>
+<text x="1434" y="1131" font-size="14" fill="#1e1e1e" text-anchor="start">Integrity (daemon (WSL: helper reports))</text>
+<ellipse cx="1402" cy="1163" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1168" font-size="14" fill="#e03131" text-anchor="middle">E9</text>
+<text x="1434" y="1167" font-size="14" fill="#1e1e1e" text-anchor="start">Lifecycle (daemon, operating system)</text>
+<ellipse cx="1402" cy="1199" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1204" font-size="14" fill="#e03131" text-anchor="middle">E10</text>
+<text x="1434" y="1203" font-size="14" fill="#1e1e1e" text-anchor="start">Use outside the box (daemon (scan, wrap posture))</text>
+<ellipse cx="1402" cy="1235" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1240" font-size="14" fill="#e03131" text-anchor="middle">E12</text>
+<text x="1434" y="1239" font-size="14" fill="#1e1e1e" text-anchor="start">ssh agent requests (daemon (WSL: also the helper))</text>
+<ellipse cx="1402" cy="1271" rx="22" ry="15" fill="#ffe3e3" stroke="#e03131" stroke-width="2"/>
+<text x="1402" y="1276" font-size="14" fill="#e03131" text-anchor="middle">E13</text>
+<text x="1434" y="1275" font-size="14" fill="#1e1e1e" text-anchor="start">ssh hosts and port (daemon (ssh legs))</text></svg>
