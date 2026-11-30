@@ -41,13 +41,13 @@ experimental in Agentgateway 1.4 and must be enabled explicitly:
 export AGENTGATEWAY_VERSION=v1.4.1
 
 helm upgrade --install agentgateway-crds \
-  oci://cr.agentgateway.dev/agentgateway-crds \
+  oci://cr.agentgateway.dev/charts/agentgateway-crds \
   --version "${AGENTGATEWAY_VERSION}" \
   --namespace agentgateway-system \
   --create-namespace
 
 helm upgrade --install agentgateway \
-  oci://cr.agentgateway.dev/agentgateway \
+  oci://cr.agentgateway.dev/charts/agentgateway \
   --version "${AGENTGATEWAY_VERSION}" \
   --namespace agentgateway-system \
   --values examples/kubernetes/agentgateway-values.yaml
@@ -150,11 +150,12 @@ model to Anthropic using the API key stored in the Kubernetes Secret.
 For each request, Claude Code's Agentdesktop credential helper obtains a
 short-lived JWT from the controller. Agentgateway requires the
 `agentdesktop-controller` issuer and `agentgateway` audience, and validates the
-signature against `https://agentdesktop.agentdesktop.svc.cluster.local/.well-known/jwks.json`
-on the controller's existing port 443 Service. A backend policy supplies the
-development CA for that TLS connection. Agentgateway access logs include the
-authenticated `llm.client` and `user` JWT attributes. The Anthropic API key is
-never distributed to the workstation.
+signature against
+`https://agentdesktop-gateway.agentdesktop.svc.cluster.local/.well-known/jwks.json`,
+the chart's gateway Service, which serves nothing else. A backend policy
+supplies the development CA for that TLS connection. Agentgateway access logs
+include the authenticated `llm.client` and `user` JWT attributes. The Anthropic
+API key is never distributed to the workstation.
 
 ## Clean up
 

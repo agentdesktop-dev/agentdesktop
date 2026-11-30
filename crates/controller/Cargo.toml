@@ -11,11 +11,14 @@ agentdesktop-core.workspace = true
 agentdesktop-proto.workspace = true
 agentdesktop-usage.workspace = true
 anyhow.workspace = true
+async-trait = "0.1"
 aws-lc-rs.workspace = true
 axum.workspace = true
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 base64.workspace = true
 clap.workspace = true
 futures-core.workspace = true
+http-body.workspace = true
 jsonwebtoken.workspace = true
 mime_guess = "2"
 notify.workspace = true
@@ -25,6 +28,7 @@ rand.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 rust-embed = "8"
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,8 +36,15 @@ sqlx = { workspace = true, features = ["postgres", "tls-rustls-aws-lc-rs"] }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
+tower-layer.workspace = true
 tracing.workspace = true
 time.workspace = true
 url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util.workspace = true
+tempfile = "3"
