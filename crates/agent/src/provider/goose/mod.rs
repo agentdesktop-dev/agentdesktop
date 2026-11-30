@@ -20,48 +20,6 @@ pub struct Goose {
     pub custom_provider_path: Option<PathBuf>,
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{fs, path::PathBuf};
-
-    use agentdesktop_core::config::parse_daemon;
-
-    use super::{Goose, Provider, ReconcileContext};
-
-    #[test]
-    fn system_mode_skips_goose_without_touching_user_configuration() {
-        let root = tempfile::tempdir().unwrap();
-        let config_path = root.path().join("goose/config.yaml");
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, "GOOSE_MODE: manual\n").unwrap();
-        let provider = Goose {
-            config_path: Some(config_path.clone()),
-            custom_provider_path: Some(
-                root.path()
-                    .join("goose/custom_providers/custom_agentdesktop.json"),
-            ),
-        };
-        let context = ReconcileContext {
-            merge_user_settings: false,
-            user_mode: false,
-            credential_helper: PathBuf::from("agentdesktop"),
-            socket: PathBuf::from("agentdesktop.sock"),
-            llm_proxy: None,
-        };
-        let config =
-            parse_daemon("programs:\n  goose:\n    managedConfig:\n      GOOSE_MODE: auto\n")
-                .unwrap();
-
-        let plan = provider.plan(&context, &config).unwrap();
-        assert!(plan.inactive_reason().unwrap().contains("--user"));
-        plan.apply().unwrap();
-        assert_eq!(
-            fs::read_to_string(config_path).unwrap(),
-            "GOOSE_MODE: manual\n"
-        );
-    }
-}
-
 impl Goose {
     pub const ID: &'static str = "goose";
     pub const DISPLAY_NAME: &'static str = "Goose";
@@ -113,5 +71,47 @@ impl Provider for Goose {
             &plan,
         )?;
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use agentdesktop_core::config::parse_daemon;
+
+    use super::{Goose, Provider, ReconcileContext};
+
+    #[test]
+    fn system_mode_skips_goose_without_touching_user_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("goose/config.yaml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, "GOOSE_MODE: manual\n").unwrap();
+        let provider = Goose {
+            config_path: Some(config_path.clone()),
+            custom_provider_path: Some(
+                root.path()
+                    .join("goose/custom_providers/custom_agentdesktop.json"),
+            ),
+        };
+        let context = ReconcileContext {
+            merge_user_settings: false,
+            user_mode: false,
+            credential_helper: PathBuf::from("agentdesktop"),
+            socket: PathBuf::from("agentdesktop.sock"),
+            llm_proxy: None,
+        };
+        let config =
+            parse_daemon("programs:\n  goose:\n    managedConfig:\n      GOOSE_MODE: auto\n")
+                .unwrap();
+
+        let plan = provider.plan(&context, &config).unwrap();
+        assert!(plan.inactive_reason().unwrap().contains("--user"));
+        plan.apply().unwrap();
+        assert_eq!(
+            fs::read_to_string(config_path).unwrap(),
+            "GOOSE_MODE: manual\n"
+        );
     }
 }
