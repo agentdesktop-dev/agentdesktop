@@ -7951,7 +7951,8 @@ fn the_windows_request_under_deny_equals_its_golden_bytes() {
     let bytes =
         serde_json::to_vec_pretty(&engine::mxc::MxcEngine.to_request(&plan, &input.launch_id))
             .unwrap();
-    let golden = include_str!("testdata/request-claude-deny.json");
+    // A Windows checkout may give the file CRLF line endings.
+    let golden = include_str!("testdata/request-claude-deny.json").replace("\r\n", "\n");
     assert_eq!(
         String::from_utf8(bytes).unwrap().trim_end(),
         golden.trim_end()
