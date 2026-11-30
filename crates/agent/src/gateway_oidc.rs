@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 
 use agentdesktop_core::http::ClientExt;
@@ -48,9 +48,12 @@ const BROWSER_SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 #[cfg(test)]
 const BROWSER_SIGN_IN_WAIT: Duration = Duration::from_millis(300);
 /// How long after opening the sign-in page a new credential request may open
-/// it again, in case the user closed it. The interval doubles on each reopen.
+/// it again, in case the user closed it or the identity provider left it on an
+/// error. The interval doubles on each reopen. It is measured in wall-clock
+/// time: the monotonic clock stops while a Mac sleeps, which would hold the
+/// page closed for hours after a long sleep.
 const BROWSER_REOPEN_INITIAL: Duration = Duration::from_secs(60 * 60);
-const BROWSER_REOPEN_MAX: Duration = Duration::from_secs(8 * 60 * 60);
+const BROWSER_REOPEN_MAX: Duration = Duration::from_secs(2 * 60 * 60);
 /// The browser sign-in in progress or last finished. There is at most one,
 /// because every sign-in serves the same loopback callback port. Requests that
 /// need a token while it is pending wait on it instead of opening a new tab.
@@ -65,7 +68,7 @@ struct BrowserLogin {
     /// Set until one request claims the sign-in as interactive, so only that
     /// request continues to the next step in the same browser tab.
     interactive: Arc<AtomicBool>,
-    opened_at: Instant,
+    opened_at: SystemTime,
     reopen_after: Duration,
     task: tokio::task::AbortHandle,
 }
@@ -284,10 +287,11 @@ fn join_browser_login(
         .unwrap_or_else(|error| error.into_inner());
     if let Some(pending) = slot.as_mut().filter(|login| !login.finished()) {
         if pending.account == account {
-            if pending.opened_at.elapsed() >= pending.reopen_after {
+            // A clock set backwards counts as no time passed.
+            if pending.opened_at.elapsed().unwrap_or_default() >= pending.reopen_after {
                 tracing::info!(prompt_url = %pending.prompt_url, "reopening pending Agentdesktop sign-in page");
                 oidc::open_in_browser(pending.prompt_url.as_str());
-                pending.opened_at = Instant::now();
+                pending.opened_at = SystemTime::now();
                 pending.reopen_after = pending
                     .reopen_after
                     .saturating_mul(2)
@@ -335,7 +339,7 @@ fn join_browser_login(
         prompt_url: prompt_url.clone(),
         result: result.clone(),
         interactive: interactive.clone(),
-        opened_at: Instant::now(),
+        opened_at: SystemTime::now(),
         reopen_after: BROWSER_REOPEN_INITIAL,
         task: task.abort_handle(),
     });
@@ -347,20 +351,25 @@ fn join_browser_login(
 async fn browser_login(request: &BrowserLoginRequest) -> anyhow::Result<StoredTokens> {
     let login = &request.login;
     let metadata = discover(&request.issuer, request.allow_insecure).await?;
-    let state = oidc::random_secret();
-    let (verifier, challenge) = oidc::pkce();
-    let authorization_url = authorization_url(
-        metadata.authorization_endpoint,
-        &request.client_id,
+    let build: oidc::AuthorizationUrlBuilder = {
+        let endpoint = metadata.authorization_endpoint.clone();
+        let client_id = request.client_id.clone();
+        let redirect_uri = request.redirect_uri.clone();
+        let scopes = request.scopes.clone();
+        Arc::new(move |state: &str, challenge: &str| {
+            authorization_url(
+                endpoint.clone(),
+                &client_id,
+                &redirect_uri,
+                &scopes,
+                state,
+                challenge,
+            )
+        })
+    };
+    let authorization = oidc::wait_for_authorization_code_until_completed(
+        build,
         &request.redirect_uri,
-        &request.scopes,
-        &state,
-        &challenge,
-    );
-    let authorization_code = oidc::wait_for_authorization_code_until_completed(
-        authorization_url.as_str(),
-        &request.redirect_uri,
-        state,
         login.callback_listen,
         oidc::AuthorizationPage::Identity {
             subscription_available: login.subscription_available,
@@ -369,14 +378,24 @@ async fn browser_login(request: &BrowserLoginRequest) -> anyhow::Result<StoredTo
     )
     .await?
     .context("required identity authorization was skipped")?;
+    let verifier = authorization
+        .verifier
+        .context("browser sign-in returned no PKCE verifier")?;
     let tokens = oidc::exchange_authorization_code(
         metadata.token_endpoint.as_str(),
         &request.client_id,
         request.redirect_uri.as_str(),
-        &authorization_code,
+        &authorization.code,
         &verifier,
     )
     .await?;
+    if tokens.refresh_token.is_none() {
+        tracing::warn!(
+            issuer = %request.issuer,
+            "identity provider returned no refresh token; the next sign-in opens the browser again when the access token expires (enable the refresh token grant for this client)"
+        );
+    }
+    tracing::info!(issuer = %request.issuer, expires_in = tokens.expires_in, "LLM gateway browser sign-in completed");
     let stored = StoredTokens {
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token,
@@ -900,6 +919,20 @@ mod tests {
             }
             assert_eq!(opened(), 1);
 
+            // After a long sleep the wall clock has moved on even though the
+            // monotonic clock has not: the next request reopens the page once,
+            // without starting a second sign-in.
+            {
+                let mut slot = super::BROWSER_LOGIN.lock().unwrap();
+                let pending = slot.as_mut().unwrap();
+                pending.opened_at = std::time::SystemTime::now() - super::BROWSER_REOPEN_INITIAL;
+            }
+            for _ in 0..2 {
+                let error = request().await.err().expect("no one signed in");
+                assert!(error.is::<super::BrowserSignInPending>(), "{error:#}");
+            }
+            assert_eq!(opened(), 2);
+
             // The user returns to the same tab and signs in.
             let late = tokio::spawn(request());
             let client = reqwest::Client::builder()
@@ -928,7 +961,7 @@ mod tests {
             let stored = request().await.unwrap();
             assert_eq!(stored.credential.credential, "signed-in-token");
             assert!(!stored.interactive);
-            assert_eq!(opened(), 1);
+            assert_eq!(opened(), 2);
 
             let store = crate::secret_store::SecretStore::new(state_dir.path()).unwrap();
             store
