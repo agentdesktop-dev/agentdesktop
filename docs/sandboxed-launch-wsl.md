@@ -8,6 +8,12 @@ credential.
 
 ## How it works
 
+![A sandboxed launch in a WSL distro: the Windows daemon, the launch pipe, the helper and the box in the distro](sandboxed-launch-wsl.svg)
+
+The red marks name the enforcement points listed in
+[sandboxed-launch-overview.md](sandboxed-launch-overview.md). The same in
+text:
+
 ```
 WSL distro (your shell)                      Windows
 -----------------------------------------    ----------------------------------------

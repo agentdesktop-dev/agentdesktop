@@ -10,6 +10,9 @@ On Linux the container is the **bubblewrap backend of Microsoft's MXC
 executor** (`lxc-exec`). This page covers what a Linux host needs and where
 the Linux box differs from the Windows one.
 
+The design in pictures, with the list of what is enforced where, is in
+[sandboxed-launch-overview.md](sandboxed-launch-overview.md).
+
 ## Host requirements
 
 - An x86-64 or AArch64 Linux host with unprivileged user namespaces.
