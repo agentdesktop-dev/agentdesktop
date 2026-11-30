@@ -23,8 +23,6 @@ install.
   did not touch the code behind the check, or the cell would name them.
 - **n/a**: does not apply to the system; the cell says why where it is not
   obvious.
-- **not in these runs**: the behaviour has unit tests, but no run on a real
-  box of this system is recorded here.
 - Text after the commit is a restriction or a measured value.
 
 ## Launch and box boundary
@@ -72,13 +70,13 @@ install.
 |---|---|---|---|
 | Clone over HTTPS through the relay; a repository outside the allowed prefix is refused | pass (`5427295f`) | pass (`5427295f`) | pass (`5427295f`) |
 | Clone and push over ssh through the agent broker | pass (`5427295f`) | pass (`5427295f`, clone) | pass (`5427295f`), with a key in the Windows OpenSSH agent and with a key in the distro's agent |
-| A host outside `git.ssh.hosts` is refused | not in these runs | pass (`a98515f9`) | pass (`5427295f`) |
-| Keys outside `git.ssh.keys` are not listed and cannot sign | not in these runs | pass (`a6664210`): the box lists exactly the configured key | pass (mirrored `139ed831`, NAT `1c5f882c`) |
-| Add, remove, lock and extension requests to the agent are refused | not in these runs | pass (`a6664210`) for the session-bind extension | pass (mirrored `139ed831`, NAT `1c5f882c`) |
+| A host outside `git.ssh.hosts` is refused with a message that names the setting; a second configured host works | pass (`1f5fcaf7`, one machine) | pass (`a98515f9`) | pass (`5427295f`) |
+| Keys outside `git.ssh.keys` are not listed and cannot sign; `['*']` offers all keys, an empty list none | pass (`1f5fcaf7`, one machine) | pass (`1f5fcaf7`) | pass (mirrored `139ed831`, NAT `1c5f882c`) |
+| Add, remove, lock, unlock and extension requests to the agent are refused and logged with their name; the agent's keys are unchanged | pass (`1f5fcaf7`, one machine) | pass (`1f5fcaf7`) | pass (mirrored `139ed831`, NAT `1c5f882c`) |
 | A port other than 22 is refused with a message that names the rule | pass (`5427295f`) | pass under `gateway` (`5427295f`); under `deny` ssh reports its own "Connection refused" (documented limit) | pass (`5427295f`) |
 | Agent requests are limited per launch (10 signs a second, burst 20; 20 other requests a second, burst 40) | pass (`5427295f`) | pass (`5427295f`) | pass (`5427295f`); with a distro key mirrored only |
-| Session revoke during a clone over ssh ends the transfer | not in these runs | not in these runs | pass (`5427295f`): ssh gone after 239 to 343 ms |
-| `known_hosts`: seeded entries first, a wrong host key refused, a first contact written to the launch's file only | not in these runs | not in these runs | pass (mirrored `139ed831`, NAT `1c5f882c`) |
+| Session revoke during a clone over ssh cuts the transfer; the agent and the ssh legs are closed afterwards | pass (`1f5fcaf7`, one machine): ssh gone after 32 to 53 ms. The launch keeps running without access | pass (`1f5fcaf7`): ssh gone after 109 ms. The launch keeps running; its model requests get `403 pairing_invalid` | pass (`5427295f`): ssh gone after 239 to 343 ms. The launch ends |
+| `known_hosts`: the user's entries for configured hosts are seeded, a wrong host key is refused, a first contact is written to the launch's file only | pass (`1f5fcaf7`, one machine) | pass (`1f5fcaf7`) | pass (mirrored `139ed831`, NAT `1c5f882c`) |
 
 ## Outbound requests through a gateway (`egress: gateway`)
 
