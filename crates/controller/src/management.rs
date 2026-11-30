@@ -90,8 +90,8 @@ impl State {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_audit(mut self, audit: AuditLog) -> Self {
+    /// Replaces the default stdout-streaming audit log.
+    pub fn with_audit(mut self, audit: AuditLog) -> Self {
         self.audit = audit;
         self
     }

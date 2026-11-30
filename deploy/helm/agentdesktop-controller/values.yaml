@@ -22,6 +22,10 @@ allowInsecureDev: false
 # Optional short-lived JWT issuer for authenticated LLM gateways.
 gatewayJwt: {}
 
+# Audit log settings. audit.stream is stdout (the default, for a log shipper
+# to forward to a SIEM) or none; see schema/controller-config.md.
+audit: {}
+
 # Each listener's limits, such as maxConnections or connectionsPerAddress, are
 # passed to the controller configuration. Unset fields keep the controller
 # defaults; see schema/controller-config.md.

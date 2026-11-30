@@ -27,6 +27,7 @@ use std::{
     time::Duration,
 };
 
+use agentdesktop_core::config::ControllerAuditStream;
 use anyhow::Context as _;
 use axum::http::{HeaderMap, Method, header};
 use serde::Serialize;
@@ -511,7 +512,8 @@ static STDOUT: std::sync::LazyLock<Arc<Stream>> = std::sync::LazyLock::new(|| {
 #[derive(Clone)]
 pub struct AuditLog {
     database: Database,
-    stream: Arc<Stream>,
+    /// `None` when `audit.stream` is `none`: records are only stored.
+    stream: Option<Arc<Stream>>,
 }
 
 /// Why [`AuditLog::mutate`] made no change.
@@ -524,11 +526,17 @@ pub enum ChangeError {
 }
 
 impl AuditLog {
+    /// Writes to the process's stdout stream.
     pub fn new(database: Database) -> Self {
-        Self {
-            database,
-            stream: Arc::clone(&STDOUT),
-        }
+        Self::with_stream(database, ControllerAuditStream::Stdout)
+    }
+
+    pub fn with_stream(database: Database, stream: ControllerAuditStream) -> Self {
+        let stream = match stream {
+            ControllerAuditStream::Stdout => Some(Arc::clone(&STDOUT)),
+            ControllerAuditStream::None => None,
+        };
+        Self { database, stream }
     }
 
     #[cfg(test)]
@@ -544,7 +552,13 @@ impl AuditLog {
             STREAM_QUEUE,
             STREAM_TIMEOUT,
         );
-        (Self { database, stream }, lines)
+        (
+            Self {
+                database,
+                stream: Some(stream),
+            },
+            lines,
+        )
     }
 
     #[cfg(test)]
@@ -559,20 +573,29 @@ impl AuditLog {
             STREAM_QUEUE,
             STREAM_TIMEOUT,
         );
-        Self { database, stream }
+        Self {
+            database,
+            stream: Some(stream),
+        }
     }
 
     pub fn database(&self) -> &Database {
         &self.database
     }
 
-    /// Persists the event, then streams it. If it cannot be stored, it is still
-    /// streamed, without a `seq`. An error means the event may not have reached
+    /// A slot for one audit operation. Without a stream nothing is limited, so
+    /// audit work can never refuse a request.
+    fn admit(&self) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        self.stream.as_deref().map(Stream::admit).transpose()
+    }
+
+    /// Persists the event, then streams it (when there is a stream). If it cannot
+    /// be stored, it is still streamed, without a `seq`. An error means the event may not have reached
     /// both sinks; callers about to act must not proceed. The work runs in its own
     /// task, so a cancelled caller cannot leave a stored event unstreamed. It is
     /// refused when too much audit work is already in flight.
     pub async fn record(&self, event: AuditEvent) -> anyhow::Result<i64> {
-        let admitted = self.stream.admit()?;
+        let admitted = self.admit()?;
         let log = self.clone();
         // Spawned so a cancelled caller cannot stop it between the insert and the stream.
         tokio::spawn(async move {
@@ -594,12 +617,15 @@ impl AuditLog {
             .await
         }
         .await;
+        let Some(stream) = &self.stream else {
+            return stored;
+        };
         match stored {
             Ok(seq) => {
-                self.stream.write(prepared.line(Some(seq))).await?;
+                stream.write(prepared.line(Some(seq))).await?;
                 Ok(seq)
             }
-            Err(error) => Err(match self.stream.write(prepared.line(None)).await {
+            Err(error) => Err(match stream.write(prepared.line(None)).await {
                 Ok(()) => error.context("admin audit event was streamed but not stored"),
                 Err(stream) => error.context(format!(
                     "admin audit event was neither stored nor streamed ({stream:#})"
@@ -617,13 +643,14 @@ impl AuditLog {
     /// table's record of the change, and the SIEM gets a line before the change
     /// runs. If that line cannot be written, nothing runs (fail closed), and a
     /// `failed` completion with reason `audit_unavailable` is recorded wherever it
-    /// still can be, so the refusal shows on the Audit page.
+    /// still can be, so the refusal shows on the Audit page. Without a stream the
+    /// attempt is not written anywhere and cannot refuse the change.
     ///
     /// Everything runs in its own task, so once called it finishes even if the
     /// caller is cancelled (for example by a request timeout); an attempt is
     /// never left without its completion. It is refused, before anything is
-    /// written, when too much audit work is already in flight. `change` receives the open transaction
-    /// and hands it back with its result and the outcome to record. If it fails
+    /// written, when too much audit work is already in flight on the stream.
+    /// `change` receives the open transaction and hands it back with its result and the outcome to record. If it fails
     /// or the transaction cannot commit, nothing it did is kept, and the
     /// completion is recorded as `failed` on its own (best effort).
     pub async fn mutate<T, F, Fut>(&self, attempt: AuditEvent, change: F) -> Result<T, ChangeError>
@@ -633,30 +660,34 @@ impl AuditLog {
             + Send,
         T: Send + 'static,
     {
-        let admitted = self.stream.admit().map_err(ChangeError::AuditUnavailable)?;
+        let admitted = self.admit().map_err(ChangeError::AuditUnavailable)?;
         let log = self.clone();
         // Spawned so a cancelled caller cannot stop it between the attempt, change, commit and stream.
         tokio::spawn(async move {
             let _admitted = admitted;
-            let streamed = match Prepared::new(&attempt) {
-                Ok(prepared) => log.stream.write(prepared.line(None)).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = streamed {
-                let refused = attempt
-                    .completed(Outcome::Failed)
-                    .reason("audit_unavailable");
-                if let Err(error) = log.record(refused).await {
-                    tracing::error!(
-                        error = format!("{error:#}"),
-                        "failed to record an admin action refused for lack of audit"
-                    );
+            if let Some(stream) = &log.stream {
+                let streamed = match Prepared::new(&attempt) {
+                    Ok(prepared) => stream.write(prepared.line(None)).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = streamed {
+                    let refused = attempt
+                        .completed(Outcome::Failed)
+                        .reason("audit_unavailable");
+                    if let Err(error) = log.record(refused).await {
+                        tracing::error!(
+                            error = format!("{error:#}"),
+                            "failed to record an admin action refused for lack of audit"
+                        );
+                    }
+                    return Err(ChangeError::AuditUnavailable(error));
                 }
-                return Err(ChangeError::AuditUnavailable(error));
             }
             match log.commit_with_completion(&attempt, change).await {
                 Ok((value, line)) => {
-                    if let Err(error) = log.stream.write(line).await {
+                    if let Some(stream) = &log.stream
+                        && let Err(error) = stream.write(line).await
+                    {
                         tracing::error!(
                             error = format!("{error:#}"),
                             "failed to stream a committed admin audit completion"
@@ -794,6 +825,7 @@ mod tests {
         Actor, AuditEvent, AuditLog, ChangeError, EventKind, IN_FLIGHT, Numbering, Outcome, Stream,
     };
     use crate::database::Database;
+    use agentdesktop_core::config::ControllerAuditStream;
 
     #[test]
     fn a_line_that_fails_to_write_leaves_a_gap_in_its_stream() {
@@ -854,20 +886,49 @@ mod tests {
         assert_eq!(numbers, [1, 2]);
     }
 
-    #[tokio::test]
-    async fn audit_work_beyond_the_in_flight_limit_is_refused_before_it_starts() {
+    async fn database(name: &str) -> (Database, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
-            "agentdesktop-audit-admission-{}-{}.db",
+            "agentdesktop-audit-{name}-{}-{}.db",
             std::process::id(),
             rand::random::<u64>()
         ));
         let database = Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
             .await
             .unwrap();
+        (database, path)
+    }
+
+    #[tokio::test]
+    async fn without_a_stream_records_are_only_stored() {
+        let (database, path) = database("unstreamed").await;
+        let audit = AuditLog::with_stream(database.clone(), ControllerAuditStream::None);
+        let attempt = AuditEvent::new(
+            EventKind::ActionAttempted,
+            Actor::device("device-1"),
+            Outcome::Authorized,
+        );
+        audit
+            .mutate(attempt.clone(), |transaction| async {
+                Ok((transaction, (), Outcome::Succeeded))
+            })
+            .await
+            .unwrap();
+        audit
+            .record(attempt.completed(Outcome::Failed))
+            .await
+            .unwrap();
+        // Only the completions: the attempt is written nowhere.
+        let rows = database.list_audit_events(None, 10).await.unwrap();
+        let outcomes: Vec<_> = rows.iter().map(|row| &row.event["outcome"]).collect();
+        assert_eq!(outcomes, ["failed", "succeeded"]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_work_beyond_the_in_flight_limit_is_refused_before_it_starts() {
+        let (database, path) = database("admission").await;
         let (audit, lines) = AuditLog::in_memory(database);
-        let busy: Vec<_> = (0..IN_FLIGHT)
-            .map(|_| audit.stream.admit().unwrap())
-            .collect();
+        let busy: Vec<_> = (0..IN_FLIGHT).map(|_| audit.admit().unwrap()).collect();
         let attempt = AuditEvent::new(
             EventKind::ActionAttempted,
             Actor::device("device-1"),

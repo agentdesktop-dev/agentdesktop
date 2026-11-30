@@ -526,6 +526,9 @@ pub struct ControllerConfig {
     /// Token and cost collection from agentgateway access logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ControllerUsageConfig>,
+    /// Audit log of management actions, permission denials, device enrollment and certificate renewal.
+    #[serde(default)]
+    pub audit: ControllerAuditConfig,
     /// TLS identities used by the device-facing fleet API.
     ///
     /// A string selects a directory containing `controller.pem`,
@@ -895,6 +898,30 @@ pub struct ControllerUsageConfig {
     ///
     /// Relative paths are resolved from the controller configuration directory.
     pub token_file: PathBuf,
+}
+
+/// Audit log settings. Records are always stored in the controller database.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerAuditConfig {
+    /// Where audit records are also written for a SIEM. Defaults to `stdout`.
+    ///
+    /// `stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so the audit log can never refuse a request; a SIEM then gets nothing, and `action.attempted` is not recorded.
+    #[serde(default)]
+    pub stream: ControllerAuditStream,
+}
+
+/// The `audit.stream` output.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerAuditStream {
+    /// One JSON line per record on stdout, for a log shipper to forward. A mutation is refused with `audit_unavailable` when its line cannot be written.
+    #[default]
+    Stdout,
+    /// No stream. The audit log can then never refuse a request; it keeps only what the database stores, so a SIEM gets nothing and `action.attempted` is not recorded.
+    None,
 }
 
 /// TLS configuration for the fleet API and device certificate issuer.
@@ -2254,6 +2281,21 @@ mod tests {
             document["adminListener"] = serde_json::json!({ "listen": listen });
             assert!(parse_controller(&document.to_string()).is_err(), "{listen}");
         }
+    }
+
+    #[test]
+    fn audit_stream_defaults_to_stdout_and_can_be_turned_off() {
+        let mut document = admin_document();
+        let config = parse_controller(&document.to_string()).unwrap();
+        assert_eq!(config.audit.stream, super::ControllerAuditStream::Stdout);
+        // YAML, not JSON: `none` must be the variant, not a null.
+        document.as_object_mut().unwrap().remove("adminListener");
+        let yaml = format!(
+            "{}\naudit:\n  stream: none\n",
+            crate::serdes::yamlviajson::to_string(&document).unwrap()
+        );
+        let config = parse_controller(&yaml).unwrap();
+        assert_eq!(config.audit.stream, super::ControllerAuditStream::None);
     }
 
     #[test]

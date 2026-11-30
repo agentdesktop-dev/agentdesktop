@@ -909,6 +909,10 @@ Records are written to two places:
 A record that cannot be stored in the table is still written to stdout, without
 a `seq`.
 
+Without a SIEM, set `audit.stream: none` in the controller configuration (Helm:
+`audit.stream`). Records are then only stored in the table, `action.attempted`
+is not recorded, and the audit log can never refuse a request.
+
 Each stdout line also carries `stream: { "id": ..., "seq": ... }`. Every
 controller process picks a random stream `id` at startup and numbers its lines
 1, 2, 3, ... in the order it writes them. A number is used up even when its line

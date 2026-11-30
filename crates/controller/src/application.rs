@@ -30,12 +30,9 @@ pub async fn run(
     // Before any TLS configuration is built: the fleet listener uses the
     // process-wide rustls provider.
     crate::install_rustls_provider();
+    let audit = crate::audit::AuditLog::with_stream(database.clone(), config.audit.stream);
     // Fail before any network setup when the access mode has no provider.
-    management::auth(
-        &config.admin_listener.access,
-        &extensions,
-        crate::audit::AuditLog::new(database.clone()),
-    )?;
+    management::auth(&config.admin_listener.access, &extensions, audit.clone())?;
     // Out-of-range fleet limits fail here too, before any network setup.
     let limits = FleetLimits::from_config(&config.fleet_listener.limits)?;
     let tls = config.tls.files();
@@ -109,7 +106,8 @@ pub async fn run(
             gateway_jwt_enabled: gateway_jwt_issuer.is_some(),
             usage_enabled: usage_ingest.is_some(),
         },
-    );
+    )
+    .with_audit(audit.clone());
     let ca_certificate =
         std::fs::read_to_string(&tls.client_ca_certificate).with_context(|| {
             format!(
@@ -130,6 +128,7 @@ pub async fn run(
         Some(device_certificate_issuer),
         &limits,
     )
+    .with_audit(audit)
     .with_enrollment_tokens(enrollment_tokens)
     .with_usage_collection(usage_ingest.is_some());
 
