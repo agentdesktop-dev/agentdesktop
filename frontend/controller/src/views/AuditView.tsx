@@ -55,8 +55,9 @@ export function AuditView({
         <div>
           <h2>Audit log</h2>
           <p>
-            Management changes, denied requests and device enrollments, newest
-            first. The same events are streamed to your SIEM.
+            Management changes, denied requests, device enrollments and
+            certificate renewals, newest first. Unless the controller's audit
+            stream is off, the same events are streamed to your SIEM.
           </p>
         </div>
       </section>

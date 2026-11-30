@@ -907,7 +907,7 @@ pub struct ControllerUsageConfig {
 pub struct ControllerAuditConfig {
     /// Where audit records are also written for a SIEM. Defaults to `stdout`.
     ///
-    /// `stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so the audit log can never refuse a request; a SIEM then gets nothing, and `action.attempted` is not recorded.
+    /// `stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so neither the stream nor its limits can refuse a request (a change still rolls back if its completion cannot be stored); a SIEM then gets nothing, and `action.attempted` is not recorded.
     #[serde(default)]
     pub stream: ControllerAuditStream,
 }
@@ -920,7 +920,7 @@ pub enum ControllerAuditStream {
     /// One JSON line per record on stdout, for a log shipper to forward. A mutation is refused with `audit_unavailable` when its line cannot be written.
     #[default]
     Stdout,
-    /// No stream. The audit log can then never refuse a request; it keeps only what the database stores, so a SIEM gets nothing and `action.attempted` is not recorded.
+    /// No stream. Only the database keeps records, so a SIEM gets nothing and `action.attempted` is not recorded.
     None,
 }
 

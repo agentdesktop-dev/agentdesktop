@@ -727,6 +727,23 @@ const operator = {
 export const auditEvents: AuditEvent[] = [
   {
     schema: "agentdesktop.audit.v1",
+    id: "e6",
+    seq: 6,
+    time: new Date((now - 10) * 1000).toISOString(),
+    event: "action.completed",
+    actor: { kind: "device", issuer: "device-ca", subject: linuxDevice.id },
+    action: "devices.renew_certificate",
+    target: { class: "devices", id: linuxDevice.id },
+    outcome: "succeeded",
+    request: {
+      id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+      method: "POST",
+      path: "/agentdesktop.fleet.v1.FleetAgent/RenewDeviceCertificate",
+      peer: "198.51.100.7:40122",
+    },
+  },
+  {
+    schema: "agentdesktop.audit.v1",
     id: "e5",
     seq: 5,
     time: new Date((now - 30) * 1000).toISOString(),
@@ -735,7 +752,6 @@ export const auditEvents: AuditEvent[] = [
       kind: "human",
       issuer: "https://login.example.com",
       subject: "00u1developer",
-      claims_verified_at: now - 30,
       email: "developer@example.com",
     },
     action: "devices.enroll",
@@ -744,7 +760,7 @@ export const auditEvents: AuditEvent[] = [
     request: {
       id: "2f6c1d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f",
       method: "POST",
-      path: "/agentdesktop.fleet.v1.FleetAgent/CompleteEnrollment",
+      path: "/agentdesktop.fleet.v1.FleetAgent/EnrollDevice",
       peer: "203.0.113.24:50412",
     },
   },
@@ -781,7 +797,6 @@ export const auditEvents: AuditEvent[] = [
     action: "devices.delete",
     target: { class: "devices", id: linuxDevice.id },
     outcome: "succeeded",
-    status: 204,
     request: auditRequest,
   },
   {

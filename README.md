@@ -915,8 +915,10 @@ A record that cannot be stored in the table is still written to stdout, without
 a `seq`.
 
 Without a SIEM, set `audit.stream: none` in the controller configuration (Helm:
-`audit.stream`). Records are then only stored in the table, `action.attempted`
-is not recorded, and the audit log can never refuse a request.
+`audit.stream`). Records are then only stored in the table and
+`action.attempted` is not recorded. Neither the stream nor its limits can then
+refuse a request; a change still rolls back if its completion cannot be stored
+in the table.
 
 Each stdout line also carries `stream: { "id": ..., "seq": ... }`. Every
 controller process picks a random stream `id` at startup and numbers its lines

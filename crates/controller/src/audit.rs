@@ -587,7 +587,7 @@ impl AuditLog {
     }
 
     /// A slot for one audit operation. Without a stream nothing is limited, so
-    /// audit work can never refuse a request.
+    /// the limit can never refuse a request.
     fn admit(&self) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
         self.stream.as_deref().map(Stream::admit).transpose()
     }

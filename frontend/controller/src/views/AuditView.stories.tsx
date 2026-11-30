@@ -30,6 +30,7 @@ export const Populated: Story = {
     await expect(canvas.getByText("sam.okafor@example.com")).toBeVisible();
     await expect(canvas.getByText("Signed in")).toBeVisible();
     await expect(canvas.getByText("devices.enroll")).toBeVisible();
+    await expect(canvas.getByText("devices.renew_certificate")).toBeVisible();
   },
 };
 
@@ -38,11 +39,13 @@ export const ShowsTheFullRecord: Story = {
     await userEvent.click(
       canvas.getByRole("button", { name: "Show details for event 3" }),
     );
-    await expect(canvas.getByText(/"status": 204/)).toBeVisible();
+    await expect(canvas.getByText(/"user_agent": "Mozilla/)).toBeVisible();
     await userEvent.click(
       canvas.getByRole("button", { name: "Hide details for event 3" }),
     );
-    await expect(canvas.queryByText(/"status": 204/)).not.toBeInTheDocument();
+    await expect(
+      canvas.queryByText(/"user_agent": "Mozilla/),
+    ).not.toBeInTheDocument();
   },
 };
 
