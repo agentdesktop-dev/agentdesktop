@@ -68,6 +68,9 @@ export function DeviceView({
   const enrolledBy: Array<[string, string]> = device.enrolled_by_name
     ? [["Enrolled by", device.enrolled_by_name]]
     : [];
+  // A rejected configuration was not applied: the programs are those of the
+  // configuration still in effect.
+  const rejected = device.config_state === 3;
   return (
     <div className="stack">
       <Link href="/devices" className="back-link">
@@ -133,7 +136,11 @@ export function DeviceView({
         <section className="card table-card">
           <CardHeader
             title="Managed programs"
-            description="Outcome of the latest apply, per program"
+            description={
+              rejected
+                ? `Revision ${device.config_revision} was not applied. Outcome of the configuration still in effect, per program`
+                : "Outcome of the latest apply, per program"
+            }
           />
           {!device.programs_reported ? (
             <p className="empty-state compact">
@@ -253,12 +260,7 @@ export function DeviceView({
           title="Enrollment identity"
           description="Identity captured when this device joined the fleet"
         />
-        <DefinitionList
-          entries={[
-            ["Issuer", device.enrolled_by_issuer || "Enrollment token"],
-            ["Subject", device.enrolled_by_subject || "Device credential"],
-          ]}
-        />
+        <DefinitionList entries={enrollmentIdentity(device)} />
       </section>
       {canDelete && (
         <section className="danger-zone">
@@ -409,6 +411,30 @@ function DeleteDeviceDialog({
       </div>
     </dialog>
   );
+}
+
+function enrollmentIdentity(device: DeviceDetail): Array<[string, string]> {
+  const user: Array<[string, string]> = device.enrolled_by_subject
+    ? [
+        ["Issuer", device.enrolled_by_issuer],
+        ["Subject", device.enrolled_by_subject],
+      ]
+    : [];
+  if (device.enrollment_token_id) {
+    return [
+      ["Method", "Enrollment token"],
+      ["Token issuer", device.enrollment_token_issuer ?? "Unknown"],
+      ["Token ID", device.enrollment_token_id],
+      ...user,
+    ];
+  }
+  if (device.enrolled_by_issuer && device.enrolled_by_subject) {
+    return [["Method", "User sign-in"], ...user];
+  }
+  return [
+    ["Issuer", device.enrolled_by_issuer || "Enrollment token"],
+    ["Subject", device.enrolled_by_subject || "Device credential"],
+  ];
 }
 
 function friendlyEvent(kind: string) {
