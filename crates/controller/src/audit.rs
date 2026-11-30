@@ -90,6 +90,9 @@ impl Serialize for EventKind {
 
 const MAX_HEADER_LENGTH: usize = 512;
 const MAX_PATH_LENGTH: usize = 2048;
+/// Longer than any device ID or hostname the controller accepts; the target can
+/// come from a request (e.g. the device ID in a denied delete's path).
+const MAX_TARGET_LENGTH: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -321,16 +324,16 @@ impl AuditEvent {
     pub fn target(mut self, class: impl Into<String>, id: Option<&str>) -> Self {
         self.target = Some(Target {
             class: class.into(),
-            id: id.map(str::to_owned),
+            id: id.map(|id| truncate(id, MAX_TARGET_LENGTH)),
             name: None,
         });
         self
     }
 
     /// Sets the display name of the target set by [`AuditEvent::target`].
-    pub fn target_name(mut self, name: impl Into<String>) -> Self {
+    pub fn target_name(mut self, name: &str) -> Self {
         if let Some(target) = &mut self.target {
-            target.name = Some(name.into());
+            target.name = Some(truncate(name, MAX_TARGET_LENGTH));
         }
         self
     }

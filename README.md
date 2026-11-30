@@ -841,12 +841,16 @@ keys are rejected.
 
 ### Management audit log
 
-The controller records every management mutation and every denied management
-request. Each record has the actor (credential kind, issuer, subject and, when
-the identity provider supplies them, email and name), the action (a permission
-name such as `devices.delete`), the target, the outcome, the time, and the
-request: method, path, peer address, `User-Agent`, and `X-Forwarded-For` as
-received. A mutation produces two records:
+The controller records every management mutation and every permission denial
+for an authenticated caller. Requests refused before a caller is known are not
+recorded: missing or invalid credentials, and requests the router rejects for
+their `Host` or `Origin`. Each record has the actor (credential kind, issuer,
+subject and, when the identity provider supplies them, email and name), the
+action (a permission name such as `devices.delete`), the target, the outcome,
+the time, and the request: method, path, peer address, `User-Agent`, and
+`X-Forwarded-For` as received. Values that can come from the request are cut to
+a fixed length: target IDs and names to 256 characters, the path to 2048 and
+headers to 512. A mutation produces two records:
 
 - `action.attempted` is written to stdout before the handler acts. If it cannot
   be written, the request fails with `503 audit_unavailable` and nothing
@@ -904,7 +908,8 @@ Records are written to two places:
 - **The `admin_audit_events` table**, shown on the controller's Audit page
   (`GET /api/v1/audit?before=<seq>&limit=<n>`, permission `audit.read`). The
   table is append-only: triggers reject `UPDATE` and `DELETE` (and `TRUNCATE` on
-  PostgreSQL), and the controller never prunes it.
+  PostgreSQL, and on SQLite an insert that would replace a row), and the
+  controller never prunes it.
 
 A record that cannot be stored in the table is still written to stdout, without
 a `seq`.
@@ -919,7 +924,9 @@ controller process picks a random stream `id` at startup and numbers its lines
 fails to write, so a gap within one stream means a line was lost on the way to
 the SIEM; alert on such gaps in the SIEM. A restart starts a new stream at 1.
 The record's own `seq` orders the Audit page and may have gaps, so it says
-nothing about missing events.
+nothing about missing events. On PostgreSQL, an event whose transaction commits
+after a later one may be missed while paging back through the Audit page;
+reloading the page shows it.
 
 Someone with database access can drop the triggers and edit the table, so treat
 the SIEM as the record of truth. On PostgreSQL, also revoke `UPDATE`, `DELETE`

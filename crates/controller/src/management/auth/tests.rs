@@ -1096,6 +1096,19 @@ async fn denials_are_audited_and_the_action_does_not_run() {
     assert_eq!(delete["target"]["id"], "device-1");
     assert_eq!(read["action"], "audit.read");
     assert_eq!(read["target"], json!({ "class": "audit", "id": null }));
+
+    // A target taken from the request is cut to a bounded length.
+    let long = "d".repeat(20_000);
+    let response = request(
+        audited_router(database.clone(), AuditLog::in_memory(database.clone()).0),
+        &format!("/api/v1/devices/{long}"),
+        Method::DELETE,
+        bearer("viewer"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let stored = database.list_audit_events(None, 1).await.unwrap();
+    assert_eq!(stored[0].event["target"]["id"], long[..256]);
     std::fs::remove_file(path).unwrap();
 }
 

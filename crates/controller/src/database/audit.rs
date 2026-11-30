@@ -64,6 +64,12 @@ impl Database {
     }
 
     /// Newest events first, strictly older than `before` when given.
+    ///
+    /// On PostgreSQL, `seq` is assigned at insert, not at commit, so a
+    /// transaction can commit an event below `seq`s that are already visible. A
+    /// traversal whose `before` has moved past that `seq` skips the event; it
+    /// shows up when the listing is read again from the start. SQLite has one
+    /// writer at a time, so it does not happen there.
     pub async fn list_audit_events(
         &self,
         before: Option<i64>,
@@ -193,7 +199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rows_cannot_be_updated_or_deleted() {
+    async fn rows_cannot_be_updated_deleted_or_replaced() {
         let (database, path) = database().await;
         Database::append_audit_event(
             &mut database.pool().acquire().await.unwrap(),
@@ -205,6 +211,13 @@ mod tests {
         for statement in [
             "UPDATE admin_audit_events SET outcome = 'denied'",
             "DELETE FROM admin_audit_events",
+            // Replacing by `seq`, then by `id`.
+            "INSERT OR REPLACE INTO admin_audit_events
+                (seq, id, time_ms, event, actor_subject, outcome, event_json)
+             VALUES (1, 'other', 1, 'action.completed', 'mallory', 'succeeded', '{\"n\":2}')",
+            "INSERT OR REPLACE INTO admin_audit_events
+                (id, time_ms, event, actor_subject, outcome, event_json)
+             VALUES ('a', 1, 'action.completed', 'mallory', 'succeeded', '{\"n\":2}')",
         ] {
             let error = sqlx::query(statement)
                 .execute(database.pool())
