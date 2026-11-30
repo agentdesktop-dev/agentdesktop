@@ -1166,23 +1166,23 @@ mod tests {
         };
 
         let (database, path) = test_database("enrollment-token").await;
-        database
-            .finish_enrollment(
-                &CompletedEnrollment {
-                    hostname: "kiosk".to_owned(),
-                    credential: EnrollmentCredential::Token(EnrollmentToken {
-                        issuer: "jamf".to_owned(),
-                        id: "batch-1".to_owned(),
-                    }),
-                },
-                &agentdesktop_proto::fleet::EnrollResponse {
-                    device_id: "token-device".to_owned(),
-                    client_certificate_pem: b"certificate".to_vec(),
-                    client_certificate_expires_at_unix_seconds: 1,
-                },
-            )
-            .await
-            .expect("enroll a device with a token");
+        Database::finish_enrollment(
+            &mut database.pool().acquire().await.unwrap(),
+            &CompletedEnrollment {
+                hostname: "kiosk".to_owned(),
+                credential: EnrollmentCredential::Token(EnrollmentToken {
+                    issuer: "jamf".to_owned(),
+                    id: "batch-1".to_owned(),
+                }),
+            },
+            &agentdesktop_proto::fleet::EnrollResponse {
+                device_id: "token-device".to_owned(),
+                client_certificate_pem: b"certificate".to_vec(),
+                client_certificate_expires_at_unix_seconds: 1,
+            },
+        )
+        .await
+        .expect("enroll a device with a token");
 
         let devices = database.list_devices().await.expect("list devices");
         let token_device = devices
