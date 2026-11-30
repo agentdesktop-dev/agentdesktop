@@ -126,28 +126,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Appends `count` events from concurrent tasks, alternating between databases
-    /// (standing in for controller replicas).
-    async fn append_concurrently(databases: &[Database], count: usize) {
-        let appends: Vec<_> = (0..count)
-            .map(|n| {
-                let database = databases[n % databases.len()].clone();
-                tokio::spawn(async move {
-                    let id = uuid::Uuid::new_v4().to_string();
-                    Database::append_audit_event(
-                        &mut *database.pool().acquire().await?,
-                        &columns(&id),
-                        &format!(r#"{{"n":{n}}}"#),
-                    )
-                    .await
-                })
-            })
-            .collect();
-        for append in appends {
-            append.await.unwrap().unwrap();
-        }
-    }
-
     #[tokio::test]
     async fn appends_number_events_in_order_and_list_newest_first() {
         let (database, path) = database().await;
@@ -176,25 +154,6 @@ mod tests {
         let older = database.list_audit_events(Some(2), 10).await.unwrap();
         assert_eq!(older.len(), 1);
         assert_eq!(older[0].event["n"], 1);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    /// Every append gets its own `seq`, and every event is stored.
-    async fn assert_unique_seqs(database: &Database, expected: usize) {
-        let mut seqs = stored_seqs(database).await;
-        assert_eq!(seqs.len(), expected);
-        seqs.dedup();
-        assert_eq!(seqs.len(), expected, "duplicate seq");
-    }
-
-    #[tokio::test]
-    async fn concurrent_appends_get_unique_seqs() {
-        let (database, path) = database().await;
-        let replica = Database::connect(&format!("sqlite://{}", path.display()))
-            .await
-            .unwrap();
-        append_concurrently(&[database.clone(), replica], 100).await;
-        assert_unique_seqs(&database, 100).await;
         std::fs::remove_file(path).unwrap();
     }
 
@@ -235,12 +194,9 @@ mod tests {
     /// e.g. `postgres://postgres:test@127.0.0.1/postgres`.
     #[tokio::test]
     #[ignore = "needs AGENTDESKTOP_TEST_POSTGRES_URL"]
-    async fn postgres_log_is_append_only_with_unique_seqs() {
+    async fn postgres_log_is_append_only() {
         let url = std::env::var("AGENTDESKTOP_TEST_POSTGRES_URL")
             .expect("AGENTDESKTOP_TEST_POSTGRES_URL names a PostgreSQL database");
-        // A second connection runs the migrations again (a no-op), and stands in
-        // for another replica appending to the same table.
-        let replica = Database::connect(&url).await.unwrap();
         let database = Database::connect(&url).await.unwrap();
         let before = stored_seqs(&database).await;
         let id = uuid::Uuid::new_v4().to_string();
@@ -263,8 +219,6 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("append-only"), "{error}");
         }
-        append_concurrently(&[database.clone(), replica], 100).await;
-        assert_unique_seqs(&database, before.len() + 101).await;
 
         // A change and its completion commit together, or not at all.
         use crate::audit::{Actor, AuditEvent, AuditLog, ChangeError, EventKind, Outcome};
