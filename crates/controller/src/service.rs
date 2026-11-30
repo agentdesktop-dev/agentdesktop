@@ -161,11 +161,10 @@ impl FleetAgent for FleetAgentService {
                     Err(rejected) => {
                         // An unavailable identity provider rejected nothing; the
                         // agent retries with the same sign-in.
-                        if let Some(verified) = &rejected.verified
+                        if let Some((verified, reason)) = &rejected.verified
                             && !identity_provider_unavailable(&rejected.error)
                         {
-                            self.record_enrollment_denied(verified, rejected.reason, &info)
-                                .await;
+                            self.record_enrollment_denied(verified, reason, &info).await;
                         }
                         return Err(invalid_enrollment(rejected.error));
                     }
@@ -623,16 +622,7 @@ impl FleetAgentService {
                 Ok((transaction, stored, Outcome::Succeeded))
             })
             .await
-            .map_err(|error| match error {
-                ChangeError::AuditUnavailable(error) => {
-                    error!(
-                        error = format!("{error:#}"),
-                        %device_id, "refusing device enrollment that could not be audited"
-                    );
-                    audit_unavailable()
-                }
-                ChangeError::Failed(error) => internal(error),
-            })?;
+            .map_err(|error| audited_change_status(error, "device enrollment", &device_id))?;
         match &completed.credential {
             EnrollmentCredential::User(user) => info!(
                 %device_id,
@@ -657,17 +647,17 @@ impl FleetAgentService {
     /// enrollment is refused either way.
     async fn record_enrollment_denied(
         &self,
-        attempt: &CompletedEnrollment,
+        enrollment: &CompletedEnrollment,
         reason: &'static str,
         info: &RequestInfo,
     ) {
         let denied = AuditEvent::new(
             EventKind::DeviceEnrollmentDenied,
-            enrollment_actor(attempt),
+            enrollment_actor(enrollment),
             Outcome::Denied,
         )
         .target(DEVICES, None)
-        .target_name(&attempt.hostname)
+        .target_name(&enrollment.hostname)
         .reason(reason)
         .request(info.clone());
         if let Err(error) = self.audit.record(denied).await {
@@ -711,16 +701,7 @@ impl FleetAgentService {
                 Ok((transaction, response, Outcome::Succeeded))
             })
             .await
-            .map_err(|error| match error {
-                ChangeError::AuditUnavailable(error) => {
-                    error!(
-                        error = format!("{error:#}"),
-                        device_id, "refusing certificate renewal that could not be audited"
-                    );
-                    audit_unavailable()
-                }
-                ChangeError::Failed(error) => internal(error),
-            })?;
+            .map_err(|error| audited_change_status(error, "certificate renewal", device_id))?;
         info!(device_id, "renewed device certificate");
         Ok(response)
     }
@@ -746,8 +727,18 @@ fn grpc_request_info<T>(request: &Request<T>, path: &'static str) -> RequestInfo
     )
 }
 
-fn audit_unavailable() -> Status {
-    Status::unavailable("audit_unavailable")
+/// The gRPC status of an audited change that made no change.
+fn audited_change_status(error: ChangeError, change: &str, device_id: &str) -> Status {
+    match error {
+        ChangeError::AuditUnavailable(error) => {
+            error!(
+                error = format!("{error:#}"),
+                device_id, "refusing {change} that could not be audited"
+            );
+            Status::unavailable("audit_unavailable")
+        }
+        ChangeError::Failed(error) => internal(error),
+    }
 }
 
 fn enrollment_device_id(issuer: &str, subject: &str, csr_der: &[u8]) -> String {

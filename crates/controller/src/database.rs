@@ -281,7 +281,7 @@ pub(crate) fn readable_name(idp_claims: &str) -> Option<String> {
 static MIGRATIONS: Migrator = sqlx::migrate!();
 
 /// Database-specific migration files end in `_sqlite` or `_postgres` (e.g.
-/// `0005_admin_audit_sqlite.sql` and `0005_admin_audit_postgres.sql`, with the same
+/// `0007_admin_audit_sqlite.sql` and `0007_admin_audit_postgres.sql`, with the same
 /// version) and run only on that database. All other files run on both.
 fn migrator(url: &str) -> anyhow::Result<Migrator> {
     let backend = if url.starts_with("postgres") {
@@ -910,6 +910,13 @@ fn unix_time_seconds() -> i64 {
 mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
 
+    use agentdesktop_proto::fleet::{
+        ConfigState, ConfigStatus, Discovery, Inventory, LocalModel, McpServer, ModelRuntime,
+        ProgramState, ProgramStatus, Skill, TelemetryEvent, ToolUseEvent, telemetry_event,
+    };
+
+    use super::{Database, readable_name};
+
     #[test]
     fn each_database_runs_shared_and_its_own_migrations_once_per_version() {
         for (url, own, other) in [
@@ -940,13 +947,6 @@ mod tests {
         }
         assert!(super::migrator("mysql://localhost/controller").is_err());
     }
-
-    use agentdesktop_proto::fleet::{
-        ConfigState, ConfigStatus, Discovery, Inventory, LocalModel, McpServer, ModelRuntime,
-        ProgramState, ProgramStatus, Skill, TelemetryEvent, ToolUseEvent, telemetry_event,
-    };
-
-    use super::{Database, readable_name};
 
     #[tokio::test]
     async fn persists_device_inventory_and_telemetry() {

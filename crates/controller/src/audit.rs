@@ -1,8 +1,9 @@
 //! Controller audit log, shared by the management API and the fleet API.
 //!
-//! Each event is written as one JSON line to stdout, where the deployment's log
-//! shipper forwards it to a SIEM, and every event but `action.attempted` is also
-//! appended to the append-only `admin_audit_events` table. Lines are recognised by
+//! Every event but `action.attempted` is appended to the append-only
+//! `admin_audit_events` table. Unless `audit.stream` is `none`, every event is
+//! also written as one JSON line to stdout, where the deployment's log shipper
+//! forwards it to a SIEM. Lines are recognised by
 //! `"schema": "agentdesktop.audit.v1"`. One writer thread writes the lines from a
 //! bounded queue; a write that is not acknowledged in time fails, so a stalled
 //! stdout refuses audited work instead of piling it up.
@@ -14,11 +15,12 @@
 //! and the SIEM. Detecting those gaps is the SIEM's job. A restart starts a new
 //! stream at 1.
 //!
-//! The router records authorization denials and every mutation (an
-//! `action.attempted` event before the handler acts and an `action.completed`
-//! event with its outcome). Compiled-in authentication providers record their own
-//! session events (sign-in, sign-out, reauthentication) with [`AuditLog::record`].
-//! The fleet API records device enrollment and certificate renewal.
+//! Management handlers record permission denials, and every mutation through
+//! `Context::mutate` and [`AuditLog::mutate`]: an `action.attempted` event before
+//! the change and an `action.completed` event with its outcome. Compiled-in
+//! authentication providers record their own session events (sign-in, sign-out,
+//! reauthentication) with [`AuditLog::record`]. The fleet API records device
+//! enrollment and certificate renewal the same way.
 
 use std::{
     io::{self, Write},
@@ -34,58 +36,46 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::database::{Database, audit::AuditColumns};
+use crate::database::Database;
 
-pub const SCHEMA: &str = "agentdesktop.audit.v1";
+const SCHEMA: &str = "agentdesktop.audit.v1";
 
 /// Every kind of audit event. The names are part of the `agentdesktop.audit.v1`
 /// schema that SIEM rules match on, so adding or renaming one changes the schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum EventKind {
     /// A permission check failed. Recorded for reads too: repeated denials are
     /// the signal of probing or of a stolen low-privilege credential.
+    #[serde(rename = "authorization.denied")]
     AuthorizationDenied,
     /// Written before a mutation runs, and the request is refused if it cannot be
-    /// written (fail closed). It is the only trace of a change whose process dies
+    /// written (fail closed). Not written at all when `audit.stream` is `none`. It is the only trace of a change whose process dies
     /// before `action.completed` is written. Only mutations produce it, and those
     /// are rare operator actions, so it adds one line per change. Streamed to the
     /// SIEM only, not stored: the completion commits with the change itself.
+    #[serde(rename = "action.attempted")]
     ActionAttempted,
     /// The mutation's outcome, linked to its attempt by `request.id`. Only an
-    /// `unaudited` completion, recorded by the router, carries the HTTP status.
+    /// `unaudited` completion, recorded by the middleware, carries the HTTP
+    /// status.
+    #[serde(rename = "action.completed")]
     ActionCompleted,
     /// Interactive sign-in. Recorded by providers, not by the controller.
+    #[serde(rename = "auth.login")]
     AuthLogin,
+    #[serde(rename = "auth.logout")]
     AuthLogout,
     /// A fresh interactive sign-in the user makes when a mutation requires recent
     /// authentication (`/auth/login?reauthenticate=true`). Silent session or token
     /// refreshes are not reauthentication and must not be recorded as such.
+    #[serde(rename = "auth.reauthenticate")]
     AuthReauthenticate,
     /// An enrollment was refused after the user's ID token was verified, for
     /// example a nonce or token subject mismatch or an invalid certificate
     /// request. Failures before that name nobody and are not recorded, because
     /// anyone can cause them on the public fleet API.
+    #[serde(rename = "device.enrollment_denied")]
     DeviceEnrollmentDenied,
-}
-
-impl EventKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AuthorizationDenied => "authorization.denied",
-            Self::ActionAttempted => "action.attempted",
-            Self::ActionCompleted => "action.completed",
-            Self::AuthLogin => "auth.login",
-            Self::AuthLogout => "auth.logout",
-            Self::AuthReauthenticate => "auth.reauthenticate",
-            Self::DeviceEnrollmentDenied => "device.enrollment_denied",
-        }
-    }
-}
-
-impl Serialize for EventKind {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
 }
 
 const MAX_HEADER_LENGTH: usize = 512;
@@ -94,7 +84,8 @@ const MAX_PATH_LENGTH: usize = 2048;
 /// come from a request (e.g. the device ID in a denied delete's path).
 const MAX_TARGET_LENGTH: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Permission granted for a mutation that is about to run.
     Authorized,
@@ -102,27 +93,9 @@ pub enum Outcome {
     Succeeded,
     Failed,
     NotFound,
-    /// A mutating request finished without any mutation permission check.
+    /// A mutating management request finished without going through
+    /// `Context::mutate`, so the change it made, if any, was not audited.
     Unaudited,
-}
-
-impl Outcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Authorized => "authorized",
-            Self::Denied => "denied",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::NotFound => "not_found",
-            Self::Unaudited => "unaudited",
-        }
-    }
-}
-
-impl Serialize for Outcome {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
 }
 
 /// Who acted, from verified credential evidence only.
@@ -152,7 +125,8 @@ pub struct Actor {
 }
 
 /// What kind of credential identified an [`Actor`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActorKind {
     /// Unauthenticated loopback access in local management mode.
     Local,
@@ -163,24 +137,6 @@ pub enum ActorKind {
     Device,
     /// An operator-signed enrollment token.
     EnrollmentToken,
-}
-
-impl ActorKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Human => "human",
-            Self::Service => "service",
-            Self::Device => "device",
-            Self::EnrollmentToken => "enrollment_token",
-        }
-    }
-}
-
-impl Serialize for ActorKind {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
 }
 
 impl Actor {
@@ -286,19 +242,23 @@ fn truncate(value: &str, limit: usize) -> String {
 /// - **How**: `request.method` and `request.path`; `request.id` links the
 ///   attempted and completed records of one request.
 /// - **Result and why**: `outcome`, `status` and `reason`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AuditEvent {
     pub event: EventKind,
     pub actor: Actor,
     pub outcome: Outcome,
     /// The operation: for management requests, the permission it required (e.g.
-    /// `devices.delete`); for device enrollment, `devices.enroll`.
+    /// `devices.delete`); for the fleet API, `devices.enroll` or
+    /// `devices.renew_certificate`.
     pub action: Option<String>,
     pub target: Option<Target>,
     /// Stable error code explaining a denial or failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// HTTP response status, for completed actions.
+    /// HTTP response status; only `unaudited` completions carry it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestInfo>,
 }
 
@@ -364,23 +324,15 @@ impl AuditEvent {
     }
 }
 
-/// The hashed form of an event, stored verbatim as `event_json`.
+/// An event as stored in `event_json` and streamed: the event plus the schema,
+/// ID and time it is recorded under.
 #[derive(Serialize)]
 struct StoredEvent<'a> {
     schema: &'static str,
     id: &'a str,
     time: String,
-    event: EventKind,
-    actor: &'a Actor,
-    action: Option<&'a str>,
-    target: Option<&'a Target>,
-    outcome: Outcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    request: Option<&'a RequestInfo>,
+    #[serde(flatten)]
+    event: &'a AuditEvent,
 }
 
 /// Lines waiting for the stream writer beyond this many are refused.
@@ -510,8 +462,9 @@ static STDOUT: std::sync::LazyLock<Arc<Stream>> = std::sync::LazyLock::new(|| {
     )
 });
 
-/// Durable audit sink shared by the router and compiled-in providers. Instances
-/// built from the same database share one `seq` numbering.
+/// Audit sink shared by management handlers, the fleet API and compiled-in
+/// providers. The database assigns each stored event its `seq`; every
+/// `AuditLog` of a process writes to the same numbered stream.
 #[derive(Clone)]
 pub struct AuditLog {
     database: Database,
@@ -542,44 +495,38 @@ impl AuditLog {
         Self { database, stream }
     }
 
+    /// A log whose stream writes to `output` instead of stdout.
+    #[cfg(test)]
+    fn with_output(
+        database: Database,
+        output: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            database,
+            stream: Some(Stream::spawn(output, STREAM_QUEUE, STREAM_TIMEOUT)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn in_memory(database: Database) -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
         let lines = Arc::<std::sync::Mutex<Vec<String>>>::default();
         let captured = Arc::clone(&lines);
-        let stream = Stream::spawn(
-            move |line| {
-                let line = String::from_utf8(line.to_vec()).map_err(io::Error::other)?;
-                captured.lock().unwrap().push(line);
-                Ok(())
-            },
-            STREAM_QUEUE,
-            STREAM_TIMEOUT,
-        );
-        (
-            Self {
-                database,
-                stream: Some(stream),
-            },
-            lines,
-        )
+        let log = Self::with_output(database, move |line| {
+            let line = String::from_utf8(line.to_vec()).map_err(io::Error::other)?;
+            captured.lock().unwrap().push(line);
+            Ok(())
+        });
+        (log, lines)
     }
 
     #[cfg(test)]
     pub(crate) fn broken_stream(database: Database) -> Self {
-        let stream = Stream::spawn(
-            |_| {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "admin audit stream is closed",
-                ))
-            },
-            STREAM_QUEUE,
-            STREAM_TIMEOUT,
-        );
-        Self {
-            database,
-            stream: Some(stream),
-        }
+        Self::with_output(database, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "admin audit stream is closed",
+            ))
+        })
     }
 
     pub fn database(&self) -> &Database {
@@ -593,10 +540,11 @@ impl AuditLog {
     }
 
     /// Persists the event, then streams it (when there is a stream). If it cannot
-    /// be stored, it is still streamed, without a `seq`. An error means the event may not have reached
-    /// both sinks; callers about to act must not proceed. The work runs in its own
-    /// task, so a cancelled caller cannot leave a stored event unstreamed. It is
-    /// refused when too much audit work is already in flight.
+    /// be stored, it is still streamed, without a `seq`. An error means the event
+    /// may not have reached both sinks; callers about to act must not proceed.
+    /// The work runs in its own task, so a cancelled caller cannot leave a stored
+    /// event unstreamed. It is refused when too much audit work is already in
+    /// flight.
     pub async fn record(&self, event: AuditEvent) -> anyhow::Result<i64> {
         let admitted = self.admit()?;
         let log = self.clone();
@@ -614,7 +562,7 @@ impl AuditLog {
         let stored = async {
             Database::append_audit_event(
                 &mut *self.database.pool().acquire().await?,
-                &prepared.columns(&event),
+                &prepared.id,
                 &prepared.event_json,
             )
             .await
@@ -653,9 +601,11 @@ impl AuditLog {
     /// caller is cancelled (for example by a request timeout); an attempt is
     /// never left without its completion. It is refused, before anything is
     /// written, when too much audit work is already in flight on the stream.
-    /// `change` receives the open transaction and hands it back with its result and the outcome to record. If it fails
-    /// or the transaction cannot commit, nothing it did is kept, and the
-    /// completion is recorded as `failed` on its own (best effort).
+    ///
+    /// `change` receives the open transaction and hands it back with its result
+    /// and the outcome to record. If it fails or the transaction cannot commit,
+    /// nothing it did is kept, and the completion is recorded as `failed` on its
+    /// own (best effort).
     pub async fn mutate<T, F, Fut>(&self, attempt: AuditEvent, change: F) -> Result<T, ChangeError>
     where
         F: FnOnce(sqlx::Transaction<'static, sqlx::Any>) -> Fut + Send + 'static,
@@ -669,11 +619,8 @@ impl AuditLog {
         tokio::spawn(async move {
             let _admitted = admitted;
             if let Some(stream) = &log.stream {
-                let streamed = match Prepared::new(&attempt) {
-                    Ok(prepared) => stream.write(prepared.line(None)).await,
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = streamed {
+                let streamed = async { stream.write(Prepared::new(&attempt)?.line(None)).await };
+                if let Err(error) = streamed.await {
                     let refused = attempt
                         .completed(Outcome::Failed)
                         .reason("audit_unavailable");
@@ -728,12 +675,9 @@ impl AuditLog {
         let (mut transaction, value, outcome) = change(transaction).await?;
         let completion = attempt.completed(outcome);
         let prepared = Prepared::new(&completion)?;
-        let seq = Database::append_audit_event(
-            &mut transaction,
-            &prepared.columns(&completion),
-            &prepared.event_json,
-        )
-        .await?;
+        let seq =
+            Database::append_audit_event(&mut transaction, &prepared.id, &prepared.event_json)
+                .await?;
         transaction
             .commit()
             .await
@@ -745,7 +689,6 @@ impl AuditLog {
 /// An event serialized for storage, with the ID and time it is recorded under.
 struct Prepared {
     id: String,
-    time_ms: i64,
     /// The stored form, which every streamed line starts from.
     event: Map<String, Value>,
     /// `event` serialized for the `event_json` column.
@@ -755,20 +698,14 @@ struct Prepared {
 impl Prepared {
     fn new(event: &AuditEvent) -> anyhow::Result<Self> {
         let id = uuid::Uuid::new_v4().to_string();
-        let now = OffsetDateTime::now_utc();
-        let time = now.format(&Rfc3339).context("format admin audit time")?;
+        let time = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .context("format admin audit time")?;
         let Value::Object(stored) = serde_json::to_value(StoredEvent {
             schema: SCHEMA,
             id: &id,
             time,
-            event: event.event,
-            actor: &event.actor,
-            action: event.action.as_deref(),
-            target: event.target.as_ref(),
-            outcome: event.outcome,
-            reason: event.reason.as_deref(),
-            status: event.status,
-            request: event.request.as_ref(),
+            event,
         })
         .context("serialize admin audit event")?
         else {
@@ -777,27 +714,9 @@ impl Prepared {
         let event_json = serde_json::to_string(&stored).context("serialize admin audit event")?;
         Ok(Self {
             id,
-            time_ms: (now.unix_timestamp_nanos() / 1_000_000)
-                .try_into()
-                .unwrap_or(i64::MAX),
             event: stored,
             event_json,
         })
-    }
-
-    fn columns<'a>(&'a self, event: &'a AuditEvent) -> AuditColumns<'a> {
-        AuditColumns {
-            id: &self.id,
-            time_ms: self.time_ms,
-            event: event.event.as_str(),
-            actor_subject: &event.actor.subject,
-            action: event.action.as_deref(),
-            target_id: event
-                .target
-                .as_ref()
-                .and_then(|target| target.id.as_deref()),
-            outcome: event.outcome.as_str(),
-        }
     }
 
     /// The streamed line: the stored form plus the row's `seq`, or without one for

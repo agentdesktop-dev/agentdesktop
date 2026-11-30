@@ -223,7 +223,7 @@ pub(super) struct AuditQuery {
 #[derive(Serialize)]
 pub(super) struct AuditPage {
     events: Vec<AuditRow>,
-    /// Pass as `before` to fetch the next older page; absent on the last page.
+    /// Pass as `before` to fetch the next older page; `null` on the last page.
     next_before: Option<i64>,
 }
 

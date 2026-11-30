@@ -5,7 +5,6 @@ import { ErrorState, PageSkeleton } from "../components/ViewStates";
 import type { AuditEvent, AuditOutcome } from "../types";
 
 const outcomeTones: Record<AuditOutcome, string> = {
-  authorized: "neutral",
   succeeded: "success",
   not_found: "warning",
   denied: "danger",
@@ -14,7 +13,6 @@ const outcomeTones: Record<AuditOutcome, string> = {
 };
 
 const outcomeLabels: Record<AuditOutcome, string> = {
-  authorized: "Authorized",
   succeeded: "Succeeded",
   not_found: "Not found",
   denied: "Denied",
@@ -24,7 +22,6 @@ const outcomeLabels: Record<AuditOutcome, string> = {
 
 const eventLabels: Record<string, string> = {
   "authorization.denied": "Permission denied",
-  "action.attempted": "Action started",
   "action.completed": "Action finished",
   "auth.login": "Signed in",
   "auth.logout": "Signed out",
@@ -72,7 +69,10 @@ export function AuditView({
           <div className="empty-state">
             <ScrollText size={28} />
             <h3>No audit events yet</h3>
-            <p>Management changes and denied requests will appear here.</p>
+            <p>
+              Management changes, denied requests, enrollments and certificate
+              renewals will appear here.
+            </p>
           </div>
         )}
       </section>

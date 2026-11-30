@@ -1,9 +1,10 @@
-//! Append-only storage for management audit events.
+//! Append-only storage for controller audit events.
 //!
 //! The controller has no code that updates or deletes audit rows, and triggers
 //! from the `0007_admin_audit_*` migrations reject `UPDATE` and `DELETE` (and
-//! `TRUNCATE` on PostgreSQL), so a bug, a manual query or an SQL injection
-//! elsewhere cannot edit the history. The table owner can still drop the
+//! `TRUNCATE` on PostgreSQL, and on SQLite an insert that would replace a row),
+//! so a bug, a manual query or an SQL injection elsewhere cannot edit the
+//! history. The table owner can still drop the
 //! triggers; the copy streamed to the SIEM is the tamper-resistant record.
 //!
 //! `seq` orders events for the Audit page and its API. It is unique and
@@ -15,17 +16,6 @@ use anyhow::Context;
 
 use super::Database;
 
-/// Indexed columns stored next to the event JSON.
-pub struct AuditColumns<'a> {
-    pub id: &'a str,
-    pub time_ms: i64,
-    pub event: &'a str,
-    pub actor_subject: &'a str,
-    pub action: Option<&'a str>,
-    pub target_id: Option<&'a str>,
-    pub outcome: &'a str,
-}
-
 /// A stored event; it serializes as the event with its `seq` added, as the
 /// audit API serves it.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -36,27 +26,18 @@ pub struct AuditRow {
 }
 
 impl Database {
-    /// Appends one event and returns its `seq`, which the database assigns.
-    /// Pass the transaction of the change being recorded, so the event commits
-    /// together with it.
+    /// Appends one event and returns its `seq`, which the database assigns. When
+    /// the event records a change, pass that change's transaction so the two
+    /// commit together.
     pub async fn append_audit_event(
         connection: &mut sqlx::AnyConnection,
-        columns: &AuditColumns<'_>,
+        id: &str,
         event_json: &str,
     ) -> anyhow::Result<i64> {
         sqlx::query_scalar(
-            "INSERT INTO admin_audit_events
-                (id, time_ms, event, actor_subject, action, target_id, outcome, event_json)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING seq",
+            "INSERT INTO admin_audit_events (id, event_json) VALUES ($1, $2) RETURNING seq",
         )
-        .bind(columns.id)
-        .bind(columns.time_ms)
-        .bind(columns.event)
-        .bind(columns.actor_subject)
-        .bind(columns.action)
-        .bind(columns.target_id)
-        .bind(columns.outcome)
+        .bind(id)
         .bind(event_json)
         .fetch_one(connection)
         .await
@@ -96,7 +77,6 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use super::AuditColumns;
     use crate::database::Database;
 
     async fn database() -> (Database, std::path::PathBuf) {
@@ -107,16 +87,14 @@ mod tests {
         (database, path)
     }
 
-    fn columns(id: &str) -> AuditColumns<'_> {
-        AuditColumns {
+    async fn append(database: &Database, id: &str, event_json: &str) -> i64 {
+        Database::append_audit_event(
+            &mut database.pool().acquire().await.unwrap(),
             id,
-            time_ms: 1,
-            event: "action.attempted",
-            actor_subject: "alice",
-            action: Some("devices.delete"),
-            target_id: None,
-            outcome: "authorized",
-        }
+            event_json,
+        )
+        .await
+        .unwrap()
     }
 
     async fn stored_seqs(database: &Database) -> Vec<i64> {
@@ -129,26 +107,8 @@ mod tests {
     #[tokio::test]
     async fn appends_number_events_in_order_and_list_newest_first() {
         let (database, path) = database().await;
-        assert_eq!(
-            Database::append_audit_event(
-                &mut database.pool().acquire().await.unwrap(),
-                &columns("a"),
-                r#"{"n":1}"#
-            )
-            .await
-            .unwrap(),
-            1
-        );
-        assert_eq!(
-            Database::append_audit_event(
-                &mut database.pool().acquire().await.unwrap(),
-                &columns("b"),
-                r#"{"n":2}"#
-            )
-            .await
-            .unwrap(),
-            2
-        );
+        assert_eq!(append(&database, "a", r#"{"n":1}"#).await, 1);
+        assert_eq!(append(&database, "b", r#"{"n":2}"#).await, 2);
         let listed = database.list_audit_events(None, 10).await.unwrap();
         assert_eq!(listed.iter().map(|row| row.seq).collect::<Vec<_>>(), [2, 1]);
         let older = database.list_audit_events(Some(2), 10).await.unwrap();
@@ -160,23 +120,14 @@ mod tests {
     #[tokio::test]
     async fn rows_cannot_be_updated_deleted_or_replaced() {
         let (database, path) = database().await;
-        Database::append_audit_event(
-            &mut database.pool().acquire().await.unwrap(),
-            &columns("a"),
-            r#"{"n":1}"#,
-        )
-        .await
-        .unwrap();
+        append(&database, "a", r#"{"n":1}"#).await;
         for statement in [
-            "UPDATE admin_audit_events SET outcome = 'denied'",
+            "UPDATE admin_audit_events SET event_json = '{\"n\":2}'",
             "DELETE FROM admin_audit_events",
             // Replacing by `seq`, then by `id`.
-            "INSERT OR REPLACE INTO admin_audit_events
-                (seq, id, time_ms, event, actor_subject, outcome, event_json)
-             VALUES (1, 'other', 1, 'action.completed', 'mallory', 'succeeded', '{\"n\":2}')",
-            "INSERT OR REPLACE INTO admin_audit_events
-                (id, time_ms, event, actor_subject, outcome, event_json)
-             VALUES ('a', 1, 'action.completed', 'mallory', 'succeeded', '{\"n\":2}')",
+            "INSERT OR REPLACE INTO admin_audit_events (seq, id, event_json)
+             VALUES (1, 'other', '{\"n\":2}')",
+            "INSERT OR REPLACE INTO admin_audit_events (id, event_json) VALUES ('a', '{\"n\":2}')",
         ] {
             let error = sqlx::query(statement)
                 .execute(database.pool())
@@ -199,17 +150,10 @@ mod tests {
             .expect("AGENTDESKTOP_TEST_POSTGRES_URL names a PostgreSQL database");
         let database = Database::connect(&url).await.unwrap();
         let before = stored_seqs(&database).await;
-        let id = uuid::Uuid::new_v4().to_string();
-        let seq = Database::append_audit_event(
-            &mut database.pool().acquire().await.unwrap(),
-            &columns(&id),
-            r#"{"n":1}"#,
-        )
-        .await
-        .unwrap();
+        let seq = append(&database, &uuid::Uuid::new_v4().to_string(), r#"{"n":1}"#).await;
         assert!(before.iter().all(|&earlier| earlier < seq));
         for statement in [
-            "UPDATE admin_audit_events SET outcome = 'denied'",
+            "UPDATE admin_audit_events SET event_json = '{}'",
             "DELETE FROM admin_audit_events",
             "TRUNCATE admin_audit_events",
         ] {

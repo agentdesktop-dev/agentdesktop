@@ -1409,10 +1409,10 @@ async fn a_change_that_started_finishes_with_its_completion_after_the_client_goe
 async fn a_change_rolls_back_when_its_completion_cannot_be_stored() {
     let (database, path) = enrolled_database().await;
     let (audit, lines) = AuditLog::in_memory(database.clone());
-    // Attempts are stored; completions are refused by the database.
+    // The table refuses every completion, including the failed one recorded after
+    // the rollback.
     sqlx::raw_sql(
         "CREATE TRIGGER refuse_completions BEFORE INSERT ON admin_audit_events
-         WHEN NEW.event = 'action.completed'
          BEGIN SELECT RAISE(ABORT, 'refused'); END",
     )
     .execute(database.pool())

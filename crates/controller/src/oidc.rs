@@ -61,11 +61,10 @@ pub struct CompletedEnrollment {
 /// Why [`OidcProvider::authenticate_enrollment`] refused an enrollment.
 #[derive(Debug)]
 pub struct EnrollmentRejected {
-    /// The sign-in, once its ID token was verified. `None` when the attempt failed
-    /// before that, so nobody verified can be named.
-    pub verified: Option<CompletedEnrollment>,
-    /// Stable code for the audit log.
-    pub reason: &'static str,
+    /// The sign-in and a stable reason code for the audit log, once the ID token
+    /// was verified. `None` when the attempt failed before that, so nobody
+    /// verified can be named.
+    pub verified: Option<(CompletedEnrollment, &'static str)>,
     pub error: anyhow::Error,
 }
 
@@ -73,7 +72,6 @@ impl From<anyhow::Error> for EnrollmentRejected {
     fn from(error: anyhow::Error) -> Self {
         Self {
             verified: None,
-            reason: "invalid_enrollment",
             error,
         }
     }
@@ -244,8 +242,7 @@ impl OidcProvider {
             }),
         };
         let reject = |reason, error| EnrollmentRejected {
-            verified: Some(verified.clone()),
-            reason,
+            verified: Some((verified.clone(), reason)),
             error,
         };
         // A browser sign-in carries the nonce the agent derived from the device

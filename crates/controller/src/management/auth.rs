@@ -87,9 +87,9 @@ pub trait Provider: Send + Sync {
         mode: RequestMode,
     ) -> Result<Option<Principal>, Error>;
     /// Full operation check called by handlers through `Context::require` or
-    /// `Context::mutate`. The provider
-    /// evaluates permission policy and any credential-specific requirement such as
-    /// recent authentication; requests have already passed the router's origin check.
+    /// `Context::mutate`. The provider evaluates permission policy and any
+    /// credential-specific requirement such as recent authentication; requests
+    /// have already passed the router's origin check.
     ///
     /// `principal` is who; `access.resource` is which instance (or collection/global
     /// scope); `access.resource_class` and `access.verb` name the operation.
@@ -366,11 +366,10 @@ async fn authenticate_request(
         Method::GET | Method::HEAD | Method::OPTIONS
     );
     request.extensions_mut().insert(context.clone());
-    if safe {
-        return next.run(request).await;
-    }
     let response = next.run(request).await;
-    flag_unchecked_mutation(&context, response.status()).await;
+    if !safe {
+        flag_unchecked_mutation(&context, response.status()).await;
+    }
     response
 }
 

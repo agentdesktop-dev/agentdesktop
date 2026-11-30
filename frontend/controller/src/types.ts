@@ -181,14 +181,13 @@ export type ActiveDaemonConfig = {
 };
 
 export type AuditOutcome =
-  | "authorized"
   | "denied"
   | "succeeded"
   | "failed"
   | "not_found"
   | "unaudited";
 
-/** One `agentdesktop.audit.v1` event, as streamed to the SIEM. */
+/** One stored `agentdesktop.audit.v1` event, as the audit API serves it. */
 export type AuditEvent = {
   schema: string;
   id: string;
