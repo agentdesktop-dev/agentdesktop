@@ -1,7 +1,9 @@
+pub mod access;
 pub use subscription_oauth::anthropic as anthropic_oauth;
 pub mod api;
 pub mod cli;
 pub mod daemon;
+pub(crate) mod discovery;
 pub mod enrollment;
 pub mod gateway_oidc;
 mod github_oauth;
