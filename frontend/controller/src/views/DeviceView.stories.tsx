@@ -10,6 +10,7 @@ import {
   failedDeviceDetail,
   oldAgentDeviceDetail,
   optedOutDeviceDetail,
+  rejectedDeviceDetail,
 } from "../stories/fixtures";
 import { DeviceView } from "./DeviceView";
 
@@ -65,6 +66,32 @@ export const OmitsEnrolledByWithoutAReadableName: Story = {
   },
 };
 
+export const ShowsAUserSignIn: Story = {
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("User sign-in")).toBeVisible();
+    await expect(canvas.getByText("https://issuer.example")).toBeVisible();
+  },
+};
+
+export const ShowsTheEnrollmentToken: Story = {
+  args: {
+    device: {
+      ...deviceDetail,
+      enrolled_by_issuer: "",
+      enrolled_by_subject: "",
+      enrolled_by_name: null,
+      enrollment_token_issuer: "jamf",
+      enrollment_token_id: "batch-2026-11",
+    },
+  },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("Enrollment token")).toBeVisible();
+    await expect(canvas.getByText("jamf")).toBeVisible();
+    await expect(canvas.getByText("batch-2026-11")).toBeVisible();
+    await expect(canvas.queryByText("Enrolled by")).not.toBeInTheDocument();
+  },
+};
+
 export const BrowsesDiscoveredCapabilities: Story = {
   play: async ({ canvas }) => {
     await userEvent.click(
@@ -94,6 +121,33 @@ export const ConfigurationFailed: Story = {
     await expect(
       canvas.getByText("not applied: vscode conflicted"),
     ).toBeVisible();
+  },
+};
+
+export const ConfigurationRejected: Story = {
+  args: { device: rejectedDeviceDetail },
+  play: async ({ canvas }) => {
+    await expect(
+      canvas.getByTitle(
+        "Refused by the device's local policy (daemon.controllerLimits)",
+      ),
+    ).toHaveTextContent("Rejected · r4");
+    await expect(
+      canvas.getByText(
+        /is not in daemon\.controllerLimits\.allowedGatewayOrigins/,
+      ),
+    ).toBeVisible();
+    // The programs still in effect are listed, under a note that the
+    // rejected revision was not applied.
+    await expect(
+      canvas.getByText(/^Revision 4 was not applied\./),
+    ).toBeVisible();
+    const programs = within(
+      canvas
+        .getByRole("heading", { name: "Managed programs" })
+        .closest("section") as HTMLElement,
+    );
+    await expect(programs.getByText("Claude Code")).toBeVisible();
   },
 };
 

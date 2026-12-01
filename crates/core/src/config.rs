@@ -117,7 +117,100 @@ pub struct DaemonStartupConfig {
     #[serde(default, with = "crate::serdes::duration::option")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub reconcile_interval: Option<Duration>,
+    /// Local limits on the configuration a controller pushes. A pushed
+    /// configuration outside them is rejected as a whole, reported to the
+    /// controller as `rejected`, and the last accepted one stays in effect. A
+    /// saved controller configuration outside them is kept on disk but not
+    /// applied at startup: the local configuration is applied instead. Read at
+    /// startup only. See `docs/threat-model.md`.
+    ///
+    /// A daemon that predates this setting fails to load a local
+    /// configuration that contains it, and does not start, so upgrade devices
+    /// before installing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_limits: Option<ControllerLimits>,
 }
+
+/// Local limits on controller-delivered configuration (`daemon.controllerLimits`).
+///
+/// Only accepted in the local configuration file, so the controller cannot
+/// change or relax them.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerLimits {
+    /// Origins (`https://host[:port]`) the controller may point the LLM gateway
+    /// at. The origins of `llmGateway.url`, `llmGateway.proxyUrl` and, with
+    /// `oidc` authentication, `llmGateway.authentication.issuer` must each be
+    /// in this list; their paths may change freely. Omit to allow any origin;
+    /// an empty list allows no gateway.
+    ///
+    /// This does not cover URLs in programs' free-form settings, such as
+    /// Claude Code `env.ANTHROPIC_BASE_URL` or a base URL in a Codex
+    /// `managedConfig`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<Vec<String>>"))]
+    pub allowed_gateway_origins: Option<Vec<Url>>,
+}
+
+impl ControllerLimits {
+    fn validate(&self) -> anyhow::Result<()> {
+        for origin in self.allowed_gateway_origins.iter().flatten() {
+            if !matches!(origin.scheme(), "http" | "https")
+                || origin.host().is_none()
+                || !origin.username().is_empty()
+                || origin.password().is_some()
+                || origin.path() != "/"
+                || origin.query().is_some()
+                || origin.fragment().is_some()
+            {
+                anyhow::bail!(
+                    "daemon.controllerLimits.allowedGatewayOrigins entry {origin} must be an HTTP or HTTPS origin, such as https://gateway.example.com"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks a controller-delivered configuration against these limits. A
+    /// violation is an [`OutsideControllerLimits`] error.
+    pub fn check(&self, config: &DaemonConfig) -> anyhow::Result<()> {
+        let (Some(allowed), Some(gateway)) = (&self.allowed_gateway_origins, &config.llm_gateway)
+        else {
+            return Ok(());
+        };
+        let mut urls = vec![("llmGateway.url", &gateway.url)];
+        if let Some(proxy_url) = &gateway.proxy_url {
+            urls.push(("llmGateway.proxyUrl", proxy_url));
+        }
+        if let Some(LlmGatewayAuthentication::Oidc { issuer, .. }) = &gateway.authentication {
+            urls.push(("llmGateway.authentication.issuer", issuer));
+        }
+        for (field, url) in urls {
+            if !allowed.iter().any(|origin| origin.origin() == url.origin()) {
+                return Err(OutsideControllerLimits(format!(
+                    "{field} origin {} is not in daemon.controllerLimits.allowedGatewayOrigins",
+                    url.origin().ascii_serialization()
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A controller-delivered configuration that `daemon.controllerLimits`
+/// refuses, as opposed to one that is invalid.
+#[derive(Debug)]
+pub struct OutsideControllerLimits(String);
+
+impl std::fmt::Display for OutsideControllerLimits {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutsideControllerLimits {}
 
 /// Local loopback LLM proxy settings. User mode only: the proxy hands out the
 /// current user's gateway credential, so a system daemon never runs one.
@@ -815,18 +908,54 @@ pub struct ControllerEnrollmentTokensConfig {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControllerEnrollmentTokenIssuer {
-    /// Issuer (`iss`) of the tokens this key verifies.
+    /// Issuer (`iss`) of the tokens this issuer's keys verify.
     pub name: String,
     /// Path to the PEM-encoded public key: ECDSA P-256 or P-384, Ed25519, or
     /// RSA of at least 2048 bits. Tokens must be signed with an algorithm of
-    /// the key's type.
+    /// the key's type. Set this or `publicKeys`, not both.
     ///
     /// Relative paths are resolved from the controller configuration directory.
-    pub public_key_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_path: Option<PathBuf>,
+    /// Several public keys, for example an old and a new one while rotating
+    /// keys. Set this or `publicKeyPath`, not both.
+    ///
+    /// Give every key an `id` to require tokens to name their key in the
+    /// `kid` header, or give none to accept a token that any key verifies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_keys: Vec<ControllerEnrollmentTokenKey>,
     /// Token IDs (`jti`) that are no longer accepted. Devices enrolled with
     /// one of them are rejected as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_ids: Vec<String>,
+}
+
+impl ControllerEnrollmentTokenIssuer {
+    /// The issuer's public keys, with their IDs when they have them.
+    pub fn keys(&self) -> impl Iterator<Item = (Option<&str>, &Path)> {
+        self.public_key_path
+            .iter()
+            .map(|path| (None, path.as_path()))
+            .chain(
+                self.public_keys
+                    .iter()
+                    .map(|key| (key.id.as_deref(), key.path.as_path())),
+            )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerEnrollmentTokenKey {
+    /// Path to the PEM-encoded public key, of the same types as
+    /// `publicKeyPath`.
+    ///
+    /// Relative paths are resolved from the controller configuration directory.
+    pub path: PathBuf,
+    /// Key ID that tokens signed with this key carry in their `kid` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// Controller-owned daemon configuration source and revision.
@@ -1659,7 +1788,12 @@ pub fn load_controller(path: &Path) -> anyhow::Result<ControllerConfig> {
     }
     if let Some(tokens) = &mut config.enrollment_tokens {
         for issuer in &mut tokens.issuers {
-            resolve_relative(&mut issuer.public_key_path, directory);
+            if let Some(path) = &mut issuer.public_key_path {
+                resolve_relative(path, directory);
+            }
+            for key in &mut issuer.public_keys {
+                resolve_relative(&mut key.path, directory);
+            }
         }
     }
     if let Some(gateway) = &mut config.gateway_jwt {
@@ -1749,6 +1883,7 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
             if !names.insert(&issuer.name) {
                 anyhow::bail!("enrollmentTokens.issuers.{} is defined twice", issuer.name);
             }
+            validate_enrollment_token_keys(issuer)?;
         }
     }
     if let Some(gateway) = &config.gateway_jwt {
@@ -1817,6 +1952,39 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
         }
     }
     Ok(config)
+}
+
+fn validate_enrollment_token_keys(issuer: &ControllerEnrollmentTokenIssuer) -> anyhow::Result<()> {
+    let name = &issuer.name;
+    match (&issuer.public_key_path, issuer.public_keys.is_empty()) {
+        (Some(_), false) => anyhow::bail!(
+            "enrollmentTokens.issuers.{name} sets both publicKeyPath and publicKeys; set one"
+        ),
+        (None, true) => anyhow::bail!(
+            "enrollmentTokens.issuers.{name} needs publicKeyPath or a non-empty publicKeys"
+        ),
+        _ => {}
+    }
+    let ids = issuer
+        .public_keys
+        .iter()
+        .filter_map(|key| key.id.as_deref())
+        .collect::<Vec<_>>();
+    if !ids.is_empty() && ids.len() != issuer.public_keys.len() {
+        anyhow::bail!(
+            "enrollmentTokens.issuers.{name}.publicKeys must give every key an id, or none"
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for id in ids {
+        if id.trim().is_empty() {
+            anyhow::bail!("enrollmentTokens.issuers.{name}.publicKeys has an empty id");
+        }
+        if !seen.insert(id) {
+            anyhow::bail!("enrollmentTokens.issuers.{name}.publicKeys uses id {id} twice");
+        }
+    }
+    Ok(())
 }
 
 fn validate_admin_authenticated(admin: &ControllerAdminAuthenticated) -> anyhow::Result<()> {
@@ -1918,6 +2086,13 @@ fn parse_local_daemon(contents: &str) -> anyhow::Result<DaemonConfig> {
             "daemon.reconcileInterval must be greater than zero and at most 30 days (leave it unset for no periodic re-apply)"
         );
     }
+    if let Some(limits) = config
+        .daemon
+        .as_ref()
+        .and_then(|daemon| daemon.controller_limits.as_ref())
+    {
+        limits.validate()?;
+    }
     if let Some(usage) = config
         .daemon
         .as_ref()
@@ -1941,6 +2116,14 @@ fn parse_local_daemon(contents: &str) -> anyhow::Result<DaemonConfig> {
 }
 
 impl DaemonConfig {
+    /// `daemon.controllerLimits`, or no limits when unset.
+    pub fn controller_limits(&self) -> ControllerLimits {
+        self.daemon
+            .as_ref()
+            .and_then(|daemon| daemon.controller_limits.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns whether this configuration manages no gateway or developer tools.
     pub fn is_empty(&self) -> bool {
         self.llm_gateway.is_none()
@@ -2664,6 +2847,89 @@ programs: { claudeCode: { useLlmGateway: false } }
         );
     }
 
+    fn limits(origins: &str) -> super::ControllerLimits {
+        let local = super::parse_local_daemon(&format!(
+            "daemon:\n  controllerLimits:\n    allowedGatewayOrigins: {origins}\n"
+        ))
+        .expect("valid local configuration");
+        local.daemon.unwrap().controller_limits.unwrap()
+    }
+
+    #[test]
+    fn controller_limits_reject_an_entry_that_is_not_an_origin() {
+        for entry in [
+            "https://gateway.example.com/v1",
+            "https://gateway.example.com/?a=b",
+            "https://user@gateway.example.com",
+            "file:///etc/gateway",
+        ] {
+            let error = super::parse_local_daemon(&format!(
+                "daemon:\n  controllerLimits:\n    allowedGatewayOrigins: ['{entry}']\n"
+            ))
+            .expect_err(entry);
+            assert!(
+                error
+                    .to_string()
+                    .contains("must be an HTTP or HTTPS origin"),
+                "{entry}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn controller_limits_check_the_origin_of_every_gateway_url() {
+        let limits = limits("[https://gateway.example.com, 'https://login.example.com:8443']");
+        let gateway = |extra: &str| {
+            parse_daemon(&format!(
+                "llmGateway:\n  url: https://gateway.example.com/anthropic\n{extra}"
+            ))
+            .unwrap()
+        };
+        let oidc = |issuer: &str| {
+            format!(
+                "  authentication:\n    type: oidc\n    issuer: {issuer}\n    clientId: agentdesktop\n"
+            )
+        };
+        for accepted in [
+            String::new(),
+            "  proxyUrl: https://gateway.example.com:443/openai\n".to_owned(),
+            oidc("https://login.example.com:8443/realms/dev"),
+        ] {
+            limits.check(&gateway(&accepted)).expect(&accepted);
+        }
+        for (rejected, field) in [
+            (
+                "  proxyUrl: https://evil.example.com/openai\n".to_owned(),
+                "llmGateway.proxyUrl",
+            ),
+            (
+                "  proxyUrl: http://gateway.example.com/openai\n".to_owned(),
+                "llmGateway.proxyUrl",
+            ),
+            (
+                oidc("https://login.example.com/realms/dev"),
+                "llmGateway.authentication.issuer",
+            ),
+        ] {
+            let error = limits.check(&gateway(&rejected)).expect_err(&rejected);
+            assert!(error.to_string().starts_with(field), "{rejected}: {error}");
+        }
+        let elsewhere =
+            parse_daemon("llmGateway:\n  url: https://gateway.example.com.evil.example/\n")
+                .unwrap();
+        assert!(limits.check(&elsewhere).is_err());
+    }
+
+    #[test]
+    fn controller_limits_without_origins_allow_any_gateway_and_an_empty_list_allows_none() {
+        let gateway = parse_daemon("llmGateway:\n  url: https://anywhere.example/\n").unwrap();
+        super::ControllerLimits::default().check(&gateway).unwrap();
+        assert!(limits("[]").check(&gateway).is_err());
+        limits("[]")
+            .check(&parse_daemon("programs: {}").unwrap())
+            .unwrap();
+    }
+
     #[test]
     fn daemon_usage_listens_on_loopback_without_a_controller() {
         let config = super::parse_local_daemon(
@@ -2782,6 +3048,55 @@ controller:
             ),
         ] {
             let error = controller(invalid).expect_err("invalid enrollment tokens accepted");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn controller_enrollment_token_issuers_take_one_key_or_a_list() {
+        let issuer = |keys: &str| {
+            parse_controller(&format!(
+                "tls: /etc/agentdesktop/tls\noidc:\n  issuer: https://idp.example.com\n  clientId: agentdesktop\nenrollmentTokens:\n  audience: fleet\n  issuers:\n    - name: jamf\n{keys}"
+            ))
+        };
+        let tokens = issuer(
+            "      publicKeys:\n        - path: old.pem\n          id: '2026'\n        - path: new.pem\n          id: '2027'\n",
+        )
+        .expect("a list of keys with ids")
+        .enrollment_tokens
+        .unwrap();
+        let keys: Vec<_> = tokens.issuers[0].keys().collect();
+        assert_eq!(
+            keys,
+            [
+                (Some("2026"), std::path::Path::new("old.pem")),
+                (Some("2027"), std::path::Path::new("new.pem")),
+            ]
+        );
+        issuer("      publicKeys:\n        - path: old.pem\n        - path: new.pem\n")
+            .expect("a list of keys without ids");
+
+        for (invalid, message) in [
+            (
+                "      publicKeyPath: a.pem\n      publicKeys:\n        - path: b.pem\n",
+                "sets both publicKeyPath and publicKeys",
+            ),
+            ("      revokedIds: []\n", "needs publicKeyPath"),
+            ("      publicKeys: []\n", "needs publicKeyPath"),
+            (
+                "      publicKeys:\n        - path: a.pem\n          id: a\n        - path: b.pem\n",
+                "every key an id, or none",
+            ),
+            (
+                "      publicKeys:\n        - path: a.pem\n          id: ' '\n",
+                "has an empty id",
+            ),
+            (
+                "      publicKeys:\n        - path: a.pem\n          id: a\n        - path: b.pem\n          id: a\n",
+                "uses id a twice",
+            ),
+        ] {
+            let error = issuer(invalid).expect_err("invalid issuer keys accepted");
             assert!(error.to_string().contains(message), "{error}");
         }
     }

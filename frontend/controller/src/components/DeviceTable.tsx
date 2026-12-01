@@ -1,5 +1,5 @@
 import { friendlyTool, ToolIcon } from "@agentdesktop/ui";
-import { Check, ChevronRight, CircleAlert } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, ShieldAlert } from "lucide-react";
 
 import { friendlyOs } from "../format";
 import { navigate } from "../router";
@@ -46,8 +46,16 @@ export function DeviceTable({
                 <div className="device-cell">
                   <div>
                     <strong>{device.hostname || "Unnamed device"}</strong>
-                    {device.enrolled_by_name && (
+                    {device.enrolled_by_name ? (
                       <span title="Enrolled by">{device.enrolled_by_name}</span>
+                    ) : (
+                      device.enrollment_token_id && (
+                        <span
+                          title={`Enrolled with token ${device.enrollment_token_id} from ${device.enrollment_token_issuer ?? "an unknown issuer"}`}
+                        >
+                          Token {device.enrollment_token_id}
+                        </span>
+                      )
                     )}
                     <span>{device.id.slice(0, 8)}</span>
                   </div>
@@ -129,6 +137,16 @@ export function ConfigBadge({
     return (
       <span className="badge danger">
         <CircleAlert size={13} /> Failed{revision ? ` · r${revision}` : ""}
+      </span>
+    );
+  }
+  if (state === 3) {
+    return (
+      <span
+        className="badge danger"
+        title="Refused by the device's local policy (daemon.controllerLimits)"
+      >
+        <ShieldAlert size={13} /> Rejected{revision ? ` · r${revision}` : ""}
       </span>
     );
   }
