@@ -18,6 +18,8 @@
 |`adminListener.limits.maxConnections`|integer|Open management connections allowed in total. At the limit, the connection idle the longest is closed to admit a new one. Defaults to `256`.|
 |`adminListener.listen`|string|Address on which the management listener accepts connections. Defaults to `127.0.0.1:8080`. Local access requires a loopback address.|
 |`allowInsecureDev`|boolean|Permit a non-HTTPS OIDC issuer for isolated local development.<br><br>This escape hatch is only appropriate for isolated local development.|
+|`audit`|object|Audit log of management actions, permission denials, device enrollment and certificate renewal.|
+|`audit.stream`|enum|Where audit records are also written for a SIEM. Defaults to `stdout`.<br><br>`stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so neither the stream nor its limits can refuse a request (a change still rolls back if its completion cannot be stored); a SIEM then gets nothing, and `action.attempted` is not recorded.<br>Possible values: `stdout`, `none`.|
 |`daemonConfig`|object|Daemon configuration distributed to enrolled devices.|
 |`daemonConfig.path`|string|Path to the watched YAML configuration distributed to enrolled devices.<br><br>Relative paths are resolved from the controller configuration directory.<br>Valid file changes are published to connected devices automatically.|
 |`daemonConfig.revision`|integer|Monotonically increasing revision assigned to the daemon configuration.|

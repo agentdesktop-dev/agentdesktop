@@ -23,6 +23,13 @@
       "type": "boolean",
       "default": false
     },
+    "audit": {
+      "description": "Audit log of management actions, permission denials, device enrollment and certificate renewal.",
+      "$ref": "#/$defs/ControllerAuditConfig",
+      "default": {
+        "stream": "stdout"
+      }
+    },
     "daemonConfig": {
       "description": "Daemon configuration distributed to enrolled devices.",
       "anyOf": [
@@ -263,6 +270,33 @@
             "certificate",
             "key"
           ]
+        }
+      ]
+    },
+    "ControllerAuditConfig": {
+      "description": "Audit log settings. Records are always stored in the controller database.",
+      "type": "object",
+      "properties": {
+        "stream": {
+          "description": "Where audit records are also written for a SIEM. Defaults to `stdout`.\n\n`stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so neither the stream nor its limits can refuse a request (a change still rolls back if its completion cannot be stored); a SIEM then gets nothing, and `action.attempted` is not recorded.",
+          "$ref": "#/$defs/ControllerAuditStream",
+          "default": "stdout"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ControllerAuditStream": {
+      "description": "The `audit.stream` output.",
+      "oneOf": [
+        {
+          "description": "One JSON line per record on stdout, for a log shipper to forward. A mutation is refused with `audit_unavailable` when its line cannot be written.",
+          "type": "string",
+          "const": "stdout"
+        },
+        {
+          "description": "No stream. Only the database keeps records, so a SIEM gets nothing and `action.attempted` is not recorded.",
+          "type": "string",
+          "const": "none"
         }
       ]
     },
