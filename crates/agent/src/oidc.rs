@@ -204,6 +204,13 @@ setTimeout(advance, 400);
         )
     }
 
+    fn is_identity_only(self) -> bool {
+        self == Self::Identity {
+            subscription_available: false,
+            github_available: false,
+        }
+    }
+
     fn optional(self) -> bool {
         matches!(self, Self::Subscription)
     }
@@ -256,13 +263,81 @@ fn checklist(
 
 #[derive(Clone)]
 struct CallbackState {
-    expected_state: String,
-    authorization_url: String,
+    authorization: Authorization,
     page: AuthorizationPage,
     result: Arc<Mutex<Option<AuthorizationResultSender>>>,
 }
 
-type AuthorizationResultSender = oneshot::Sender<anyhow::Result<Option<String>>>;
+type AuthorizationResultSender = oneshot::Sender<anyhow::Result<Option<AuthorizationCallback>>>;
+
+/// Builds the identity provider authorization URL for a `state` and PKCE
+/// code challenge.
+pub(crate) type AuthorizationUrlBuilder = Arc<dyn Fn(&str, &str) -> Url + Send + Sync>;
+
+/// How many authorization requests one sign-in remembers, so a tab started
+/// from an earlier visit to the sign-in page can still complete.
+const ISSUED_AUTHORIZATION_REQUESTS: usize = 16;
+
+#[derive(Clone)]
+enum Authorization {
+    /// One authorization request, prepared by the caller. Any callback,
+    /// including an error, ends the sign-in.
+    Fixed { url: String, expected_state: String },
+    /// A new authorization request (state and PKCE verifier) for every visit to
+    /// the sign-in page. An identity provider can expire a request it was sent
+    /// long ago, so a page reopened or reloaded later must not replay it. An
+    /// error or an unknown state does not end the sign-in: the page offers to
+    /// try again with a new request.
+    Minted {
+        build: AuthorizationUrlBuilder,
+        /// Issued `(state, verifier)` pairs, newest last.
+        issued: Arc<std::sync::Mutex<std::collections::VecDeque<(String, String)>>>,
+    },
+}
+
+impl Authorization {
+    fn next_url(&self) -> String {
+        match self {
+            Self::Fixed { url, .. } => url.clone(),
+            Self::Minted { build, issued } => {
+                let state = random_secret();
+                let (verifier, challenge) = pkce();
+                let url = build(&state, &challenge);
+                let mut issued = issued.lock().unwrap_or_else(|error| error.into_inner());
+                if issued.len() == ISSUED_AUTHORIZATION_REQUESTS {
+                    issued.pop_front();
+                }
+                issued.push_back((state, verifier));
+                url.to_string()
+            }
+        }
+    }
+
+    /// The PKCE verifier for `state`, if this sign-in issued it.
+    fn accept(&self, state: &str) -> Option<Option<String>> {
+        match self {
+            Self::Fixed { expected_state, .. } => (state == expected_state).then_some(None),
+            Self::Minted { issued, .. } => issued
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .find(|(issued, _)| issued == state)
+                .map(|(_, verifier)| Some(verifier.clone())),
+        }
+    }
+
+    fn retries(&self) -> bool {
+        matches!(self, Self::Minted { .. })
+    }
+}
+
+/// A successful authorization callback.
+pub(crate) struct AuthorizationCallback {
+    pub(crate) code: String,
+    /// The PKCE verifier for the request that produced `code`, when the sign-in
+    /// page minted the request.
+    pub(crate) verifier: Option<String>,
+}
 
 #[derive(Clone)]
 struct ContinuedPageState {
@@ -796,15 +871,78 @@ pub(crate) async fn wait_for_authorization_code_with_page(
     open_browser: bool,
 ) -> anyhow::Result<Option<String>> {
     wait_for_authorization_code_with_callback(
-        authorization_url,
+        Authorization::Fixed {
+            url: authorization_url.to_owned(),
+            expected_state,
+        },
         redirect_uri,
-        expected_state,
         callback_listen,
         page,
         open_browser,
         None,
+        Some(CALLBACK_TIMEOUT),
     )
     .await
+    .map(|callback| callback.map(|callback| callback.code))
+}
+
+/// Serves the authorization page and callback until the user completes
+/// sign-in, with no deadline, so a tab left open while the user is away keeps
+/// working when they return. Every visit to the page sends a new
+/// authorization request built with `build`, so reopening it with
+/// [`open_in_browser`] and [`authorization_prompt_url`] never replays a
+/// request the identity provider may have expired. Returns the code and the
+/// PKCE verifier of the request that produced it.
+pub(crate) async fn wait_for_authorization_code_until_completed(
+    build: AuthorizationUrlBuilder,
+    redirect_uri: &Url,
+    callback_listen: Option<SocketAddr>,
+    page: AuthorizationPage,
+) -> anyhow::Result<Option<AuthorizationCallback>> {
+    wait_for_authorization_code_with_callback(
+        Authorization::Minted {
+            build,
+            issued: Arc::default(),
+        },
+        redirect_uri,
+        callback_listen,
+        page,
+        true,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Pages opened by [`open_in_browser`] in tests, which never launch a browser.
+#[cfg(test)]
+pub(crate) static OPENED_PAGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Opens `url` in the user's browser without waiting for the launcher.
+pub(crate) fn open_in_browser(url: &str) {
+    #[cfg(test)]
+    {
+        OPENED_PAGES.lock().unwrap().push(url.to_owned());
+    }
+    #[cfg(not(test))]
+    {
+        // Detached: `open::that` waits for the launcher to exit, and a stuck
+        // `xdg-open` (no display, portal call hanging) would block this runtime
+        // worker with the just-spawned callback server behind it, so the page
+        // the user is told to open never answers.
+        if let Err(error) = open::that_detached(url) {
+            tracing::warn!(%error, "could not open the browser automatically");
+        }
+    }
+}
+
+/// The local page that starts the authorization flow served for `redirect_uri`.
+pub(crate) fn authorization_prompt_url(redirect_uri: &Url) -> Url {
+    let mut prompt_url = redirect_uri.clone();
+    prompt_url.set_path("/");
+    prompt_url.set_query(None);
+    prompt_url.set_fragment(None);
+    prompt_url
 }
 
 pub(crate) async fn wait_for_subscription_authorization_code(
@@ -817,26 +955,30 @@ pub(crate) async fn wait_for_subscription_authorization_code(
     let prompt_uri =
         Url::parse("http://localhost:51327/callback").expect("valid subscription prompt URI");
     wait_for_authorization_code_with_callback(
-        authorization_url,
+        Authorization::Fixed {
+            url: authorization_url.to_owned(),
+            expected_state,
+        },
         &prompt_uri,
-        expected_state,
         callback_listen,
         AuthorizationPage::Subscription,
         open_browser,
         Some(provider_callback),
+        Some(CALLBACK_TIMEOUT),
     )
     .await
+    .map(|callback| callback.map(|callback| callback.code))
 }
 
 async fn wait_for_authorization_code_with_callback(
-    authorization_url: &str,
+    authorization: Authorization,
     redirect_uri: &Url,
-    expected_state: String,
     callback_listen: Option<SocketAddr>,
     page: AuthorizationPage,
     open_browser: bool,
     provider_callback: Option<&Url>,
-) -> anyhow::Result<Option<String>> {
+    timeout: Option<Duration>,
+) -> anyhow::Result<Option<AuthorizationCallback>> {
     let listener = bind_callback(redirect_uri, callback_listen).await?;
     let provider_listener = match provider_callback {
         Some(callback) => Some(bind_callback(callback, None).await?),
@@ -844,8 +986,7 @@ async fn wait_for_authorization_code_with_callback(
     };
     let (result_sender, result_receiver) = oneshot::channel();
     let state = CallbackState {
-        expected_state,
-        authorization_url: authorization_url.to_owned(),
+        authorization,
         page,
         result: Arc::new(Mutex::new(Some(result_sender))),
     };
@@ -886,29 +1027,23 @@ async fn wait_for_authorization_code_with_callback(
             .context("serve OIDC callback")
     });
 
-    let mut prompt_url = redirect_uri.clone();
-    prompt_url.set_path("/");
-    prompt_url.set_query(None);
-    prompt_url.set_fragment(None);
+    let prompt_url = authorization_prompt_url(redirect_uri);
     println!("Open this URL to connect Agentdesktop:\n{prompt_url}");
     if open_browser {
-        tracing::info!(%authorization_url, %prompt_url, "opening Agentdesktop authorization page");
-        // Detached: `open::that` waits for the launcher to exit, and a stuck
-        // `xdg-open` (no display, portal call hanging) would block this runtime
-        // worker with the just-spawned callback server behind it, so the page
-        // the user is told to open never answers.
-        if let Err(error) = open::that_detached(prompt_url.as_str()) {
-            tracing::warn!(%error, "could not open the browser automatically");
-        }
+        tracing::info!(%prompt_url, "opening Agentdesktop authorization page");
+        open_in_browser(prompt_url.as_str());
     } else {
         tracing::info!(%prompt_url, "continuing in existing Agentdesktop authorization page");
     }
 
     let authorization_code = async {
-        tokio::time::timeout(CALLBACK_TIMEOUT, result_receiver)
-            .await
-            .context("timed out waiting for OIDC callback")?
-            .context("OIDC callback server stopped")?
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, result_receiver)
+                .await
+                .context("timed out waiting for OIDC callback")?,
+            None => result_receiver.await,
+        }
+        .context("OIDC callback server stopped")?
     }
     .await;
     let _ = shutdown_sender.send(());
@@ -922,12 +1057,19 @@ async fn wait_for_authorization_code_with_callback(
     authorization_code
 }
 
-async fn authorization_prompt(State(state): State<CallbackState>) -> Html<String> {
-    Html(state.page.html())
+async fn authorization_prompt(State(state): State<CallbackState>) -> Response {
+    // With nothing to choose, the page is only a click-through: go straight to
+    // the identity provider. When the provider still has a session, it
+    // redirects back to the callback without user interaction, so a page opened
+    // while the user is away completes on its own.
+    if state.page.is_identity_only() {
+        return Redirect::temporary(&state.authorization.next_url()).into_response();
+    }
+    Html(state.page.html()).into_response()
 }
 
 async fn continue_authorization(State(state): State<CallbackState>) -> Redirect {
-    Redirect::temporary(&state.authorization_url)
+    Redirect::temporary(&state.authorization.next_url())
 }
 
 async fn skip_authorization(State(state): State<CallbackState>) -> Response {
@@ -1046,19 +1188,39 @@ async fn callback(
     State(state): State<CallbackState>,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
+    let verifier = query
+        .state
+        .as_deref()
+        .and_then(|returned| state.authorization.accept(returned));
     let result = if let Some(error) = query.error {
         Err(anyhow::anyhow!(
             "identity provider returned {error}: {}",
             query.error_description.unwrap_or_default()
         ))
-    } else if query.state.as_deref() != Some(&state.expected_state) {
-        Err(anyhow::anyhow!("OIDC state mismatch"))
-    } else {
+    } else if let Some(verifier) = verifier {
         query
             .code
             .context("OIDC callback has no authorization code")
-            .map(Some)
+            .map(|code| Some(AuthorizationCallback { code, verifier }))
+    } else {
+        Err(anyhow::anyhow!("OIDC state mismatch"))
     };
+    if state.authorization.retries()
+        && let Err(error) = &result
+    {
+        // Keep the sign-in open: the user can start a new request from the
+        // same page instead of waiting for Agentdesktop to open another tab.
+        tracing::warn!(error = %format!("{error:#}"), "browser sign-in attempt failed; waiting for another attempt");
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(page(
+                "Sign-in failed",
+                r#"<p>The identity provider did not complete sign-in, or this sign-in link expired. Details are available in the daemon logs.</p>
+<div class="actions"><a class="button" href="/">Try again</a></div>"#,
+            )),
+        )
+            .into_response();
+    }
     let succeeded = result.is_ok();
     if let Some(sender) = state.result.lock().await.take() {
         let _ = sender.send(result);
@@ -1095,7 +1257,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        AuthorizationPage, DevicePoll, TokenResponse, apply_refreshed_tokens,
+        AuthorizationPage, DevicePoll, OPENED_PAGES, TokenResponse, apply_refreshed_tokens,
         classify_device_token_error, continue_subscription_page, poll_device_token,
     };
     use crate::identity::{Identity, OAuthCredentials};
@@ -1598,13 +1760,16 @@ mod tests {
             let callback = provider.clone();
             let task = tokio::spawn(async move {
                 super::wait_for_authorization_code_with_callback(
-                    "https://provider.example/authorize",
+                    super::Authorization::Fixed {
+                        url: "https://provider.example/authorize".to_owned(),
+                        expected_state: "expected-state".to_owned(),
+                    },
                     &prompt,
-                    "expected-state".to_owned(),
                     None,
                     super::AuthorizationPage::Subscription,
                     false,
                     Some(&callback),
+                    Some(super::CALLBACK_TIMEOUT),
                 )
                 .await
             });
@@ -1645,12 +1810,151 @@ mod tests {
                     .contains("Agentdesktop connected")
             );
             assert_eq!(
-                task.await.unwrap().unwrap().as_deref(),
-                Some("provider-code")
+                task.await.unwrap().unwrap().map(|callback| callback.code),
+                Some("provider-code".to_owned())
             );
         })
         .await
         .unwrap();
+    }
+
+    /// The state of the authorization request a `/` redirect sends.
+    fn redirected_state(response: &reqwest::Response) -> String {
+        let location = url::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+        assert_eq!(location.path(), "/authorize");
+        location
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .unwrap()
+            .1
+            .into_owned()
+    }
+
+    #[tokio::test]
+    async fn identity_only_prompt_mints_a_request_per_visit_and_survives_failures() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let redirect = url::Url::parse(&format!("http://{address}/callback")).unwrap();
+            let build: super::AuthorizationUrlBuilder = std::sync::Arc::new(|state, challenge| {
+                let mut url = url::Url::parse("https://idp.example/authorize").unwrap();
+                url.query_pairs_mut()
+                    .append_pair("state", state)
+                    .append_pair("code_challenge", challenge);
+                url
+            });
+            let task = tokio::spawn(async move {
+                super::wait_for_authorization_code_until_completed(
+                    build,
+                    &redirect,
+                    None,
+                    super::AuthorizationPage::Identity {
+                        subscription_available: false,
+                        github_available: false,
+                    },
+                )
+                .await
+            });
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let first = loop {
+                if let Ok(response) = client.get(format!("http://{address}/")).send().await {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(first.status().is_redirection());
+            let first_state = redirected_state(&first);
+            assert!(
+                OPENED_PAGES
+                    .lock()
+                    .unwrap()
+                    .contains(&format!("http://{address}/"))
+            );
+
+            // An identity provider error and an unknown state leave the sign-in
+            // open and offer a new attempt from the same page.
+            for query in [
+                format!("error=access_denied&state={first_state}"),
+                "state=stale-state&code=stale-code".to_owned(),
+            ] {
+                let response = client
+                    .get(format!("http://{address}/callback?{query}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+                assert!(response.text().await.unwrap().contains("href=\"/\""));
+                assert!(!task.is_finished());
+            }
+
+            // Reloading the page sends a new request instead of replaying one.
+            let second = client
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .unwrap();
+            let second_state = redirected_state(&second);
+            assert_ne!(first_state, second_state);
+
+            // A request from an earlier visit can still complete.
+            let response = client
+                .get(format!(
+                    "http://{address}/callback?state={first_state}&code=identity-code"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            let callback = task.await.unwrap().unwrap().unwrap();
+            assert_eq!(callback.code, "identity-code");
+            let verifier = callback.verifier.unwrap();
+            let challenge = url::Url::parse(first.headers()["location"].to_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(name, _)| name == "code_challenge")
+                .unwrap()
+                .1
+                .into_owned();
+            use base64::Engine;
+            use sha2::Digest;
+            assert_eq!(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(sha2::Sha256::digest(verifier.as_bytes())),
+                challenge
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn prompt_with_more_steps_stays_on_the_checklist() {
+        assert!(
+            AuthorizationPage::Identity {
+                subscription_available: false,
+                github_available: false,
+            }
+            .is_identity_only()
+        );
+        assert!(
+            !AuthorizationPage::Identity {
+                subscription_available: false,
+                github_available: true,
+            }
+            .is_identity_only()
+        );
+        assert!(
+            !AuthorizationPage::Identity {
+                subscription_available: true,
+                github_available: false,
+            }
+            .is_identity_only()
+        );
+        assert!(!AuthorizationPage::Subscription.is_identity_only());
     }
 
     #[tokio::test]
