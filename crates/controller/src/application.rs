@@ -19,7 +19,7 @@ use tonic::{
     service::Routes,
     transport::{Certificate, Identity, ServerTlsConfig},
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Runs the fleet, management and gateway listeners with application-owned extensions.
 /// Shared by every controller executable: enrollment/gateway setup stays here,
@@ -38,9 +38,9 @@ pub async fn run(
     // Out-of-range fleet limits fail here too, before any network setup.
     let limits = FleetLimits::from_config(&config.fleet_listener.limits)?;
     let tls = config.tls.files();
-    let (active_daemon_config, daemon_config_source) = match &config.daemon_config {
+    let (daemon_config, daemon_config_source) = match &config.daemon_config {
         Some(daemon) if let Some(path) = &daemon.path => (
-            Some(daemon_config::load(path, daemon.file_revision())?),
+            DaemonConfigStore::new(Some(daemon_config::load(path, daemon.file_revision())?)),
             DaemonConfigSource::File,
         ),
         Some(daemon) if let Some(database_config) = &daemon.database => (
@@ -48,9 +48,8 @@ pub async fn run(
             DaemonConfigSource::Database,
         ),
         Some(_) => bail!("validated daemonConfig has no source"),
-        None => (None, DaemonConfigSource::None),
+        None => (DaemonConfigStore::new(None), DaemonConfigSource::None),
     };
-    let daemon_config = DaemonConfigStore::new(active_daemon_config);
     if let Some(daemon) = &config.daemon_config {
         if let Some(path) = &daemon.path {
             daemon_config::watch(path.clone(), daemon.file_revision(), daemon_config.clone())?;
@@ -202,35 +201,81 @@ pub async fn run(
     Ok(())
 }
 
+/// Seeds an empty revision table, then loads the latest revision.
+///
+/// A latest revision this build cannot validate (after a downgrade, or when a
+/// validation rule gets stricter) does not stop the controller: the store
+/// starts empty with `reload_error` set, connected devices keep their cached
+/// configuration, and an operator can save a fixed revision from the UI.
 async fn load_database_daemon_config(
     database: &Database,
     seed_path: Option<&Path>,
-) -> anyhow::Result<Option<agentdesktop_proto::fleet::DaemonConfig>> {
-    if database.latest_daemon_config_revision().await?.is_none()
-        && let Some(path) = seed_path
-    {
-        let seed = daemon_config::load(path, 1)?;
-        let yaml =
-            String::from_utf8(seed.yaml).context("daemon configuration seed is not UTF-8")?;
-        let author = DaemonConfigAuthor {
-            kind: "seed".to_owned(),
-            issuer: String::new(),
-            subject: "seed".to_owned(),
-            client_id: None,
-            display: Some("Initial seed".to_owned()),
-        };
-        let _ = database
-            .insert_daemon_config_revision(0, &yaml, &author, "")
-            .await?;
-    }
+) -> anyhow::Result<DaemonConfigStore> {
+    let latest = database.latest_daemon_config().await?;
+    let latest = match (latest, seed_path) {
+        (None, Some(path)) => {
+            let seed = daemon_config::load(path, 1)?;
+            let yaml =
+                String::from_utf8(seed.yaml).context("daemon configuration seed is not UTF-8")?;
+            let author = DaemonConfigAuthor {
+                kind: "seed".to_owned(),
+                issuer: String::new(),
+                subject: "seed".to_owned(),
+                client_id: None,
+                display: Some("Initial seed".to_owned()),
+            };
+            let _ = database
+                .insert_daemon_config_revision(0, &yaml, &author, "")
+                .await?;
+            database.latest_daemon_config().await?
+        }
+        (Some(latest), Some(path)) => {
+            let differs = std::fs::read(path)
+                .map(|seed| seed != latest.yaml.as_bytes())
+                .unwrap_or(true);
+            if differs {
+                warn!(
+                    seed_path = %path.display(),
+                    latest_revision = latest.summary.revision,
+                    "ignoring daemon configuration seed that differs from the latest stored \
+                     revision: the seed is only imported into an empty database; edit the \
+                     configuration in the controller UI instead"
+                );
+            } else {
+                info!(
+                    seed_path = %path.display(),
+                    latest_revision = latest.summary.revision,
+                    "ignoring daemon configuration seed: the database already has revisions"
+                );
+            }
+            Some(latest)
+        }
+        (latest, None) => latest,
+    };
 
-    database
-        .latest_daemon_config()
-        .await?
-        .map(|revision| daemon_config::from_database(revision.summary.revision, revision.yaml))
-        .transpose()
+    let store = DaemonConfigStore::new(None);
+    if let Some(revision) = latest {
+        let number = revision.summary.revision;
+        match daemon_config::from_database(number, revision.yaml) {
+            Ok(config) => {
+                store.publish(config);
+            }
+            Err(error) => {
+                store.record_error(&error);
+                error!(
+                    revision = number,
+                    error = %format!("{error:#}"),
+                    "latest daemon configuration revision is invalid; not distributing \
+                     configuration until a valid revision is saved"
+                );
+            }
+        }
+    }
+    Ok(store)
 }
 
+/// Picks up revisions saved through other controller replicas that share the
+/// database. Saves on this replica publish immediately.
 pub(crate) fn spawn_database_daemon_config_poller(database: Database, store: DaemonConfigStore) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
@@ -246,6 +291,7 @@ pub(crate) fn spawn_database_daemon_config_poller(database: Database, store: Dae
                     None => 0,
                 };
                 if latest <= current {
+                    store.clear_error();
                     return Ok(());
                 }
                 let revision = database
@@ -263,10 +309,12 @@ pub(crate) fn spawn_database_daemon_config_poller(database: Database, store: Dae
                 Ok(())
             }
             .await;
-            if let Err(error) = result {
+            if let Err(error) = result
+                && store.record_error(&error)
+            {
                 warn!(
                     error = %format!("{error:#}"),
-                    "failed to poll daemon configuration revisions"
+                    "failed to poll daemon configuration revisions; retaining last good configuration"
                 );
             }
         }
@@ -293,6 +341,7 @@ mod tests {
             load_database_daemon_config(&database, None)
                 .await
                 .expect("load empty database")
+                .current()
                 .is_none()
         );
         assert!(
@@ -308,6 +357,7 @@ mod tests {
         let seeded = load_database_daemon_config(&database, Some(&seed_path))
             .await
             .expect("load seed")
+            .current()
             .expect("seeded configuration");
         assert_eq!(seeded.revision, 1);
 
@@ -315,6 +365,7 @@ mod tests {
         let still_seeded = load_database_daemon_config(&database, Some(&seed_path))
             .await
             .expect("load existing configuration")
+            .current()
             .expect("existing configuration");
         assert_eq!(still_seeded.sha256, seeded.sha256);
         assert_eq!(
@@ -324,6 +375,24 @@ mod tests {
                 .expect("read seeded revision"),
             Some(1)
         );
+
+        let author = DaemonConfigAuthor {
+            kind: "local".to_owned(),
+            issuer: String::new(),
+            subject: "test".to_owned(),
+            client_id: None,
+            display: None,
+        };
+        database
+            .insert_daemon_config_revision(1, "fieldFromANewerController: true\n", &author, "")
+            .await
+            .expect("insert revision this build cannot validate")
+            .expect("revision inserted");
+        let degraded = load_database_daemon_config(&database, None)
+            .await
+            .expect("an invalid stored revision does not stop the controller");
+        assert!(degraded.current().is_none());
+        assert!(degraded.reload_error().is_some());
 
         drop(database);
         std::fs::remove_dir_all(directory).expect("remove test directory");

@@ -298,6 +298,8 @@ function UsagePage() {
   );
 }
 
+const ROLLOUT_POLL_LIMIT_MS = 5 * 60_000;
+
 function ConfigurationPage() {
   const { request, session } = useAuth();
   const [refreshKey, setRefreshKey] = useState(0);
@@ -308,15 +310,22 @@ function ConfigurationPage() {
     [],
   );
   const [lastHistoryPageSize, setLastHistoryPageSize] = useState(0);
+  const [rollout, setRollout] = useState<{
+    revision: number;
+    startedAt: number;
+  } | null>(null);
   const query = useApi<ActiveDaemonConfig>("/api/v1/daemon-config");
   const devicesQuery = useApi<Device[]>("/api/v1/devices", devicesRefreshKey);
   const historyPath =
     query.data?.source === "database"
-      ? `/api/v1/daemon-config/revisions?limit=50&refresh=${refreshKey}${
+      ? `/api/v1/daemon-config/revisions?limit=50${
           historyBefore === null ? "" : `&before=${historyBefore}`
         }`
       : null;
-  const historyQuery = useApi<DaemonConfigRevisionList>(historyPath);
+  const historyQuery = useApi<DaemonConfigRevisionList>(
+    historyPath,
+    refreshKey,
+  );
   const detailPath =
     selectedRevision === null
       ? null
@@ -333,14 +342,28 @@ function ConfigurationPage() {
   );
   const historyPage = historyQuery.data?.revisions;
 
+  // Polls the full device list only while a saved revision is rolling out,
+  // and gives up after a while so devices that stay offline don't keep it
+  // going. A per-revision summary endpoint would avoid fetching every device.
+  const rolloutPending =
+    rollout !== null &&
+    (devicesQuery.data?.some(
+      (device) =>
+        device.config_revision !== rollout.revision ||
+        (device.config_state !== 1 && device.config_state !== 2),
+    ) ??
+      true);
   useEffect(() => {
-    if (query.data?.source !== "database") return;
-    const timer = window.setInterval(
-      () => setDevicesRefreshKey((current) => current + 1),
-      10_000,
-    );
+    if (!rollout || !rolloutPending) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() - rollout.startedAt > ROLLOUT_POLL_LIMIT_MS) {
+        setRollout(null);
+        return;
+      }
+      setDevicesRefreshKey((current) => current + 1);
+    }, 10_000);
     return () => window.clearInterval(timer);
-  }, [query.data?.source]);
+  }, [rollout, rolloutPending]);
 
   useEffect(() => {
     if (!historyPage) return;
@@ -350,7 +373,12 @@ function ConfigurationPage() {
     setLastHistoryPageSize(historyPage.length);
   }, [historyPage, historyBefore]);
 
-  function refreshConfiguration() {
+  function refreshConfiguration(savedRevision: number | null) {
+    setRollout(
+      savedRevision === null
+        ? null
+        : { revision: savedRevision, startedAt: Date.now() },
+    );
     setHistoryBefore(null);
     setHistoryRows([]);
     setLastHistoryPageSize(0);

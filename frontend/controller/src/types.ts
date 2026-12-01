@@ -191,6 +191,7 @@ export type ActiveDaemonConfig = {
   created_at: number | null;
   author: DaemonConfigAuthor | null;
   message: string | null;
+  served_revision?: number | null;
   reload_error: string | null;
   changed?: boolean;
 };

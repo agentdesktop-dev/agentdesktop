@@ -43,7 +43,7 @@ export interface DatabaseConfigurationEditorProps {
   onSelectRevision: (revision: number | null) => void;
   onSave: (request: SaveDaemonConfig) => Promise<ActiveDaemonConfig>;
   onLoadLatest: () => Promise<ActiveDaemonConfig>;
-  onSaved: () => void;
+  onSaved: (revision: number | null) => void;
 }
 
 export function DatabaseConfigurationEditor({
@@ -191,7 +191,7 @@ export function DatabaseConfigurationEditor({
       setReviewOpen(false);
       setConflict(null);
       setSavedRevision(saved.revision);
-      onSaved();
+      onSaved(saved.revision);
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 409) {
         try {
@@ -269,6 +269,18 @@ export function DatabaseConfigurationEditor({
             : `Revision ${activeConfig.revision}`}
         </span>
       </section>
+
+      {activeConfig.reload_error && (
+        <p className="config-notice config-error" role="alert">
+          <CircleAlert size={14} />
+          {activeConfig.served_revision == null
+            ? "This controller is not distributing a configuration: "
+            : activeConfig.served_revision !== activeConfig.revision
+              ? `This controller is still serving revision ${activeConfig.served_revision}: `
+              : ""}
+          {activeConfig.reload_error}
+        </p>
+      )}
 
       {error && (
         <p className="config-notice config-error" role="alert">

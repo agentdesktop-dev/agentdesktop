@@ -25,9 +25,13 @@ devices, and the management UI is read-only.
 
 To opt in to database-backed editing, set `daemonConfigMode: database`. The
 same `daemonConfig` value then becomes an optional one-time seed: it is
-imported only when the database has no configuration revisions. If omitted,
-the controller starts without an active configuration and publishes nothing
-until an administrator saves one in the management UI.
+imported only when the database has no configuration revisions; later changes
+to `daemonConfig` are ignored (the controller logs a warning when they differ
+from the latest revision). If omitted, the controller starts without an active
+configuration and publishes nothing until an administrator saves one in the
+management UI. If the latest stored revision fails validation at startup (for
+example after a downgrade), the controller still starts, distributes nothing
+new, and shows the error in the editor until a valid revision is saved.
 
 ```yaml
 daemonConfigMode: database
@@ -42,8 +46,8 @@ configuration through the management API. In database mode, edits and restores
 are recorded as new revisions and shared by controller replicas. The save
 review warns if any enrolled daemon reports an older version than the
 controller. Saving is still allowed, but older daemons may not understand new
-configuration fields. The UI refreshes device rollout status while the editor
-is open. Apply builder changes to the draft before saving; the UI warns before
+configuration fields. After a save, the UI refreshes device rollout status
+until every device reports the new revision, for up to five minutes. Apply builder changes to the draft before saving; the UI warns before
 discarding unapplied changes. If a save requires fresh authentication, sign in
 in the new tab and return to the editor to retry without losing the draft.
 

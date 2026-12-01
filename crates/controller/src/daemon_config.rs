@@ -43,10 +43,7 @@ impl DaemonConfigStore {
     }
 
     pub(crate) fn publish(&self, next: DaemonConfig) -> bool {
-        *self
-            .reload_error
-            .write()
-            .expect("daemon-config reload status lock poisoned") = None;
+        self.clear_error();
         self.sender.send_if_modified(|current| {
             if current.as_ref().is_some_and(|current| {
                 current.revision > next.revision
@@ -59,11 +56,24 @@ impl DaemonConfigStore {
         })
     }
 
-    fn record_error(&self, error: &anyhow::Error) {
+    /// Records a failed load; returns whether the message differs from the
+    /// previously recorded one, so repeated failures can be logged once.
+    pub(crate) fn record_error(&self, error: &anyhow::Error) -> bool {
+        let message = format!("{error:#}");
+        let mut current = self
+            .reload_error
+            .write()
+            .expect("daemon-config reload status lock poisoned");
+        let changed = current.as_deref() != Some(message.as_str());
+        *current = Some(message);
+        changed
+    }
+
+    pub(crate) fn clear_error(&self) {
         *self
             .reload_error
             .write()
-            .expect("daemon-config reload status lock poisoned") = Some(format!("{error:#}"));
+            .expect("daemon-config reload status lock poisoned") = None;
     }
 }
 

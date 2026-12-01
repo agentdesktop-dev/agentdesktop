@@ -571,7 +571,7 @@ async fn management_routes_check_precise_operations() {
         (
             Method::GET,
             "/api/v1/daemon-config/revisions/3",
-            "daemon-config.read 3",
+            "daemon-config.read",
         ),
         (Method::GET, "/api/v1/settings", "settings.read"),
         (Method::GET, "/api/v1/usage", "usage.read"),

@@ -31,6 +31,7 @@ const active: ActiveDaemonConfig = {
 let reported = false;
 let devicesFail = false;
 let activeRequests = 0;
+let deviceRequests = 0;
 
 const meta = {
   title: "Controller/Configuration page",
@@ -44,6 +45,7 @@ const meta = {
     reported = false;
     devicesFail = false;
     activeRequests = 0;
+    deviceRequests = 0;
     const interval = globalThis.setInterval.bind(globalThis);
     const timer = spyOn(globalThis, "setInterval").mockImplementation(
       (handler, timeout, ...args) =>
@@ -54,6 +56,7 @@ const meta = {
         const path = new URL(String(input), window.location.origin).pathname;
         if (path === "/auth/session") return Response.json(session);
         if (path === "/api/v1/devices") {
+          deviceRequests += 1;
           if (devicesFail) {
             return Response.json(
               { error: "devices_unavailable" },
@@ -107,15 +110,36 @@ export const RefreshesRolloutWithoutUnmountingEditor: Story = {
     );
     await expect(await canvas.findByText("Revision 8 saved")).toBeVisible();
     await expect(canvas.getByText("1 not reported")).toBeVisible();
-    reported = true;
-    await expect(await canvas.findByText("1 applied")).toBeVisible();
-    await expect(canvas.getByText("Revision 8 saved")).toBeVisible();
-    await expect(activeRequests).toBe(1);
     devicesFail = true;
     await expect(
       await canvas.findByText(/Could not refresh device status/),
     ).toBeVisible();
     await expect(canvas.getByText("Revision 8 saved")).toBeVisible();
+    devicesFail = false;
+    reported = true;
+    await expect(await canvas.findByText("1 applied")).toBeVisible();
+    await expect(canvas.getByText("Revision 8 saved")).toBeVisible();
+    await expect(activeRequests).toBe(1);
+    const requestsAfterRollout = deviceRequests;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await expect(deviceRequests).toBe(requestsAfterRollout);
+  },
+};
+
+export const ReportsRevisionThisReplicaServes: Story = {
+  beforeEach: () => {
+    Object.assign(active, {
+      served_revision: 6,
+      reload_error: "validate stored daemon configuration: unknown field",
+    });
+    return () => {
+      Object.assign(active, { served_revision: undefined, reload_error: null });
+    };
+  },
+  play: async ({ canvas }) => {
+    await expect(
+      await canvas.findByText(/still serving revision 6: validate stored/),
+    ).toBeVisible();
   },
 };
 

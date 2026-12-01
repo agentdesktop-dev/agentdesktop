@@ -192,6 +192,10 @@ pub(super) struct ActiveDaemonConfig {
     created_at: Option<i64>,
     author: Option<DaemonConfigAuthor>,
     message: Option<String>,
+    /// Revision this controller replica is distributing to its devices. In
+    /// database mode it can lag `revision` (the latest saved) when this
+    /// replica could not load it; `reload_error` then says why.
+    served_revision: Option<u64>,
     reload_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<bool>,
@@ -274,7 +278,11 @@ pub(super) async fn update_daemon_config(
     if let Some(latest) = latest
         && latest.yaml == request.yaml
     {
-        return Ok(Json(active_database_daemon_config(latest, Some(false))?));
+        return Ok(Json(active_database_daemon_config(
+            &state,
+            latest,
+            Some(false),
+        )));
     }
 
     let author = principal_as_config_author(auth.principal());
@@ -304,7 +312,11 @@ pub(super) async fn update_daemon_config(
         sha256 = %inserted.summary.sha256,
         "daemon configuration saved"
     );
-    Ok(Json(active_database_daemon_config(inserted, Some(true))?))
+    Ok(Json(active_database_daemon_config(
+        &state,
+        inserted,
+        Some(true),
+    )))
 }
 
 #[derive(Deserialize)]
@@ -358,11 +370,10 @@ pub(super) async fn daemon_config_revision(
 ) -> Result<Json<DaemonConfigRevision>, HandlerError> {
     let revision_i64 =
         i64::try_from(revision).map_err(|_| HandlerError::BadRequest("invalid_request"))?;
-    let revision_resource = revision.to_string();
     auth.require(AccessRequest {
         verb: Verb::Read,
         resource_class: authorization::DAEMON_CONFIG,
-        resource: Some(&revision_resource),
+        resource: None,
     })
     .await?;
     if state.daemon_config_source != super::DaemonConfigSource::Database {
@@ -379,7 +390,7 @@ pub(super) async fn daemon_config_revision(
 async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonConfig, HandlerError> {
     match state.daemon_config_source {
         super::DaemonConfigSource::Database => match state.database.latest_daemon_config().await? {
-            Some(revision) => active_database_daemon_config(revision, None),
+            Some(revision) => Ok(active_database_daemon_config(state, revision, None)),
             None => Ok(ActiveDaemonConfig {
                 controller_version: agentdesktop_core::VERSION,
                 config: None,
@@ -391,7 +402,8 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
                 created_at: None,
                 author: None,
                 message: None,
-                reload_error: None,
+                served_revision: None,
+                reload_error: state.daemon_config.reload_error(),
                 changed: None,
             }),
         },
@@ -413,6 +425,7 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
                         created_at: None,
                         author: None,
                         message: None,
+                        served_revision: Some(active.revision),
                         reload_error: state.daemon_config.reload_error(),
                         changed: None,
                     })
@@ -428,6 +441,7 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
                     created_at: None,
                     author: None,
                     message: None,
+                    served_revision: None,
                     reload_error: state.daemon_config.reload_error(),
                     changed: None,
                 }),
@@ -444,34 +458,40 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
             created_at: None,
             author: None,
             message: None,
+            served_revision: None,
             reload_error: None,
             changed: None,
         }),
     }
 }
 
+/// Describes the latest saved revision alongside what this replica serves.
+///
+/// A latest revision this build cannot parse is still returned (with `config`
+/// unset) so the editor can load and fix it.
 fn active_database_daemon_config(
+    state: &ManagementState,
     revision: DaemonConfigRevision,
     changed: Option<bool>,
-) -> Result<ActiveDaemonConfig, HandlerError> {
-    let config = agentdesktop_core::config::parse_daemon(&revision.yaml)?;
-    Ok(ActiveDaemonConfig {
+) -> ActiveDaemonConfig {
+    let config = agentdesktop_core::config::parse_daemon(&revision.yaml)
+        .ok()
+        .and_then(|config| serde_json::to_value(config).ok());
+    ActiveDaemonConfig {
         controller_version: agentdesktop_core::VERSION,
-        config: Some(serde_json::to_value(config)?),
+        config,
         yaml: Some(revision.yaml),
-        revision: Some(
-            u64::try_from(revision.summary.revision)
-                .context("daemon configuration revision is out of range")?,
-        ),
+        revision: u64::try_from(revision.summary.revision).ok(),
         sha256: Some(revision.summary.sha256),
         source: Some("database"),
         writable: true,
         created_at: Some(revision.summary.created_at),
         author: Some(revision.summary.author),
         message: Some(revision.summary.message),
-        reload_error: None,
+        served_revision: state.daemon_config.current().map(|config| config.revision),
+        reload_error: state.daemon_config.reload_error(),
         changed,
-    })
+    }
 }
 
 fn principal_as_config_author(
