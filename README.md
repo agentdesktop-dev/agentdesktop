@@ -881,6 +881,69 @@ itself (streams per connection, protocol-error resets, keepalive PINGs), a
 message from the controller over `maxMessageBytes`, and a held-back device
 message larger than the 1 MiB HTTP/2 stream window are not counted.
 
+The same endpoint serves fleet health, recorded on the same meter:
+
+| Instrument | Prometheus name | Kind | Attributes |
+| --- | --- | --- | --- |
+| `agentdesktop.devices` | `agentdesktop_devices` | up-down counter | `os.type`, `agentdesktop.agent.version`, `agentdesktop.device.config.state`, `agentdesktop.device.last_seen` |
+| `agentdesktop.config.revision` | `agentdesktop_config_revision` | gauge | none |
+| `agentdesktop.inventory.items` | `agentdesktop_inventory_items` | up-down counter | `agentdesktop.inventory.kind` (`mcp_server`, `skill`) |
+| `agentdesktop.device.streams` | `agentdesktop_device_streams` | up-down counter | none |
+| `agentdesktop.device.messages` | `agentdesktop_device_messages_total` | counter | `agentdesktop.device.message.type`; `error.type` when storing the message failed |
+| `agentdesktop.telemetry.events` | `agentdesktop_telemetry_events_total` | counter | `event.name` (`session.new`, `tool.use`) |
+
+Device and inventory counts are additive across attribute sets, so they are
+up-down counters: over OTLP a backend sums them. Prometheus exposes them as
+gauges.
+
+Attribute values are a fixed set; nothing a device sends is recorded as it is.
+`os.type` is `darwin`, `linux`, `windows` or `unknown`. The agent version is
+kept only when it is `MAJOR.MINOR.PATCH` with an optional short pre-release, and
+is `unknown` otherwise. `agentdesktop.device.config.state` is `applied`,
+`failed` or `unreported`, and `agentdesktop.device.last_seen` is `online` (seen
+in the last 90 seconds, as in the management UI), `1h`, `24h`, `older` or
+`never`. Hostnames, users, device IDs and tool or MCP server names are never
+recorded.
+
+The device and inventory counts and the configuration revision come from the
+database, which the controller reads every 30 seconds, not on each scrape. If
+that read fails or takes longer than 20 seconds, they are left out of the scrape
+until it succeeds again; the counters are still served. The counters and the
+stream count live in memory and start from zero when the controller restarts.
+
+Every replica reads the same database, so each reports the same
+`agentdesktop_devices`, `agentdesktop_config_revision` and
+`agentdesktop_inventory_items`. Average those across replicas, then sum:
+
+```promql
+sum by (os_type) (avg without (instance, pod) (agentdesktop_devices))
+```
+
+`agentdesktop_device_streams` and the two counters are per replica, so sum them
+directly.
+
+To push the metrics over OTLP as well, set the standard OpenTelemetry variables
+on the controller, for example
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4317`. Push is on only when
+`OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set;
+`OTEL_METRICS_EXPORTER=none` or `OTEL_SDK_DISABLED=true` turn it off. It works
+with or without `metricsListener`.
+
+- **gRPC only.** Any other `OTEL_EXPORTER_OTLP_PROTOCOL` (or
+  `..._METRICS_PROTOCOL`) value, such as `http/protobuf`, stops the controller
+  at startup with an error naming the variable.
+- **Plaintext or TLS.** An `http://` endpoint is plaintext; `https://` uses TLS
+  and trusts the platform's root certificates and Mozilla's embedded roots, so
+  it works in an image without a CA bundle. For a collector behind a private CA,
+  point `OTEL_EXPORTER_OTLP_CERTIFICATE` (or `..._METRICS_CERTIFICATE`) at the
+  CA's PEM file; an unreadable file stops the controller at startup.
+- **Failures are logged.** An export that fails (an untrusted certificate, an
+  unreachable collector) is logged; it never affects the fleet API.
+- Headers, timeout and compression use the standard `OTEL_EXPORTER_OTLP_*`
+  variables. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` set the
+  resource, which defaults to `service.name=agentdesktop-controller` and
+  carries `service.version`; `OTEL_SERVICE_NAME` wins over both.
+
 The controller management UI/API accepts unauthenticated access only on a
 loopback `adminListener.listen` address (default `127.0.0.1:8080`), and rejects
 cross-site browser mutations and non-loopback `Host` headers. Reach it remotely

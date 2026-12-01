@@ -5,6 +5,15 @@
 //! open on each listener. Their attributes come from fixed sets (listener,
 //! limit, outcome), never from a client address or device, so the number of
 //! series stays small whatever the fleet does.
+//!
+//! The fleet instruments (devices, streams, messages, telemetry events) live in
+//! [`fleet`] on the same meter. The same provider can also push over OTLP and
+//! take its resource from the `OTEL_*` variables; see [`otlp`].
+
+mod fleet;
+mod otlp;
+
+pub use fleet::{FleetMetrics, message};
 
 use std::sync::Arc;
 
@@ -20,7 +29,10 @@ use opentelemetry::{
     KeyValue,
     metrics::{Counter, Meter, MeterProvider as _, UpDownCounter},
 };
-use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider};
+use opentelemetry_sdk::{
+    Resource,
+    metrics::{PeriodicReader, SdkMeterProvider},
+};
 use prometheus::{Encoder as _, Registry, TextEncoder};
 
 /// The controller's meter provider and the Prometheus registry its reader
@@ -29,29 +41,67 @@ pub struct Telemetry {
     provider: SdkMeterProvider,
     registry: Registry,
     limits: LimitMetrics,
+    fleet: FleetMetrics,
+    /// Whether an OTLP exporter reads the provider.
+    pushing: bool,
 }
 
 impl Telemetry {
+    /// Telemetry for the Prometheus endpoint only, with the default resource.
     pub fn new() -> anyhow::Result<Self> {
+        Self::build(None, otlp::resource(None, &[]))
+    }
+
+    /// Telemetry configured from the environment: the resource from
+    /// `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`, and an OTLP push
+    /// when an OTLP endpoint is set. `serving` says whether the Prometheus
+    /// endpoint is served. `None` when neither is, so nothing records.
+    pub fn from_env(serving: bool) -> anyhow::Result<Option<Self>> {
+        let otlp = otlp::settings_from_env()?;
+        if !serving && otlp.is_none() {
+            return Ok(None);
+        }
+        if let Some(settings) = &otlp {
+            tracing::info!(endpoint = %settings.endpoint, "pushing controller metrics over OTLP/gRPC");
+        }
+        Self::build(otlp, otlp::resource_from_env()).map(Some)
+    }
+
+    fn build(otlp: Option<otlp::OtlpSettings>, resource: Resource) -> anyhow::Result<Self> {
         let registry = Registry::new();
-        let reader = opentelemetry_prometheus::exporter()
+        let prometheus = opentelemetry_prometheus::exporter()
             .with_registry(registry.clone())
             .build()
             .context("build the Prometheus metrics exporter")?;
-        let resource = Resource::builder_empty()
-            .with_attribute(KeyValue::new("service.name", "agentdesktop-controller"))
-            .with_attribute(KeyValue::new("service.version", agentdesktop_core::VERSION))
-            .build();
-        let provider = SdkMeterProvider::builder()
+        let mut builder = SdkMeterProvider::builder()
             .with_resource(resource)
-            .with_reader(reader)
-            .build();
-        let limits = LimitMetrics::new(&provider.meter("agentdesktop-controller"));
+            .with_reader(prometheus);
+        let pushing = otlp.is_some();
+        if let Some(settings) = otlp {
+            let exporter = otlp::exporter(&settings)?;
+            builder = builder.with_reader(PeriodicReader::builder(exporter).build());
+        }
+        let provider = builder.build();
+        let meter = provider.meter("agentdesktop-controller");
+        let limits = LimitMetrics::new(&meter);
+        let fleet = FleetMetrics::new(&meter);
         Ok(Self {
             provider,
             registry,
             limits,
+            fleet,
+            pushing,
         })
+    }
+
+    /// Whether the metrics leave the process by OTLP push.
+    pub fn pushing(&self) -> bool {
+        self.pushing
+    }
+
+    /// The fleet instruments, for the fleet service and the refresh task.
+    pub fn fleet(&self) -> FleetMetrics {
+        self.fleet.clone()
     }
 
     /// The limit instruments, for the listeners and the fleet service.

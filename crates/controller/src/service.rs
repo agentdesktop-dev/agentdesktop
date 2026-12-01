@@ -33,7 +33,7 @@ use crate::{
     },
     gateway_jwt::GatewayJwtIssuer,
     management::auth::authorization::DEVICES,
-    metrics::{Limit, LimitMetrics, ListenerMetrics, Outcome as MetricOutcome},
+    metrics::{self, FleetMetrics, Limit, LimitMetrics, ListenerMetrics, Outcome as MetricOutcome},
     oidc::{CompletedEnrollment, EnrollmentCredential, OidcPrincipal, OidcProvider},
 };
 
@@ -55,6 +55,7 @@ pub struct FleetAgentService {
     gateway_jwt_issuer: Option<GatewayJwtIssuer>,
     device_certificate_issuer: Option<DeviceCertificateIssuer>,
     usage_enabled: bool,
+    fleet_metrics: FleetMetrics,
     enrollment: EnrollmentLimiter,
     device_streams: DeviceStreams,
     audit: AuditLog,
@@ -84,6 +85,7 @@ impl FleetAgentService {
             usage_enabled: false,
             enrollment: EnrollmentLimiter::new(limits, metrics),
             device_streams: DeviceStreams::new(limits, metrics),
+            fleet_metrics: FleetMetrics::disabled(),
         }
     }
 
@@ -96,6 +98,12 @@ impl FleetAgentService {
     /// Accepts operator-signed enrollment tokens in place of a user sign-in.
     pub fn with_enrollment_tokens(mut self, tokens: Option<EnrollmentTokens>) -> Self {
         self.enrollment_tokens = tokens;
+        self
+    }
+
+    /// Reports stream and device-message activity to `fleet_metrics`.
+    pub fn with_fleet_metrics(mut self, fleet_metrics: FleetMetrics) -> Self {
+        self.fleet_metrics = fleet_metrics;
         self
     }
 
@@ -326,10 +334,14 @@ impl FleetAgent for FleetAgentService {
             responses,
             database: self.database.clone(),
             enrolled: principal,
+            fleet_metrics: self.fleet_metrics.clone(),
             access,
         };
         tokio::spawn(session.run());
-        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+        Ok(Response::new(Box::pin(
+            self.fleet_metrics
+                .track_stream(ReceiverStream::new(receiver)),
+        )))
     }
 }
 
@@ -348,6 +360,7 @@ struct ConnectSession {
     database: Database,
     /// How the device enrolled, as loaded when the stream opened.
     enrolled: DevicePrincipal,
+    fleet_metrics: FleetMetrics,
     /// The identity provider and the access token the stream opened with.
     /// `None` for a device enrolled with a token.
     access: Option<(OidcProvider, String)>,
@@ -475,7 +488,19 @@ impl ConnectSession {
                 "hello does not match the device certificate",
             ));
         }
-        if let Err(error) = handle_agent_message(&self.database, &self.device_id, message).await {
+        let message_type = message_type(&message);
+        let stored = handle_agent_message(
+            &self.database,
+            &self.fleet_metrics,
+            &self.device_id,
+            message,
+        )
+        .await;
+        self.fleet_metrics.message(
+            message_type,
+            stored.is_err().then_some(metrics::message::STORE_FAILED),
+        );
+        if let Err(error) = stored {
             error!(%error, device_id = %self.device_id, "failed to store device state");
             return ControlFlow::Break(());
         }
@@ -851,8 +876,23 @@ fn device_id_from_certificate(certificate_der: &[u8]) -> Result<String, Status> 
     Ok(device_id.to_owned())
 }
 
+/// The `agentdesktop.device.message.type` attribute for a device message: a
+/// constant, never anything the device sent.
+fn message_type(message: &AgentMessage) -> &'static str {
+    use metrics::message;
+    match &message.message {
+        Some(agent_message::Message::Hello(_)) => message::HELLO,
+        Some(agent_message::Message::Heartbeat(_)) => message::HEARTBEAT,
+        Some(agent_message::Message::Inventory(_)) => message::INVENTORY,
+        Some(agent_message::Message::ConfigStatus(_)) => message::CONFIG_STATUS,
+        Some(agent_message::Message::Telemetry(_)) => message::TELEMETRY,
+        None => message::OTHER,
+    }
+}
+
 async fn handle_agent_message(
     database: &Database,
+    fleet_metrics: &FleetMetrics,
     device_id: &str,
     message: AgentMessage,
 ) -> anyhow::Result<()> {
@@ -908,7 +948,8 @@ async fn handle_agent_message(
             }
         }
         Some(agent_message::Message::Telemetry(event)) => {
-            database.insert_telemetry(device_id, &event).await?;
+            let event_type = database.insert_telemetry(device_id, &event).await?;
+            fleet_metrics.telemetry_event(event_type);
             debug!(device_id, "stored telemetry event");
         }
         None => {}

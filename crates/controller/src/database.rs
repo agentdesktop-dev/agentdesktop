@@ -603,6 +603,33 @@ impl Database {
         }))
     }
 
+    /// Closes the connection pool; later queries fail. Lets tests simulate the
+    /// database going away.
+    #[cfg(test)]
+    pub(crate) async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Counts the MCP servers and skills reported across all devices.
+    pub async fn inventory_totals(&self) -> anyhow::Result<(usize, usize)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT mcp_servers_json, skills_json FROM discoveries")
+                .fetch_all(&self.pool)
+                .await
+                .context("load inventory for metrics")?;
+        let count = |json: &str| {
+            serde_json::from_str::<Vec<serde::de::IgnoredAny>>(json)
+                .map(|items| items.len())
+                .context("count reported inventory")
+        };
+        let (mut mcp_servers, mut skills) = (0, 0);
+        for (mcp_servers_json, skills_json) in &rows {
+            mcp_servers += count(mcp_servers_json)?;
+            skills += count(skills_json)?;
+        }
+        Ok((mcp_servers, skills))
+    }
+
     /// Runs in the caller's transaction, which also records the deletion's audit
     /// completion (see `Context::mutate`).
     pub async fn delete_device(
@@ -809,7 +836,7 @@ impl Database {
         &self,
         device_id: &str,
         telemetry: &TelemetryEvent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<&'static str> {
         let (event_type, payload) =
             match telemetry.event.as_ref().context("telemetry has no event")? {
                 telemetry_event::Event::SessionNew(event) => {
@@ -870,7 +897,7 @@ impl Database {
         .execute(&self.pool)
         .await
         .context("store telemetry event")?;
-        Ok(())
+        Ok(event_type)
     }
 
     async fn recent_telemetry(

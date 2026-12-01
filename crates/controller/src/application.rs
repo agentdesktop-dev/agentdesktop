@@ -9,7 +9,7 @@ use crate::{
     gateway_jwt::{self, GatewayJwtIssuer},
     http_listener::{HttpListener, HttpListenerLimits, HttpListenerTls},
     management::{self, Settings, State},
-    metrics::{LimitMetrics, Telemetry},
+    metrics::{FleetMetrics, LimitMetrics, Telemetry},
     oidc::OidcProvider,
     service::FleetAgentService,
 };
@@ -47,6 +47,11 @@ pub async fn run(
     let daemon_config = DaemonConfigStore::new(daemon_config);
     if let Some(daemon) = &config.daemon_config {
         daemon_config::watch(daemon.path.clone(), daemon.revision, daemon_config.clone())?;
+    }
+    if metrics.telemetry.is_some() {
+        metrics
+            .fleet
+            .spawn_refresh(database.clone(), daemon_config.clone());
     }
     let oidc = &config.oidc;
     if oidc.issuer.starts_with("http://") {
@@ -134,6 +139,7 @@ pub async fn run(
         &metrics.limits,
     )
     .with_audit(audit)
+    .with_fleet_metrics(metrics.fleet.clone())
     .with_enrollment_tokens(enrollment_tokens)
     .with_usage_collection(usage_ingest.is_some());
 
@@ -207,23 +213,29 @@ pub async fn run(
 }
 
 /// The controller's metrics, recorded only when the metrics listener serves
-/// them.
+/// them or an OTLP endpoint is set.
 struct Metrics {
     telemetry: Option<Arc<Telemetry>>,
     /// The instruments for the listeners and the fleet service: no-ops without
-    /// a metrics listener.
+    /// a metrics listener or an OTLP endpoint.
     limits: LimitMetrics,
+    fleet: FleetMetrics,
 }
 
 impl Metrics {
     fn new(listener: Option<&ControllerMetricsListener>) -> anyhow::Result<Self> {
-        let telemetry = listener
-            .map(|_| Telemetry::new().map(Arc::new))
-            .transpose()?;
+        let telemetry = Telemetry::from_env(listener.is_some())?.map(Arc::new);
         let limits = telemetry
             .as_ref()
             .map_or_else(LimitMetrics::disabled, |telemetry| telemetry.limits());
-        Ok(Self { telemetry, limits })
+        let fleet = telemetry
+            .as_ref()
+            .map_or_else(FleetMetrics::disabled, |telemetry| telemetry.fleet());
+        Ok(Self {
+            telemetry,
+            limits,
+            fleet,
+        })
     }
 
     /// Binds the metrics listener, which counts its own connections too.
