@@ -46,8 +46,8 @@ jobs:
 
           VERSION="${VERSION_INPUT}"
           VERSION="${VERSION#v}"
-          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Version must be SemVer (for example, 1.2.3 or v1.2.3)" >&2
+          if [[ ! "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Version must be MAJOR.MINOR.PATCH with no pre-release or build suffix (for example, 1.2.3 or v1.2.3); got '${VERSION_INPUT}'" >&2
             exit 1
           fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
