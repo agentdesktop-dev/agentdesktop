@@ -128,7 +128,7 @@ jobs:
             - Agentdesktop binaries for amd64 and arm64 on Linux, macOS, and Windows are attached below.
             - Headless Linux binaries (`agentdesktop-headless-linux-*`) run the daemon and CLI without the desktop UI. They are statically linked and run on any Linux, including RHEL 8.
             - Signed Windows MSI installers for amd64 and arm64 are attached below.
-            - Notarized macOS PKG installers for amd64 and arm64 are attached below.
+            - Notarized macOS PKG installers for amd64 and arm64 are attached below, plus DMGs that wrap the same PKG.
             - Linux binaries include keyless Sigstore build provenance. Verify a downloaded binary with `gh attestation verify <FILE> --repo ${{ github.repository }}`.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
