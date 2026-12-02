@@ -219,3 +219,46 @@ export type DaemonConfigRevision = DaemonConfigRevisionSummary & {
 export type DaemonConfigRevisionList = {
   revisions: DaemonConfigRevisionSummary[];
 };
+
+export type AuditOutcome =
+  | "denied"
+  | "succeeded"
+  | "failed"
+  | "not_found"
+  | "unaudited";
+
+/** One stored `agentdesktop.audit.v1` event, as the audit API serves it. */
+export type AuditEvent = {
+  schema: string;
+  id: string;
+  seq: number;
+  time: string;
+  event: string;
+  actor: {
+    kind: "local" | "human" | "service" | "device" | "enrollment_token";
+    issuer: string;
+    subject: string;
+    client_id?: string;
+    claims_verified_at?: number;
+    email?: string;
+    name?: string;
+  };
+  action: string | null;
+  target: { class: string; id: string | null; name?: string } | null;
+  outcome: AuditOutcome;
+  reason?: string;
+  status?: number;
+  request?: {
+    id: string;
+    method: string;
+    path: string;
+    peer?: string;
+    forwarded_for?: string;
+    user_agent?: string;
+  };
+};
+
+export type AuditPage = {
+  events: AuditEvent[];
+  next_before: number | null;
+};

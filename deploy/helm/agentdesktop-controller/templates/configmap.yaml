@@ -30,11 +30,23 @@ data:
     gatewayJwt:
 {{ toYaml . | indent 6 }}
     {{- end }}
+    {{- with .Values.audit }}
+    audit:
+{{ toYaml . | indent 6 }}
+    {{- end }}
     {{- if include "agentdesktop-controller.gatewayListenerEnabled" . }}
     gatewayListener:
       listen: 0.0.0.0:{{ .Values.gatewayListener.port }}
       tls: {{ .Values.gatewayListener.tls }}
       {{- with .Values.gatewayListener.limits }}
+      limits:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if .Values.metricsListener.enabled }}
+    metricsListener:
+      listen: 0.0.0.0:{{ .Values.metricsListener.port }}
+      {{- with .Values.metricsListener.limits }}
       limits:
 {{ toYaml . | indent 8 }}
       {{- end }}

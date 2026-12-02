@@ -1,5 +1,9 @@
 use anyhow::Context;
-use sqlx::{AnyPool, any::AnyPoolOptions};
+use sqlx::{
+    AnyPool,
+    any::AnyPoolOptions,
+    migrate::{Migration, Migrator},
+};
 use std::{collections::BTreeMap, path::PathBuf};
 
 use agentdesktop_core::model::{LocalModel, McpServer, ModelRuntime, Skill};
@@ -14,6 +18,8 @@ use crate::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+pub mod audit;
 
 #[derive(Clone)]
 pub struct Database {
@@ -371,15 +377,42 @@ pub(crate) fn readable_name(idp_claims: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Every file in `migrations/`. Most run on every database; see [`migrator`].
+static MIGRATIONS: Migrator = sqlx::migrate!();
+
+/// Database-specific migration files end in `_sqlite` or `_postgres` (e.g.
+/// `0007_admin_audit_sqlite.sql` and `0007_admin_audit_postgres.sql`, with the same
+/// version) and run only on that database. All other files run on both.
+fn migrator(url: &str) -> anyhow::Result<Migrator> {
+    let backend = if url.starts_with("postgres") {
+        "postgres"
+    } else if url.starts_with("sqlite") {
+        "sqlite"
+    } else {
+        anyhow::bail!("unsupported database URL; expected sqlite: or postgres:");
+    };
+    let applies = |migration: &&Migration| match ["sqlite", "postgres"]
+        .into_iter()
+        .find(|only| migration.description.ends_with(&format!(" {only}")))
+    {
+        Some(only) => only == backend,
+        None => true,
+    };
+    Ok(Migrator::with_migrations(
+        MIGRATIONS.iter().filter(applies).cloned().collect(),
+    ))
+}
+
 impl Database {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        let migrator = migrator(url)?;
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(10)
             .connect(url)
             .await
             .with_context(|| format!("connect to database {url}"))?;
-        sqlx::migrate!()
+        migrator
             .run(&pool)
             .await
             .context("run database migrations")?;
@@ -396,12 +429,19 @@ impl Database {
     }
 
     pub async fn latest_daemon_config(&self) -> anyhow::Result<Option<DaemonConfigRevision>> {
+        let mut connection = self.pool.acquire().await?;
+        Self::latest_daemon_config_in(&mut connection).await
+    }
+
+    pub async fn latest_daemon_config_in(
+        connection: &mut sqlx::AnyConnection,
+    ) -> anyhow::Result<Option<DaemonConfigRevision>> {
         let row: Option<DaemonConfigRevisionRow> = sqlx::query_as(
             "SELECT revision, yaml, sha256, created_at, author_kind, author_issuer,
                     author_subject, author_client_id, author_display, message
              FROM daemon_config_revisions ORDER BY revision DESC LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(connection)
         .await
         .context("load latest daemon configuration revision")?;
         Ok(row.map(Into::into))
@@ -459,6 +499,26 @@ impl Database {
         author: &DaemonConfigAuthor,
         message: &str,
     ) -> anyhow::Result<Option<DaemonConfigRevision>> {
+        let mut connection = self.pool.acquire().await?;
+        Self::insert_daemon_config_revision_in(
+            &mut connection,
+            base_revision,
+            yaml,
+            author,
+            message,
+            false,
+        )
+        .await
+    }
+
+    pub async fn insert_daemon_config_revision_in(
+        connection: &mut sqlx::AnyConnection,
+        base_revision: i64,
+        yaml: &str,
+        author: &DaemonConfigAuthor,
+        message: &str,
+        skip_unchanged: bool,
+    ) -> anyhow::Result<Option<DaemonConfigRevision>> {
         let next_revision = base_revision
             .checked_add(1)
             .context("daemon configuration revision overflow")?;
@@ -474,11 +534,14 @@ impl Database {
              )
              SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
              WHERE COALESCE((SELECT MAX(revision) FROM daemon_config_revisions), 0) = $11
+               AND ($12 = 0 OR NOT EXISTS (
+                   SELECT 1 FROM daemon_config_revisions WHERE revision = $11 AND yaml = $2
+               ))
              ON CONFLICT(revision) DO NOTHING",
         )
         .bind(next_revision)
         .bind(yaml)
-        .bind(sha256)
+        .bind(&sha256)
         .bind(created_at)
         .bind(&author.kind)
         .bind(&author.issuer)
@@ -487,16 +550,23 @@ impl Database {
         .bind(&author.display)
         .bind(message)
         .bind(base_revision)
-        .execute(&self.pool)
+        .bind(i64::from(skip_unchanged))
+        .execute(connection)
         .await
         .context("insert daemon configuration revision")?;
         if result.rows_affected() == 0 {
             return Ok(None);
         }
-        self.daemon_config_revision(next_revision)
-            .await?
-            .context("inserted daemon configuration revision is missing")
-            .map(Some)
+        Ok(Some(DaemonConfigRevision {
+            summary: DaemonConfigRevisionSummary {
+                revision: next_revision,
+                sha256,
+                created_at,
+                author: author.clone(),
+                message: message.to_owned(),
+            },
+            yaml: yaml.to_owned(),
+        }))
     }
 
     pub async fn enroll_device(
@@ -505,7 +575,7 @@ impl Database {
         hostname: &str,
         enrolled_by_issuer: &str,
         enrolled_by_subject: &str,
-        idp_claims: Option<&BTreeMap<String, serde_json::Value>>,
+        idp_claims: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> anyhow::Result<()> {
         let idp_claims_json = idp_claims
             .map(serde_json::to_string)
@@ -546,8 +616,10 @@ impl Database {
 
     /// Commits the device and its retry receipt together. Concurrent enrollments
     /// for the same principal/key return the first committed certificate.
+    /// Runs in the caller's transaction, which also records the enrollment's
+    /// audit completion (see `AuditLog::mutate`).
     pub async fn finish_enrollment(
-        &self,
+        transaction: &mut sqlx::AnyConnection,
         completed: &CompletedEnrollment,
         response: &agentdesktop_proto::fleet::EnrollResponse,
     ) -> anyhow::Result<agentdesktop_proto::fleet::EnrollResponse> {
@@ -565,7 +637,6 @@ impl Database {
             response.client_certificate_expires_at_unix_seconds,
         ))
         .context("encode device enrollment receipt")?;
-        let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO devices
                 (id, hostname, created_at, last_seen_at, enrolled_by_issuer,
@@ -597,9 +668,7 @@ impl Database {
                 .bind(&response.device_id)
                 .fetch_one(&mut *transaction)
                 .await?;
-        let response = decode_enrollment_receipt(&receipt)?;
-        transaction.commit().await?;
-        Ok(response)
+        decode_enrollment_receipt(&receipt)
     }
 
     pub async fn device_principal(&self, device_id: &str) -> anyhow::Result<DevicePrincipal> {
@@ -767,10 +836,42 @@ impl Database {
         }))
     }
 
-    pub async fn delete_device(&self, device_id: &str) -> anyhow::Result<bool> {
+    /// Closes the connection pool; later queries fail. Lets tests simulate the
+    /// database going away.
+    #[cfg(test)]
+    pub(crate) async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Counts the MCP servers and skills reported across all devices.
+    pub async fn inventory_totals(&self) -> anyhow::Result<(usize, usize)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT mcp_servers_json, skills_json FROM discoveries")
+                .fetch_all(&self.pool)
+                .await
+                .context("load inventory for metrics")?;
+        let count = |json: &str| {
+            serde_json::from_str::<Vec<serde::de::IgnoredAny>>(json)
+                .map(|items| items.len())
+                .context("count reported inventory")
+        };
+        let (mut mcp_servers, mut skills) = (0, 0);
+        for (mcp_servers_json, skills_json) in &rows {
+            mcp_servers += count(mcp_servers_json)?;
+            skills += count(skills_json)?;
+        }
+        Ok((mcp_servers, skills))
+    }
+
+    /// Runs in the caller's transaction, which also records the deletion's audit
+    /// completion (see `Context::mutate`).
+    pub async fn delete_device(
+        connection: &mut sqlx::AnyConnection,
+        device_id: &str,
+    ) -> anyhow::Result<bool> {
         let result = sqlx::query("DELETE FROM devices WHERE id = $1")
             .bind(device_id)
-            .execute(&self.pool)
+            .execute(connection)
             .await
             .context("delete device")?;
         Ok(result.rows_affected() > 0)
@@ -968,7 +1069,7 @@ impl Database {
         &self,
         device_id: &str,
         telemetry: &TelemetryEvent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<&'static str> {
         let (event_type, payload) =
             match telemetry.event.as_ref().context("telemetry has no event")? {
                 telemetry_event::Event::SessionNew(event) => {
@@ -1029,7 +1130,7 @@ impl Database {
         .execute(&self.pool)
         .await
         .context("store telemetry event")?;
-        Ok(())
+        Ok(event_type)
     }
 
     async fn recent_telemetry(
@@ -1088,6 +1189,37 @@ mod tests {
 
     use super::{DaemonConfigAuthor, Database, readable_name};
 
+    #[test]
+    fn each_database_runs_shared_and_its_own_migrations_once_per_version() {
+        for (url, own, other) in [
+            (
+                "sqlite://controller.db",
+                "admin audit sqlite",
+                "admin audit postgres",
+            ),
+            (
+                "postgres://localhost/controller",
+                "admin audit postgres",
+                "admin audit sqlite",
+            ),
+        ] {
+            let migrator = super::migrator(url).unwrap();
+            let descriptions: Vec<_> = migrator.iter().map(|m| m.description.as_ref()).collect();
+            assert!(descriptions.contains(&"controller"), "{url}");
+            assert!(descriptions.contains(&own), "{url}");
+            assert!(!descriptions.contains(&other), "{url}");
+            let mut versions: Vec<_> = migrator.iter().map(|m| m.version).collect();
+            let count = versions.len();
+            versions.dedup();
+            assert_eq!(
+                versions.len(),
+                count,
+                "{url} has two migrations with one version"
+            );
+        }
+        assert!(super::migrator("mysql://localhost/controller").is_err());
+    }
+
     #[tokio::test]
     async fn persists_device_inventory_and_telemetry() {
         let path = std::env::temp_dir().join(format!(
@@ -1097,7 +1229,7 @@ mod tests {
         let database = Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
             .await
             .expect("connect test database");
-        let idp_claims = BTreeMap::from([
+        let idp_claims = serde_json::Map::from_iter([
             ("sub".to_owned(), serde_json::json!("subject")),
             ("email".to_owned(), serde_json::json!("john@example.com")),
         ]);
@@ -1346,7 +1478,7 @@ mod tests {
     #[tokio::test]
     async fn the_device_list_and_detail_name_who_enrolled_the_device() {
         let (database, path) = test_database("owner-name").await;
-        let claims = BTreeMap::from([
+        let claims = serde_json::Map::from_iter([
             ("sub".to_owned(), serde_json::json!("subject-2")),
             ("email".to_owned(), serde_json::json!("alex@example.com")),
             ("groups".to_owned(), serde_json::json!(["admins"])),
@@ -1400,23 +1532,23 @@ mod tests {
         };
 
         let (database, path) = test_database("enrollment-token").await;
-        database
-            .finish_enrollment(
-                &CompletedEnrollment {
-                    hostname: "kiosk".to_owned(),
-                    credential: EnrollmentCredential::Token(EnrollmentToken {
-                        issuer: "jamf".to_owned(),
-                        id: "batch-1".to_owned(),
-                    }),
-                },
-                &agentdesktop_proto::fleet::EnrollResponse {
-                    device_id: "token-device".to_owned(),
-                    client_certificate_pem: b"certificate".to_vec(),
-                    client_certificate_expires_at_unix_seconds: 1,
-                },
-            )
-            .await
-            .expect("enroll a device with a token");
+        Database::finish_enrollment(
+            &mut database.pool().acquire().await.unwrap(),
+            &CompletedEnrollment {
+                hostname: "kiosk".to_owned(),
+                credential: EnrollmentCredential::Token(EnrollmentToken {
+                    issuer: "jamf".to_owned(),
+                    id: "batch-1".to_owned(),
+                }),
+            },
+            &agentdesktop_proto::fleet::EnrollResponse {
+                device_id: "token-device".to_owned(),
+                client_certificate_pem: b"certificate".to_vec(),
+                client_certificate_expires_at_unix_seconds: 1,
+            },
+        )
+        .await
+        .expect("enroll a device with a token");
 
         let devices = database.list_devices().await.expect("list devices");
         let token_device = devices
@@ -1723,8 +1855,7 @@ mod tests {
         assert_eq!(count_rows().await, 1);
 
         assert!(
-            database
-                .delete_device("device")
+            Database::delete_device(&mut database.pool().acquire().await.unwrap(), "device")
                 .await
                 .expect("delete device")
         );

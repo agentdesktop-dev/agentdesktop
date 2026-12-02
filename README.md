@@ -852,6 +852,98 @@ The controller has three listeners, each configured with `listen` and
 and API, and `gatewayListener` for LLM gateways. Each listener's `limits` caps
 its open connections (`maxConnections`, `connectionsPerAddress`).
 
+Set `metricsListener.listen` to add a fourth, which serves the controller's
+metrics at `GET /metrics` in the Prometheus text format over plain HTTP.
+`agentdesktop_connections` is the number of connections open on each listener,
+to compare with its `maxConnections`. `agentdesktop_limit_hits_total` counts
+each time a limit acts, labeled by listener (`agentdesktop_listener`: `fleet`,
+`admin`, `gateway` or `metrics`), limit (`agentdesktop_limit_name`) and outcome
+(`agentdesktop_limit_outcome`). No label names a client address or device.
+Every series a listener can record is served from startup, at 0.
+
+| Limit | Listeners | Outcome | Counts |
+| --- | --- | --- | --- |
+| `max_connections` | all | `evicted`, `rejected` | A new connection at `limits.maxConnections`: the longest-idle connection closed to admit it, or the new one closed when none is idle |
+| `connections_per_address` | all | `evicted`, `rejected` | The same at `limits.connectionsPerAddress`, among the address's own connections |
+| `first_request` | all | `timed_out` | A connection closed for making no request within 20 s |
+| `idle_connection` | all | `timed_out` | A connection closed after 120 s without a request in progress |
+| `enrollment_rate` | fleet | `rejected` | An enrollment request over its address's `enrollmentBurst` and `enrollmentRefill` |
+| `enrollment_in_flight` | fleet | `rejected` | An enrollment request refused with `enrollmentInFlight` requests already in progress |
+| `stream_open_rate` | fleet | `rejected` | A `Connect` stream refused because its device opens them too often |
+| `device_message_rate` | fleet | `throttled` | A device message held back by `deviceMessageBurst` and `deviceMessageRefill`: the device had sent it before its budget refilled |
+| `max_message_bytes` | fleet | `rejected` | A device message over `maxMessageBytes` |
+| `unauthenticated_message_bytes` | fleet | `rejected` | A request over 64 KiB from a caller without a device certificate, such as enrollment |
+| `request_timeout` | fleet | `timed_out` | A request whose handler took over 30 s to respond |
+| `connect_response_buffer` | fleet | `closed` | A `Connect` stream closed because its device stopped reading it |
+
+TLS handshake timeouts, the HTTP/2 limits that the server library enforces
+itself (streams per connection, protocol-error resets, keepalive PINGs), a
+message from the controller over `maxMessageBytes`, and a held-back device
+message larger than the 1 MiB HTTP/2 stream window are not counted.
+
+The same endpoint serves fleet health, recorded on the same meter:
+
+| Instrument | Prometheus name | Kind | Attributes |
+| --- | --- | --- | --- |
+| `agentdesktop.devices` | `agentdesktop_devices` | up-down counter | `os.type`, `agentdesktop.agent.version`, `agentdesktop.device.config.state`, `agentdesktop.device.last_seen` |
+| `agentdesktop.config.revision` | `agentdesktop_config_revision` | gauge | none |
+| `agentdesktop.inventory.items` | `agentdesktop_inventory_items` | up-down counter | `agentdesktop.inventory.kind` (`mcp_server`, `skill`) |
+| `agentdesktop.device.streams` | `agentdesktop_device_streams` | up-down counter | none |
+| `agentdesktop.device.messages` | `agentdesktop_device_messages_total` | counter | `agentdesktop.device.message.type`; `error.type` when storing the message failed |
+| `agentdesktop.telemetry.events` | `agentdesktop_telemetry_events_total` | counter | `event.name` (`session.new`, `tool.use`) |
+
+Device and inventory counts are additive across attribute sets, so they are
+up-down counters: over OTLP a backend sums them. Prometheus exposes them as
+gauges.
+
+Attribute values are a fixed set; nothing a device sends is recorded as it is.
+`os.type` is `darwin`, `linux`, `windows` or `unknown`. The agent version is
+kept only when it is `MAJOR.MINOR.PATCH` with an optional short pre-release, and
+is `unknown` otherwise. `agentdesktop.device.config.state` is `applied`,
+`failed` or `unreported`, and `agentdesktop.device.last_seen` is `online` (seen
+in the last 90 seconds, as in the management UI), `1h`, `24h`, `older` or
+`never`. Hostnames, users, device IDs and tool or MCP server names are never
+recorded.
+
+The device and inventory counts and the configuration revision come from the
+database, which the controller reads every 30 seconds, not on each scrape. If
+that read fails or takes longer than 20 seconds, they are left out of the scrape
+until it succeeds again; the counters are still served. The counters and the
+stream count live in memory and start from zero when the controller restarts.
+
+Every replica reads the same database, so each reports the same
+`agentdesktop_devices`, `agentdesktop_config_revision` and
+`agentdesktop_inventory_items`. Average those across replicas, then sum:
+
+```promql
+sum by (os_type) (avg without (instance, pod) (agentdesktop_devices))
+```
+
+`agentdesktop_device_streams` and the two counters are per replica, so sum them
+directly.
+
+To push the metrics over OTLP as well, set the standard OpenTelemetry variables
+on the controller, for example
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4317`. Push is on only when
+`OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set;
+`OTEL_METRICS_EXPORTER=none` or `OTEL_SDK_DISABLED=true` turn it off. It works
+with or without `metricsListener`.
+
+- **gRPC only.** Any other `OTEL_EXPORTER_OTLP_PROTOCOL` (or
+  `..._METRICS_PROTOCOL`) value, such as `http/protobuf`, stops the controller
+  at startup with an error naming the variable.
+- **Plaintext or TLS.** An `http://` endpoint is plaintext; `https://` uses TLS
+  and trusts the platform's root certificates and Mozilla's embedded roots, so
+  it works in an image without a CA bundle. For a collector behind a private CA,
+  point `OTEL_EXPORTER_OTLP_CERTIFICATE` (or `..._METRICS_CERTIFICATE`) at the
+  CA's PEM file; an unreadable file stops the controller at startup.
+- **Failures are logged.** An export that fails (an untrusted certificate, an
+  unreachable collector) is logged; it never affects the fleet API.
+- Headers, timeout and compression use the standard `OTEL_EXPORTER_OTLP_*`
+  variables. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` set the
+  resource, which defaults to `service.name=agentdesktop-controller` and
+  carries `service.version`; `OTEL_SERVICE_NAME` wins over both.
+
 The controller management UI/API accepts unauthenticated access only on a
 loopback `adminListener.listen` address (default `127.0.0.1:8080`), and rejects
 cross-site browser mutations and non-loopback `Host` headers. Reach it remotely
@@ -876,6 +968,101 @@ before upgrading the controller, or its controller-issued credentials are
 rejected until you do. In the controller configuration, `fleetListen` is now
 `fleetListener.listen` and `adminListen` is now `adminListener.listen`; the old
 keys are rejected.
+
+### Management audit log
+
+The controller records every management mutation and every permission denial
+for an authenticated caller. Requests refused before a caller is known are not
+recorded: missing or invalid credentials, and requests the router rejects for
+their `Host` or `Origin`. Each record has the actor (credential kind, issuer,
+subject and, when the identity provider supplies them, email and name), the
+action (a permission name such as `devices.delete`), the target, the outcome,
+the time, and the request: method, path, peer address, `User-Agent`, and
+`X-Forwarded-For` as received. Values that can come from the request are cut to
+a fixed length: target IDs and names to 256 characters, the path to 2048 and
+headers to 512. A mutation produces two records:
+
+- `action.attempted` is written to stdout before the handler acts. If it cannot
+  be written, the request fails with `503 audit_unavailable` and nothing
+  changes; a `failed` completion with reason `audit_unavailable` is then stored
+  in the table, so the Audit page shows the refusal. The attempt is not stored
+  in the table, since the completion is stored with the change itself, so its
+  line has no `seq`.
+- `action.completed` carries the outcome. It is stored in the same database
+  transaction as the change, so the table never shows a change without its
+  completion. Once the attempt is written, the change and its completion finish
+  even if the request times out or the client disconnects, so an attempt is not
+  left without its completion. If the change or its completion cannot be
+  stored, the change rolls back and a `failed` completion is recorded on its
+  own.
+
+Handlers make every change with `Context::mutate`, which checks the permission,
+writes the attempt and commits the change with its completion.
+`Context::require` is for reads and refuses a mutating permission with
+`500 unaudited_mutation`. A mutating request that succeeds or fails with a
+server error without going through `Context::mutate` is recorded with outcome
+`unaudited` and the HTTP status. Allowed reads are not recorded. Compiled-in
+authentication providers record their own sign-in, sign-out and
+reauthentication events through `audit::AuditLog`.
+
+The device-facing fleet API records:
+
+- `action.attempted` and `action.completed` with action `devices.enroll`: a
+  device enrolled. The actor is the signed-in user, or for a token enrollment
+  the token (kind `enrollment_token`, its issuer and ID). The target is the new
+  device, with the hostname it reported. The device is admitted only after the
+  attempt is recorded; if it cannot be, the daemon gets `unavailable`. A retry
+  answered from the enrollment receipt records nothing.
+- `device.enrollment_denied`: an enrollment was refused after the user's ID
+  token was verified. The reason is `nonce_mismatch`, `nonce_missing`,
+  `access_token_rejected`, `token_subject_mismatch` or
+  `invalid_certificate_request`. Earlier failures, rejected enrollment tokens
+  and an unavailable identity provider are not recorded: the first two name
+  nobody verified and anyone can cause them on the public fleet API, and an
+  outage rejects nothing.
+- `action.attempted` and `action.completed` with action
+  `devices.renew_certificate`: a device renewed its certificate. The actor has
+  kind `device` and the device ID as subject, and the target is the same
+  device. The certificate is returned only after the completion is stored; it
+  fails closed like enrollment.
+
+Records are written to two places:
+
+- **Stdout**, one JSON object per line, synchronously and separately from
+  operational logs (`LOG_FORMAT` does not affect them). Route lines whose
+  `schema` is `agentdesktop.audit.v1` to your SIEM with the cluster's log
+  shipper. A write that is not done within 5 seconds fails, so if stdout
+  stalls (nothing reads it), mutations are refused with `audit_unavailable`.
+  Once 1024 lines are waiting, or 256 audit writes are in progress, further
+  ones are refused at once.
+- **The `admin_audit_events` table**, shown on the controller's Audit page
+  (`GET /api/v1/audit?before=<seq>&limit=<n>`, permission `audit.read`). The
+  table is append-only: triggers reject `UPDATE` and `DELETE` (and `TRUNCATE` on
+  PostgreSQL, and on SQLite an insert that would replace a row), and the
+  controller never prunes it.
+
+A record that cannot be stored in the table is still written to stdout, without
+a `seq`.
+
+Without a SIEM, set `audit.stream: none` in the controller configuration (Helm:
+`audit.stream`). Records are then only stored in the table and
+`action.attempted` is not recorded. Neither the stream nor its limits can then
+refuse a request; a change still rolls back if its completion cannot be stored
+in the table.
+
+Each stdout line also carries `stream: { "id": ..., "seq": ... }`. Every
+controller process picks a random stream `id` at startup and numbers its lines
+1, 2, 3, ... in the order it writes them. A number is used up even when its line
+fails to write, so a gap within one stream means a line was lost on the way to
+the SIEM; alert on such gaps in the SIEM. A restart starts a new stream at 1.
+The record's own `seq` orders the Audit page and may have gaps, so it says
+nothing about missing events. On PostgreSQL, an event whose transaction commits
+after a later one may be missed while paging back through the Audit page;
+reloading the page shows it.
+
+Someone with database access can drop the triggers and edit the table, so treat
+the SIEM as the record of truth. On PostgreSQL, also revoke `UPDATE`, `DELETE`
+and `TRUNCATE` on `admin_audit_events` from roles that do not need them.
 
 ### Configuration status
 

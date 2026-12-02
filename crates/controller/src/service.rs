@@ -23,6 +23,7 @@ use agentdesktop_core::config::{LlmGatewayAuthentication, ProgramsConfig};
 use agentdesktop_usage::UsageError;
 
 use crate::{
+    audit::{Actor, AuditEvent, AuditLog, ChangeError, EventKind, Outcome, RequestInfo},
     daemon_config::DaemonConfigStore,
     database::{Database, DevicePrincipal},
     device_ca::DeviceCertificateIssuer,
@@ -31,8 +32,19 @@ use crate::{
         DeviceStream, DeviceStreams, EnrollmentLimiter, FleetLimits, StreamEvent, ThrottledWarning,
     },
     gateway_jwt::GatewayJwtIssuer,
+    management::auth::authorization::DEVICES,
+    metrics::{self, FleetMetrics, Limit, LimitMetrics, ListenerMetrics, Outcome as MetricOutcome},
     oidc::{CompletedEnrollment, EnrollmentCredential, OidcPrincipal, OidcProvider},
 };
+
+/// gRPC method paths, recorded as `request.path` in audit events.
+const ENROLL_DEVICE_RPC: &str = "/agentdesktop.fleet.v1.FleetAgent/EnrollDevice";
+const RENEW_DEVICE_CERTIFICATE_RPC: &str =
+    "/agentdesktop.fleet.v1.FleetAgent/RenewDeviceCertificate";
+/// The `action` of enrollment's attempted and completed audit events.
+const ENROLL_DEVICE: &str = "devices.enroll";
+/// The `action` of certificate renewal's attempted and completed audit events.
+const RENEW_DEVICE_CERTIFICATE: &str = "devices.renew_certificate";
 
 #[derive(Clone)]
 pub struct FleetAgentService {
@@ -43,14 +55,16 @@ pub struct FleetAgentService {
     gateway_jwt_issuer: Option<GatewayJwtIssuer>,
     device_certificate_issuer: Option<DeviceCertificateIssuer>,
     usage_enabled: bool,
+    fleet_metrics: FleetMetrics,
     enrollment: EnrollmentLimiter,
     device_streams: DeviceStreams,
+    audit: AuditLog,
 }
 
 impl FleetAgentService {
     /// `limits` sets the enrollment and `Connect` limits; pass the ones from
     /// the controller configuration (`FleetLimits::from_config`), the same the
-    /// fleet listener uses.
+    /// fleet listener uses. The limits that act are counted in `metrics`.
     pub fn new(
         oidc: Option<OidcProvider>,
         database: Database,
@@ -58,23 +72,38 @@ impl FleetAgentService {
         gateway_jwt_issuer: Option<GatewayJwtIssuer>,
         device_certificate_issuer: Option<DeviceCertificateIssuer>,
         limits: &FleetLimits,
+        metrics: &LimitMetrics,
     ) -> Self {
         Self {
             oidc,
             enrollment_tokens: None,
+            audit: AuditLog::new(database.clone()),
             database,
             daemon_config,
             gateway_jwt_issuer,
             device_certificate_issuer,
             usage_enabled: false,
-            enrollment: EnrollmentLimiter::new(limits),
-            device_streams: DeviceStreams::new(limits),
+            enrollment: EnrollmentLimiter::new(limits, metrics),
+            device_streams: DeviceStreams::new(limits, metrics),
+            fleet_metrics: FleetMetrics::disabled(),
         }
+    }
+
+    /// Replaces the default stdout-streaming audit log.
+    pub fn with_audit(mut self, audit: AuditLog) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// Accepts operator-signed enrollment tokens in place of a user sign-in.
     pub fn with_enrollment_tokens(mut self, tokens: Option<EnrollmentTokens>) -> Self {
         self.enrollment_tokens = tokens;
+        self
+    }
+
+    /// Reports stream and device-message activity to `fleet_metrics`.
+    pub fn with_fleet_metrics(mut self, fleet_metrics: FleetMetrics) -> Self {
+        self.fleet_metrics = fleet_metrics;
         self
     }
 
@@ -113,6 +142,7 @@ impl FleetAgent for FleetAgentService {
             .enrollment
             .admit_enrollment(request.remote_addr())
             .await?;
+        let info = grpc_request_info(&request, ENROLL_DEVICE_RPC);
         let (metadata, _, request) = request.into_parts();
         let csr_der = request.certificate_signing_request_der;
         // Parsing verifies the CSR signature, which proves the caller holds the key
@@ -128,42 +158,49 @@ impl FleetAgent for FleetAgentService {
                 let device_key_nonce = agentdesktop_proto::enrollment_nonce(
                     &rcgen::PublicKeyData::subject_public_key_info(&csr.public_key),
                 );
-                oidc.authenticate_enrollment(
-                    request.hostname,
-                    &id_token,
-                    bearer_credential(&metadata)?,
-                    &device_key_nonce,
-                )
-                .await
-                .map_err(invalid_enrollment)?
+                match oidc
+                    .authenticate_enrollment(
+                        request.hostname,
+                        &id_token,
+                        bearer_credential(&metadata)?,
+                        &device_key_nonce,
+                    )
+                    .await
+                {
+                    Ok(completed) => completed,
+                    Err(rejected) => {
+                        // An unavailable identity provider rejected nothing; the
+                        // agent retries with the same sign-in.
+                        if let Some((verified, reason)) = &rejected.verified
+                            && !identity_provider_unavailable(&rejected.error)
+                        {
+                            self.record_enrollment_denied(verified, reason, &info).await;
+                        }
+                        return Err(invalid_enrollment(rejected.error));
+                    }
+                }
             }
             Some(Credential::EnrollmentToken(token)) => {
                 self.authenticate_enrollment_token(request.hostname, &token)?
             }
             None => return Err(Status::invalid_argument("missing enrollment credential")),
         };
-        self.issue_enrolled_device(&completed, &csr_der).await
+        self.issue_enrolled_device(&completed, &csr_der, info).await
     }
 
     async fn renew_device_certificate(
         &self,
         request: Request<RenewDeviceCertificateRequest>,
     ) -> Result<Response<DeviceCertificateResponse>, Status> {
+        let info = grpc_request_info(&request, RENEW_DEVICE_CERTIFICATE_RPC);
         let device_id = self.authenticate_device(&request).await?;
-        let issuer = self.device_certificate_issuer.as_ref().ok_or_else(|| {
-            Status::failed_precondition("device certificate issuance is disabled")
-        })?;
-        let issued = issuer
-            .issue(
-                &device_id,
-                &request.into_inner().certificate_signing_request_der,
-            )
-            .map_err(invalid_csr)?;
-        info!(device_id, "renewed device certificate");
-        Ok(Response::new(DeviceCertificateResponse {
-            client_certificate_pem: issued.chain_pem,
-            expires_at_unix_seconds: issued.expires_at_unix_seconds,
-        }))
+        self.renew_certificate(
+            &device_id,
+            &request.into_inner().certificate_signing_request_der,
+            info,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn get_llm_gateway_credential(
@@ -297,10 +334,14 @@ impl FleetAgent for FleetAgentService {
             responses,
             database: self.database.clone(),
             enrolled: principal,
+            fleet_metrics: self.fleet_metrics.clone(),
             access,
         };
         tokio::spawn(session.run());
-        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+        Ok(Response::new(Box::pin(
+            self.fleet_metrics
+                .track_stream(ReceiverStream::new(receiver)),
+        )))
     }
 }
 
@@ -319,6 +360,7 @@ struct ConnectSession {
     database: Database,
     /// How the device enrolled, as loaded when the stream opened.
     enrolled: DevicePrincipal,
+    fleet_metrics: FleetMetrics,
     /// The identity provider and the access token the stream opened with.
     /// `None` for a device enrolled with a token.
     access: Option<(OidcProvider, String)>,
@@ -370,20 +412,17 @@ impl ConnectSession {
         }
     }
 
-    /// Sends `config` to the device without waiting for room: a device that
-    /// stopped reading would hold the session forever.
+    /// Sends `config` to the device without waiting for room.
     fn send_config(&self, config: DaemonConfig) -> ControlFlow<()> {
         let message = ControllerMessage {
             message: Some(controller_message::Message::DaemonConfig(config)),
         };
-        match self.responses.try_send(Ok(message)) {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                warn!(device_id = %self.device_id, "closing stream after the device stopped reading it");
-                ControlFlow::Break(())
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => ControlFlow::Break(()),
-        }
+        queue_response(
+            &self.responses,
+            message,
+            &self.device_id,
+            self.stream.metrics(),
+        )
     }
 
     /// Checks the stream's access token again, and closes the stream unless it
@@ -449,7 +488,19 @@ impl ConnectSession {
                 "hello does not match the device certificate",
             ));
         }
-        if let Err(error) = handle_agent_message(&self.database, &self.device_id, message).await {
+        let message_type = message_type(&message);
+        let stored = handle_agent_message(
+            &self.database,
+            &self.fleet_metrics,
+            &self.device_id,
+            message,
+        )
+        .await;
+        self.fleet_metrics.message(
+            message_type,
+            stored.is_err().then_some(metrics::message::STORE_FAILED),
+        );
+        if let Err(error) = stored {
             error!(%error, device_id = %self.device_id, "failed to store device state");
             return ControlFlow::Break(());
         }
@@ -460,6 +511,29 @@ impl ConnectSession {
     fn close(&self, status: Status) -> ControlFlow<()> {
         let _ = self.responses.try_send(Err(status));
         ControlFlow::Break(())
+    }
+}
+
+/// Queues `message` on a device's `Connect` stream without waiting for room,
+/// and ends the session when the queue is full: a device that stopped reading
+/// would otherwise hold the session forever.
+fn queue_response(
+    responses: &mpsc::Sender<Result<ControllerMessage, Status>>,
+    message: ControllerMessage,
+    device_id: &str,
+    metrics: &ListenerMetrics,
+) -> ControlFlow<()> {
+    match responses.try_send(Ok(message)) {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            metrics.hit(Limit::ConnectResponseBuffer, MetricOutcome::Closed);
+            warn!(
+                device_id = %device_id,
+                "closing stream after the device stopped reading it"
+            );
+            ControlFlow::Break(())
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => ControlFlow::Break(()),
     }
 }
 
@@ -556,6 +630,7 @@ impl FleetAgentService {
         &self,
         completed: &CompletedEnrollment,
         csr_der: &[u8],
+        info: RequestInfo,
     ) -> Result<Response<EnrollResponse>, Status> {
         let device_id = match &completed.credential {
             EnrollmentCredential::User(user) => {
@@ -567,6 +642,8 @@ impl FleetAgentService {
                 csr_der,
             ),
         };
+        // A retry of an enrollment that already finished returns its receipt; the
+        // enrollment was audited the first time.
         if let Some(response) = self
             .database
             .enrollment_receipt(&device_id)
@@ -575,25 +652,44 @@ impl FleetAgentService {
         {
             return Ok(Response::new(response));
         }
-        let issued_certificate = self
-            .device_certificate_issuer
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("device certificate issuance is disabled"))?
-            .issue(&device_id, csr_der)
-            .map_err(invalid_csr)?;
+        let issuer = self.device_certificate_issuer.as_ref().ok_or_else(|| {
+            Status::failed_precondition("device certificate issuance is disabled")
+        })?;
+        let issued_certificate = match issuer.issue(&device_id, csr_der) {
+            Ok(issued) => issued,
+            Err(error) => {
+                self.record_enrollment_denied(completed, "invalid_certificate_request", &info)
+                    .await;
+                return Err(invalid_csr(error));
+            }
+        };
+        let attempt = AuditEvent::new(
+            EventKind::ActionAttempted,
+            enrollment_actor(completed),
+            Outcome::Authorized,
+        )
+        .action(ENROLL_DEVICE)
+        .target(DEVICES, Some(&device_id))
+        .target_name(&completed.hostname)
+        .request(info);
+        let issued = EnrollResponse {
+            device_id: device_id.clone(),
+            client_certificate_pem: issued_certificate.chain_pem,
+            client_certificate_expires_at_unix_seconds: issued_certificate.expires_at_unix_seconds,
+        };
+        let enrollment = completed.clone();
+        // Nothing is admitted until the attempt is streamed (fail closed). The device
+        // and its completion record commit in one transaction, in their own task,
+        // so a client that disconnects cannot separate them.
         let response = self
-            .database
-            .finish_enrollment(
-                completed,
-                &EnrollResponse {
-                    device_id: device_id.clone(),
-                    client_certificate_pem: issued_certificate.chain_pem,
-                    client_certificate_expires_at_unix_seconds: issued_certificate
-                        .expires_at_unix_seconds,
-                },
-            )
+            .audit
+            .mutate(attempt, move |mut transaction| async move {
+                let stored =
+                    Database::finish_enrollment(&mut transaction, &enrollment, &issued).await?;
+                Ok((transaction, stored, Outcome::Succeeded))
+            })
             .await
-            .map_err(internal)?;
+            .map_err(|error| audited_change_status(error, "device enrollment", &device_id))?;
         match &completed.credential {
             EnrollmentCredential::User(user) => info!(
                 %device_id,
@@ -612,6 +708,103 @@ impl FleetAgentService {
         }
 
         Ok(Response::new(response))
+    }
+
+    /// Records a refused enrollment of a verified user. Best effort: the
+    /// enrollment is refused either way.
+    async fn record_enrollment_denied(
+        &self,
+        enrollment: &CompletedEnrollment,
+        reason: &'static str,
+        info: &RequestInfo,
+    ) {
+        let denied = AuditEvent::new(
+            EventKind::DeviceEnrollmentDenied,
+            enrollment_actor(enrollment),
+            Outcome::Denied,
+        )
+        .target(DEVICES, None)
+        .target_name(&enrollment.hostname)
+        .reason(reason)
+        .request(info.clone());
+        if let Err(error) = self.audit.record(denied).await {
+            error!(
+                error = format!("{error:#}"),
+                reason, "failed to record denied device enrollment"
+            );
+        }
+    }
+
+    /// Issues a renewed certificate to an authenticated device, failing closed if
+    /// the renewal cannot be audited. The certificate is signed first, which only
+    /// validates the request: it reaches the device only after the renewal's
+    /// completion is stored.
+    async fn renew_certificate(
+        &self,
+        device_id: &str,
+        csr_der: &[u8],
+        info: RequestInfo,
+    ) -> Result<DeviceCertificateResponse, Status> {
+        let issuer = self.device_certificate_issuer.as_ref().ok_or_else(|| {
+            Status::failed_precondition("device certificate issuance is disabled")
+        })?;
+        let issued = issuer.issue(device_id, csr_der).map_err(invalid_csr)?;
+        let response = DeviceCertificateResponse {
+            client_certificate_pem: issued.chain_pem,
+            expires_at_unix_seconds: issued.expires_at_unix_seconds,
+        };
+        let attempt = AuditEvent::new(
+            EventKind::ActionAttempted,
+            Actor::device(device_id),
+            Outcome::Authorized,
+        )
+        .action(RENEW_DEVICE_CERTIFICATE)
+        .target(DEVICES, Some(device_id))
+        .request(info);
+        // Nothing changes in the database; the transaction stores the completion.
+        let response = self
+            .audit
+            .mutate(attempt, move |transaction| async move {
+                Ok((transaction, response, Outcome::Succeeded))
+            })
+            .await
+            .map_err(|error| audited_change_status(error, "certificate renewal", device_id))?;
+        info!(device_id, "renewed device certificate");
+        Ok(response)
+    }
+}
+
+/// The signed-in user, or the operator-signed token, that enrolled a device.
+fn enrollment_actor(completed: &CompletedEnrollment) -> Actor {
+    match &completed.credential {
+        EnrollmentCredential::User(user) => {
+            Actor::oidc_user(&user.issuer, &user.subject, &user.idp_claims)
+        }
+        EnrollmentCredential::Token(token) => Actor::enrollment_token(&token.issuer, &token.id),
+    }
+}
+
+fn grpc_request_info<T>(request: &Request<T>, path: &'static str) -> RequestInfo {
+    // Every gRPC call is an HTTP/2 POST to the method's path.
+    RequestInfo::new(
+        &axum::http::Method::POST,
+        path,
+        request.metadata().as_ref(),
+        request.remote_addr(),
+    )
+}
+
+/// The gRPC status of an audited change that made no change.
+fn audited_change_status(error: ChangeError, change: &str, device_id: &str) -> Status {
+    match error {
+        ChangeError::AuditUnavailable(error) => {
+            error!(
+                error = format!("{error:#}"),
+                device_id, "refusing {change} that could not be audited"
+            );
+            Status::unavailable("audit_unavailable")
+        }
+        ChangeError::Failed(error) => internal(error),
     }
 }
 
@@ -683,8 +876,23 @@ fn device_id_from_certificate(certificate_der: &[u8]) -> Result<String, Status> 
     Ok(device_id.to_owned())
 }
 
+/// The `agentdesktop.device.message.type` attribute for a device message: a
+/// constant, never anything the device sent.
+fn message_type(message: &AgentMessage) -> &'static str {
+    use metrics::message;
+    match &message.message {
+        Some(agent_message::Message::Hello(_)) => message::HELLO,
+        Some(agent_message::Message::Heartbeat(_)) => message::HEARTBEAT,
+        Some(agent_message::Message::Inventory(_)) => message::INVENTORY,
+        Some(agent_message::Message::ConfigStatus(_)) => message::CONFIG_STATUS,
+        Some(agent_message::Message::Telemetry(_)) => message::TELEMETRY,
+        None => message::OTHER,
+    }
+}
+
 async fn handle_agent_message(
     database: &Database,
+    fleet_metrics: &FleetMetrics,
     device_id: &str,
     message: AgentMessage,
 ) -> anyhow::Result<()> {
@@ -740,7 +948,8 @@ async fn handle_agent_message(
             }
         }
         Some(agent_message::Message::Telemetry(event)) => {
-            database.insert_telemetry(device_id, &event).await?;
+            let event_type = database.insert_telemetry(device_id, &event).await?;
+            fleet_metrics.telemetry_event(event_type);
             debug!(device_id, "stored telemetry event");
         }
         None => {}
@@ -845,11 +1054,326 @@ mod tests {
     use rcgen::{CertificateParams, KeyPair};
     use tonic::Code;
 
+    use std::ops::ControlFlow;
+
+    use agentdesktop_proto::fleet::ControllerMessage;
+    use tokio::sync::mpsc;
+
     use super::{
-        FleetAgentService, authenticate_enrolled_user, device_id_from_certificate,
+        ENROLL_DEVICE_RPC, FleetAgentService, RENEW_DEVICE_CERTIFICATE_RPC,
+        authenticate_enrolled_user, device_id_from_certificate, grpc_request_info, queue_response,
         subscription_is_configured_for_client,
     };
-    use crate::{daemon_config::DaemonConfigStore, database::Database, oidc::OidcPrincipal};
+    use crate::{
+        audit::AuditLog,
+        daemon_config::DaemonConfigStore,
+        database::Database,
+        device_ca::DeviceCertificateIssuer,
+        metrics::{Limit, Outcome, Telemetry},
+        oidc::{CompletedEnrollment, EnrolledUser, EnrollmentCredential, OidcPrincipal},
+    };
+
+    async fn audit_database(name: &str) -> Database {
+        let path = std::env::temp_dir().join(format!(
+            "agentdesktop-{name}-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .expect("connect database")
+    }
+
+    fn certificate_issuer() -> DeviceCertificateIssuer {
+        use rcgen::{BasicConstraints, IsCa, KeyUsagePurpose};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        DeviceCertificateIssuer::from_pem(ca.pem(), &ca_key.serialize_pem()).unwrap()
+    }
+
+    fn certificate_request(key: &KeyPair) -> Vec<u8> {
+        CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .serialize_request(key)
+            .unwrap()
+            .der()
+            .to_vec()
+    }
+
+    fn signed_in_user() -> CompletedEnrollment {
+        CompletedEnrollment {
+            hostname: "dev-mac".into(),
+            credential: EnrollmentCredential::User(EnrolledUser {
+                issuer: "https://id.example".into(),
+                subject: "user-1".into(),
+                idp_claims: serde_json::Map::from_iter([(
+                    "email".to_owned(),
+                    "dev@example.com".into(),
+                )]),
+            }),
+        }
+    }
+
+    fn rpc_info(path: &'static str) -> crate::audit::RequestInfo {
+        grpc_request_info(&tonic::Request::new(()), path)
+    }
+
+    fn audited_service(
+        database: &Database,
+        oidc: Option<crate::oidc::OidcProvider>,
+        audit: AuditLog,
+    ) -> FleetAgentService {
+        FleetAgentService::new(
+            oidc,
+            database.clone(),
+            DaemonConfigStore::new(None),
+            None,
+            Some(certificate_issuer()),
+            &crate::fleet_limits::FleetLimits::from_config(&Default::default())
+                .expect("default limits"),
+            &crate::metrics::LimitMetrics::disabled(),
+        )
+        .with_audit(audit)
+    }
+
+    fn streamed(lines: &std::sync::Mutex<Vec<String>>) -> Vec<serde_json::Value> {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn enrollment_rpc_is_audited() {
+        use crate::oidc::tests::{authenticated_provider, id_token, user_claims};
+        use agentdesktop_proto::fleet::{
+            EnrollDeviceRequest, enroll_device_request::Credential, fleet_agent_server::FleetAgent,
+        };
+
+        let database = audit_database("audit-enroll-rpc").await;
+        let (oidc, signing_key, _idp) = authenticated_provider().await;
+        let (audit, lines) = AuditLog::in_memory(database.clone());
+        let service = audited_service(&database, Some(oidc), audit);
+        let device_key = KeyPair::generate().unwrap();
+        let nonce = agentdesktop_proto::enrollment_nonce(
+            &rcgen::PublicKeyData::subject_public_key_info(&device_key),
+        );
+        // One CSR for every attempt: the device ID depends on it.
+        let csr = certificate_request(&device_key);
+        let body = |nonce: &str| EnrollDeviceRequest {
+            hostname: "workstation".to_owned(),
+            certificate_signing_request_der: csr.clone(),
+            credential: Some(Credential::IdToken(id_token(
+                &signing_key,
+                &user_claims(nonce),
+            ))),
+        };
+        let request = |token: &str, body: EnrollDeviceRequest| {
+            let mut request = tonic::Request::new(body);
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            request
+        };
+
+        // Verified user, sign-in bound to another key: a recorded denial.
+        let status = service
+            .enroll_device(request("access-token", body("other-key-nonce")))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Unauthenticated);
+        // Unverified ID token: names nobody, so nothing is recorded.
+        let mut unverified = body(&nonce);
+        unverified.credential = Some(Credential::IdToken("invalid".to_owned()));
+        service
+            .enroll_device(request("access-token", unverified))
+            .await
+            .unwrap_err();
+        // An unavailable identity provider rejected nothing: not a denial.
+        let status = service
+            .enroll_device(request("flaky", body(&nonce)))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        let events = streamed(&lines);
+        let [denied] = &events[..] else {
+            panic!("expected one denial: {events:?}");
+        };
+        assert_eq!(denied["event"], "device.enrollment_denied");
+        assert_eq!(denied["reason"], "nonce_mismatch");
+        assert_eq!(denied["actor"]["subject"], "user-1");
+        assert_eq!(
+            denied["target"],
+            serde_json::json!({ "class": "devices", "id": null, "name": "workstation" })
+        );
+        assert_eq!(denied["request"]["path"], ENROLL_DEVICE_RPC);
+
+        let enrollment = body(&nonce);
+        let enrolled = service
+            .enroll_device(request("access-token", enrollment.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        let events = streamed(&lines);
+        let [_, attempted, completed] = &events[..] else {
+            panic!("expected attempted and completed events: {events:?}");
+        };
+        assert_eq!(attempted["event"], "action.attempted");
+        assert_eq!(completed["event"], "action.completed");
+        assert_eq!(completed["outcome"], "succeeded");
+        assert_eq!(attempted["request"]["id"], completed["request"]["id"]);
+        for event in [attempted, completed] {
+            assert_eq!(event["action"], "devices.enroll");
+            assert_eq!(event["actor"]["kind"], "human");
+            assert_eq!(event["actor"]["subject"], "user-1");
+            assert_eq!(event["target"]["id"], enrolled.device_id);
+            assert_eq!(event["target"]["name"], "workstation");
+        }
+
+        // A retry is served from the enrollment receipt and records nothing new.
+        service
+            .enroll_device(request("access-token", enrollment))
+            .await
+            .unwrap();
+        assert_eq!(streamed(&lines).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn token_enrollment_names_the_token_as_actor() {
+        let database = audit_database("audit-enroll-token").await;
+        let (audit, lines) = AuditLog::in_memory(database.clone());
+        let service = audited_service(&database, None, audit);
+        let completed = CompletedEnrollment {
+            hostname: "kiosk".into(),
+            credential: EnrollmentCredential::Token(crate::enrollment_token::EnrollmentToken {
+                issuer: "ops".into(),
+                id: "token-7".into(),
+            }),
+        };
+        service
+            .issue_enrolled_device(
+                &completed,
+                &certificate_request(&KeyPair::generate().unwrap()),
+                rpc_info(ENROLL_DEVICE_RPC),
+            )
+            .await
+            .unwrap();
+        for event in streamed(&lines) {
+            assert_eq!(
+                event["actor"],
+                serde_json::json!({
+                    "kind": "enrollment_token", "issuer": "ops", "subject": "token-7",
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enrollment_fails_closed_when_it_cannot_be_audited() {
+        let database = audit_database("audit-enroll-closed").await;
+        let service = audited_service(&database, None, AuditLog::broken_stream(database.clone()));
+        let status = service
+            .issue_enrolled_device(
+                &signed_in_user(),
+                &certificate_request(&KeyPair::generate().unwrap()),
+                rpc_info(ENROLL_DEVICE_RPC),
+            )
+            .await
+            .expect_err("an unaudited enrollment must be refused");
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(database.list_devices().await.unwrap().is_empty());
+        assert_refusal_stored(&database, "devices.enroll").await;
+    }
+
+    /// The table, which still works, holds the refused action's closing record.
+    async fn assert_refusal_stored(database: &Database, action: &str) {
+        let rows = database.list_audit_events(None, 10).await.unwrap();
+        let [refused] = &rows[..] else {
+            panic!("expected the refusal: {rows:?}");
+        };
+        assert_eq!(refused.event["event"], "action.completed");
+        assert_eq!(refused.event["action"], action);
+        assert_eq!(refused.event["outcome"], "failed");
+        assert_eq!(refused.event["reason"], "audit_unavailable");
+    }
+
+    #[tokio::test]
+    async fn certificate_renewal_is_audited_with_the_device_as_actor() {
+        let database = audit_database("audit-renew").await;
+        let (audit, lines) = AuditLog::in_memory(database.clone());
+        let service = audited_service(&database, None, audit);
+        let device_id = "7ca03414-bb20-4c80-98ef-7b0538b988ba";
+        let csr = certificate_request(&KeyPair::generate().unwrap());
+        service
+            .renew_certificate(device_id, &csr, rpc_info(RENEW_DEVICE_CERTIFICATE_RPC))
+            .await
+            .unwrap();
+        let events = streamed(&lines);
+        let [attempted, completed] = &events[..] else {
+            panic!("expected attempted and completed events: {events:?}");
+        };
+        assert_eq!(attempted["event"], "action.attempted");
+        assert_eq!(completed["event"], "action.completed");
+        assert_eq!(completed["outcome"], "succeeded");
+        for event in [attempted, completed] {
+            assert_eq!(event["action"], "devices.renew_certificate");
+            assert_eq!(event["actor"]["kind"], "device");
+            assert_eq!(event["actor"]["subject"], device_id);
+            assert_eq!(event["target"]["id"], device_id);
+            assert_eq!(event["request"]["path"], RENEW_DEVICE_CERTIFICATE_RPC);
+        }
+    }
+
+    #[tokio::test]
+    async fn certificate_renewal_fails_closed_when_it_cannot_be_audited() {
+        let database = audit_database("audit-renew-closed").await;
+        let service = audited_service(&database, None, AuditLog::broken_stream(database.clone()));
+        let csr = certificate_request(&KeyPair::generate().unwrap());
+        let status = service
+            .renew_certificate("device-1", &csr, rpc_info(RENEW_DEVICE_CERTIFICATE_RPC))
+            .await
+            .expect_err("an unaudited renewal must be refused");
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_refusal_stored(&database, "devices.renew_certificate").await;
+    }
+
+    #[test]
+    fn a_response_buffer_that_is_full_closes_the_stream_and_is_counted() {
+        let telemetry = Telemetry::new().unwrap();
+        let metrics = telemetry.limits().listener("fleet");
+        let count = || telemetry.hits("fleet", Limit::ConnectResponseBuffer, Outcome::Closed);
+        let (responses, mut receiver) = mpsc::channel(1);
+
+        // Room left: the message is queued and nothing is counted.
+        assert_eq!(
+            queue_response(&responses, ControllerMessage::default(), "device", &metrics),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(count(), 0);
+
+        // The device has not read the queued message, so the queue is full.
+        assert_eq!(
+            queue_response(&responses, ControllerMessage::default(), "device", &metrics),
+            ControlFlow::Break(())
+        );
+        assert_eq!(count(), 1);
+
+        // A stream the device already closed is not a full buffer.
+        receiver.close();
+        assert_eq!(
+            queue_response(&responses, ControllerMessage::default(), "device", &metrics),
+            ControlFlow::Break(())
+        );
+        assert_eq!(count(), 1);
+    }
 
     #[tokio::test]
     async fn enrollment_rpc_is_user_bound_idempotent_and_durable() {
@@ -884,6 +1408,7 @@ mod tests {
             Some(issuer.clone()),
             &crate::fleet_limits::FleetLimits::from_config(&Default::default())
                 .expect("default limits"),
+            &crate::metrics::LimitMetrics::disabled(),
         );
         for _ in 0..1100 {
             service
@@ -1016,6 +1541,7 @@ mod tests {
             Some(issuer),
             &crate::fleet_limits::FleetLimits::from_config(&Default::default())
                 .expect("default limits"),
+            &crate::metrics::LimitMetrics::disabled(),
         );
         assert_eq!(
             restarted
@@ -1053,7 +1579,14 @@ mod tests {
             );
         }
         assert_eq!(counts().await, (2, 2));
-        assert!(database.delete_device(&response.device_id).await.unwrap());
+        assert!(
+            Database::delete_device(
+                &mut database.pool().acquire().await.unwrap(),
+                &response.device_id
+            )
+            .await
+            .unwrap()
+        );
         assert!(
             database
                 .enrollment_receipt(&response.device_id)
@@ -1099,6 +1632,7 @@ mod tests {
                 Some(certificates.clone()),
                 &crate::fleet_limits::FleetLimits::from_config(&Default::default())
                     .expect("default limits"),
+                &crate::metrics::LimitMetrics::disabled(),
             )
             .with_enrollment_tokens(Some(tokens.tokens(revoked_ids)))
         };
@@ -1249,6 +1783,7 @@ mod tests {
             None,
             None,
             &full,
+            &crate::metrics::LimitMetrics::disabled(),
         );
 
         // Without the limiter these fail later, with "OIDC enrollment is disabled".
@@ -1292,6 +1827,7 @@ mod tests {
             None,
             &crate::fleet_limits::FleetLimits::from_config(&Default::default())
                 .expect("default limits"),
+            &crate::metrics::LimitMetrics::disabled(),
         );
         let principal = |issuer: &str, subject: &str| OidcPrincipal {
             issuer: issuer.to_owned(),
@@ -1342,6 +1878,7 @@ mod tests {
             None,
             &crate::fleet_limits::FleetLimits::from_config(&Default::default())
                 .expect("default limits"),
+            &crate::metrics::LimitMetrics::disabled(),
         );
 
         let enrolled = service.enrolled_principal(device_id).await.unwrap();

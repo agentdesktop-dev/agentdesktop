@@ -46,8 +46,8 @@ jobs:
 
           VERSION="${VERSION_INPUT}"
           VERSION="${VERSION#v}"
-          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Version must be SemVer (for example, 1.2.3 or v1.2.3)" >&2
+          if [[ ! "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Version must be MAJOR.MINOR.PATCH with no pre-release or build suffix (for example, 1.2.3 or v1.2.3); got '${VERSION_INPUT}'" >&2
             exit 1
           fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
@@ -128,7 +128,7 @@ jobs:
             - Agentdesktop binaries for amd64 and arm64 on Linux, macOS, and Windows are attached below.
             - Headless Linux binaries (`agentdesktop-headless-linux-*`) run the daemon and CLI without the desktop UI. They are statically linked and run on any Linux, including RHEL 8.
             - Signed Windows MSI installers for amd64 and arm64 are attached below.
-            - Notarized macOS PKG installers for amd64 and arm64 are attached below.
+            - Notarized macOS PKG installers for amd64 and arm64 are attached below, plus DMGs that wrap the same PKG.
             - Linux binaries include keyless Sigstore build provenance. Verify a downloaded binary with `gh attestation verify <FILE> --repo ${{ github.repository }}`.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
