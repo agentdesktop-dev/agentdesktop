@@ -324,15 +324,19 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(api_key.starts_with("!"), "{api_key}");
-        assert!(api_key.contains("agentdesktop.sock"), "{api_key}");
-        let words: Vec<&str> = api_key
-            .split_whitespace()
-            .map(|word| word.trim_matches(|quote| matches!(quote, '\'' | '"')))
-            .collect();
-        assert!(
-            words.ends_with(&["credential", "--client-id", "omp"]),
-            "{api_key}"
-        );
+        // Windows wraps the command in an encoded PowerShell invocation.
+        #[cfg(unix)]
+        {
+            assert!(api_key.contains("agentdesktop.sock"), "{api_key}");
+            let words: Vec<&str> = api_key
+                .split_whitespace()
+                .map(|word| word.trim_matches(|quote| matches!(quote, '\'' | '"')))
+                .collect();
+            assert!(
+                words.ends_with(&["credential", "--client-id", "omp"]),
+                "{api_key}"
+            );
+        }
     }
 
     #[test]
