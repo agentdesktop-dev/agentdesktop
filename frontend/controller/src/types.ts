@@ -145,7 +145,8 @@ export type AgentKind =
   | "grok"
   | "copilot"
   | "vscode"
-  | "pi";
+  | "pi"
+  | "omp";
 
 export type AgentDraft = {
   kind: AgentKind;

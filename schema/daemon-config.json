@@ -587,6 +587,41 @@
       },
       "additionalProperties": false
     },
+    "OmpConfig": {
+      "description": "Settings reconciled into oh-my-pi's user `models.yml` and `config.yml`.\n\nGenerated `providers.agentdesktop` and `modelRoles` values take precedence\nover overlapping `managedConfig` keys. oh-my-pi stores configuration under\n`~/.omp/agent` (or `PI_CODING_AGENT_DIR`), so management requires `--user`.\nSystem daemons skip it. Both files are rewritten as plain YAML: comments\nand key order are not kept.",
+      "type": "object",
+      "properties": {
+        "api": {
+          "description": "oh-my-pi API dialect for the managed provider. Defaults to `anthropic-messages`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "managedConfig": {
+          "description": "Arbitrary values merged into oh-my-pi's `config.yml`.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "modelRoles": {
+          "description": "Model ID for each oh-my-pi model role (`default`, `smol`, `task`,\n`plan` and so on), written to `modelRoles` in `config.yml`.\n\n`default` is required when a top-level `llmGateway` is configured.\nRoles left out keep the user's own selection. If `models` is empty,\nagentdesktop creates a catalog entry for every model named here.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "models": {
+          "description": "Extra oh-my-pi model objects, keyed by model ID.\n\nEach value is an arbitrary oh-my-pi `models.yml` model object. The map\nkey sets its `id`. Generated gateway `baseUrl` and `apiKey` values take\nprecedence, including per-model URLs. When this map is non-empty, every\n`modelRoles` value must name one of its keys. Every key must contain a\nnon-whitespace character.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "useLlmGateway": {
+          "description": "Whether this program uses the top-level LLM gateway.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "OpenCodeApi": {
       "description": "OpenAI API dialect OpenCode uses for the managed LLM gateway provider.",
       "oneOf": [
@@ -792,6 +827,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/GrokConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "omp": {
+          "description": "oh-my-pi (`omp`) managed configuration.\n\nManaged in user mode (`--user`); system daemons skip it with an inactive reason.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OmpConfig"
             },
             {
               "type": "null"

@@ -1267,6 +1267,11 @@ pub struct ProgramsConfig {
     /// Managed in user mode (`--user`); system daemons skip it with an inactive reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi: Option<PiConfig>,
+    /// oh-my-pi (`omp`) managed configuration.
+    ///
+    /// Managed in user mode (`--user`); system daemons skip it with an inactive reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omp: Option<OmpConfig>,
 }
 
 impl ProgramsConfig {
@@ -1298,6 +1303,7 @@ impl ProgramsConfig {
             && self.copilot.is_none()
             && self.vscode.is_none()
             && self.pi.is_none()
+            && self.omp.is_none()
     }
 }
 
@@ -1801,6 +1807,45 @@ pub struct PiConfig {
     pub managed_config: BTreeMap<String, serde_json::Value>,
 }
 
+/// Settings reconciled into oh-my-pi's user `models.yml` and `config.yml`.
+///
+/// Generated `providers.agentdesktop` and `modelRoles` values take precedence
+/// over overlapping `managedConfig` keys. oh-my-pi stores configuration under
+/// `~/.omp/agent` (or `PI_CODING_AGENT_DIR`), so management requires `--user`.
+/// System daemons skip it. Both files are rewritten as plain YAML: comments
+/// and key order are not kept.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OmpConfig {
+    /// Whether this program uses the top-level LLM gateway.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub use_llm_gateway: bool,
+    /// Model ID for each oh-my-pi model role (`default`, `smol`, `task`,
+    /// `plan` and so on), written to `modelRoles` in `config.yml`.
+    ///
+    /// `default` is required when a top-level `llmGateway` is configured.
+    /// Roles left out keep the user's own selection. If `models` is empty,
+    /// agentdesktop creates a catalog entry for every model named here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_roles: BTreeMap<String, String>,
+    /// Extra oh-my-pi model objects, keyed by model ID.
+    ///
+    /// Each value is an arbitrary oh-my-pi `models.yml` model object. The map
+    /// key sets its `id`. Generated gateway `baseUrl` and `apiKey` values take
+    /// precedence, including per-model URLs. When this map is non-empty, every
+    /// `modelRoles` value must name one of its keys. Every key must contain a
+    /// non-whitespace character.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, serde_json::Value>,
+    /// oh-my-pi API dialect for the managed provider. Defaults to `anthropic-messages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// Arbitrary values merged into oh-my-pi's `config.yml`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub managed_config: BTreeMap<String, serde_json::Value>,
+}
+
 /// Upstream authentication selected by a managed agent.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -2203,6 +2248,9 @@ fn validate_daemon(
         if programs.pi.is_some() {
             anyhow::bail!("sandbox is not supported for Pi");
         }
+        if programs.omp.is_some() {
+            anyhow::bail!("sandbox is not supported for oh-my-pi");
+        }
     }
     if let Some(gateway) = llm_gateway {
         if !matches!(gateway.url.scheme(), "http" | "https") {
@@ -2451,6 +2499,28 @@ fn validate_daemon(
         }
         if !pi.models.is_empty() && !pi.models.contains_key(model) {
             anyhow::bail!("Pi model {model} is not declared in models");
+        }
+    }
+    if let Some(omp) = &programs.omp
+        && llm_gateway.is_some()
+        && omp.use_llm_gateway
+    {
+        if !omp.model_roles.contains_key("default") {
+            anyhow::bail!("oh-my-pi requires modelRoles.default when llmGateway is configured");
+        }
+        if omp.models.keys().any(|model| model.trim().is_empty()) {
+            anyhow::bail!("oh-my-pi model IDs cannot be empty");
+        }
+        for (role, model) in &omp.model_roles {
+            if role.trim().is_empty() {
+                anyhow::bail!("oh-my-pi model role names cannot be empty");
+            }
+            if model.trim().is_empty() {
+                anyhow::bail!("oh-my-pi model role {role} has no model");
+            }
+            if !omp.models.is_empty() && !omp.models.contains_key(model) {
+                anyhow::bail!("oh-my-pi model {model} of role {role} is not declared in models");
+            }
         }
     }
     Ok(())
@@ -3860,6 +3930,74 @@ programs:
         .expect_err("empty Pi model id should fail");
 
         assert!(error.to_string().contains("Pi model IDs cannot be empty"));
+    }
+
+    #[test]
+    fn omp_parses_gateway_catalog_and_model_roles() {
+        let daemon = parse_daemon(
+            r#"
+llmGateway:
+  url: https://gateway.example.com
+programs:
+  omp:
+    api: openai-completions
+    modelRoles:
+      default: vendor/fast
+      plan: vendor/deep
+    models:
+      vendor/fast:
+        name: Fast
+      vendor/deep:
+        name: Deep
+    managedConfig:
+      composer:
+        predictions: false
+"#,
+        )
+        .expect("valid oh-my-pi configuration");
+        let omp = daemon.programs.omp.expect("oh-my-pi program");
+        assert!(omp.use_llm_gateway);
+        assert_eq!(omp.api.as_deref(), Some("openai-completions"));
+        assert_eq!(omp.model_roles["plan"], "vendor/deep");
+        assert!(omp.models.contains_key("vendor/fast"));
+        assert_eq!(omp.managed_config["composer"]["predictions"], false);
+    }
+
+    #[test]
+    fn omp_validates_model_roles_when_using_the_gateway() {
+        for (program, expected) in [
+            (
+                "  omp: {}\n",
+                "oh-my-pi requires modelRoles.default when llmGateway is configured",
+            ),
+            (
+                "  omp:\n    modelRoles:\n      plan: deep\n",
+                "oh-my-pi requires modelRoles.default when llmGateway is configured",
+            ),
+            (
+                "  omp:\n    modelRoles:\n      default: missing\n    models:\n      available: {}\n",
+                "oh-my-pi model missing of role default is not declared in models",
+            ),
+            (
+                "  omp:\n    modelRoles:\n      default: fast\n      plan: \"\"\n",
+                "oh-my-pi model role plan has no model",
+            ),
+            (
+                "  omp:\n    modelRoles:\n      default: fast\n    models:\n      fast: {}\n      \"\": {}\n",
+                "oh-my-pi model IDs cannot be empty",
+            ),
+        ] {
+            let yaml =
+                format!("llmGateway:\n  url: https://gateway.example.com\nprograms:\n{program}");
+            let error = parse_daemon(&yaml).expect_err(expected);
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+        // Without a gateway, or when the program opts out of it, roles are optional.
+        parse_daemon("programs:\n  omp: {}\n").expect("no gateway");
+        parse_daemon(
+            "llmGateway:\n  url: https://gateway.example.com\nprograms:\n  omp:\n    useLlmGateway: false\n",
+        )
+        .expect("gateway not used");
     }
 
     #[test]

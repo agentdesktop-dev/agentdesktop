@@ -7,7 +7,7 @@ mode cannot manage are skipped and reported as **inactive**, with a reason in
 configuration status and dry-run output. Supported programs continue applying.
 Skipped programs' files and ownership metadata are left untouched, even when
 those programs are removed from the policy. Cleanup runs in the mode that manages
-the program. Claude Desktop and Grok Build require system mode; Pi, Copilot CLI,
+the program. Claude Desktop and Grok Build require system mode; Pi, oh-my-pi, Copilot CLI,
 and VS Code require user mode.
 
 VS Code managed configuration (Copilot Chat custom models in the user's
@@ -67,7 +67,16 @@ through the git repository root.
 Host-specific Cursor/Claude
 files are not scanned until the adapter imports them into a Pi-owned file.
 
-oh-my-pi (`omp`) is discovered in both daemon modes; it is not managed yet.
+oh-my-pi (`omp`) is discovered in both daemon modes and managed in user
+mode: it stores configuration in `~/.omp/agent` (or `PI_CODING_AGENT_DIR`),
+so system daemons skip `programs.omp`. The gateway provider and its model
+catalog are merged into `models.yml`, and `modelRoles` plus any
+`managedConfig` values into `config.yml` (or an existing `config.yaml`);
+the user's other providers, roles and settings are kept. Both files are
+rewritten as plain YAML, so comments and key order are not preserved. Each
+`modelRoles` value is written as `agentdesktop/<model>`. oh-my-pi resolves
+the `!command` credential once per process, so a session keeps the
+credential it started with.
 A package install is recognized by its manifest. The release binary is one
 self-contained file, so it is recognized only when an agent directory exists
 (`~/.omp/agent`, or `PI_CODING_AGENT_DIR`), and its version is the one
@@ -89,9 +98,9 @@ directory outside a repository.
 | Local model discovery | — | — | — | — | — | ✅ | — | — | — | — | — |
 | MCP server discovery | ✅ | ✅ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ |
 | Skill discovery | ✅ | ◯ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ |
-| Managed configuration | ✅ | ✅ | ✅ | ✅ | ✅ | ◯ | ◯ | ✅ | ✅ | ✅ | ◯ |
-| LLM gateway routing | ✅ | ✅ | ✅ | ✅ | ✅ | — | ◯ | ✅ | ✅ | ✅ | ◯ |
-| Gateway credentials | ✅ | ✅ | ✅ | ✅ | ✅ | — | ◯ | ✅ | ✅ | ✅ | ◯ |
+| Managed configuration | ✅ | ✅ | ✅ | ✅ | ✅ | ◯ | ◯ | ✅ | ✅ | ✅ | ✅ |
+| LLM gateway routing | ✅ | ✅ | ✅ | ✅ | ✅ | — | ◯ | ✅ | ✅ | ✅ | ✅ |
+| Gateway credentials | ✅ | ✅ | ✅ | ✅ | ✅ | — | ◯ | ✅ | ✅ | ✅ | ✅ |
 | Sandbox configuration | ✅ | ◯ | ✅ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ | ◯ |
 | Tool-use telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ | ◯ |
 | Session-start telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ | ◯ |
