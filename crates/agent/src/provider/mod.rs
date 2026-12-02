@@ -20,6 +20,7 @@ pub mod grok;
 mod json_merge;
 mod metadata;
 pub mod ollama;
+pub mod omp;
 pub mod opencode;
 pub mod pi;
 pub(crate) mod shared;

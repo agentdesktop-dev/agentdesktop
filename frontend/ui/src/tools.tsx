@@ -72,6 +72,7 @@ export function friendlyTool(kind: string) {
     "grok-build": "Grok Build",
     opencode: "OpenCode",
     pi: "Pi",
+    omp: "oh-my-pi",
     vscode: "VS Code",
     "vscode-copilot": "VS Code",
     cursor: "Cursor",

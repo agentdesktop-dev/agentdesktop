@@ -7,8 +7,8 @@ pub(crate) use plan::grants_beyond;
 
 use crate::provider::{
     Provider, ReconcileContext, claude_code::ClaudeCode, claude_desktop::ClaudeDesktop,
-    codex::Codex, copilot::Copilot, cursor::Cursor, grok::Grok, ollama::Ollama, opencode::OpenCode,
-    pi::Pi, vscode::VsCode,
+    codex::Codex, copilot::Copilot, cursor::Cursor, grok::Grok, ollama::Ollama, omp::Omp,
+    opencode::OpenCode, pi::Pi, vscode::VsCode,
 };
 use agentdesktop_core::{
     config::{DaemonConfig, ProgramsConfig},
@@ -111,6 +111,7 @@ impl Reconciler {
                     models_path: pi_models_path,
                     settings_path: pi_settings_path,
                 }),
+                Box::new(Omp),
                 Box::new(Ollama),
             ]),
             last_apply: Arc::new(std::sync::Mutex::new(None)),
@@ -2534,6 +2535,7 @@ programs:
             "vscode",
             "opencode",
             "pi",
+            "omp",
         ] {
             assert!(
                 program_outcome(&report, absent).is_none(),
