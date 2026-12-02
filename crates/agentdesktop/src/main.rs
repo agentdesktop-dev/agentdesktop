@@ -442,7 +442,7 @@ async fn read_connector_status_at(endpoint: &std::path::Path) -> ConnectorSnapsh
         .await
         .ok();
     let organization_access_ready =
-        !managed || enrollment.is_some_and(|value| value.status == "enrolled");
+        !managed || enrollment.is_some_and(|value| value.status == EnrollmentStatus::ENROLLED);
     let gateway = if effective_config.llm_gateway.is_some() {
         "configured"
     } else {
@@ -473,12 +473,12 @@ fn managed_snapshot(configured: bool, status: Option<&EnrollmentStatus>) -> Mana
         .map(|value| value.status.as_str())
         .unwrap_or("unavailable");
     let (enrollment, detail) = match raw {
-        "enrolled" => ("approved", None),
-        "awaitingAuthentication" => ("not-enrolled", None),
-        "enrolling" => ("issuing", None),
-        "starting" => ("not-enrolled", None),
-        "notConfigured" => ("not-configured", None),
-        "failed" => ("unavailable", Some("Device enrollment failed.".to_owned())),
+        EnrollmentStatus::ENROLLED => ("approved", None),
+        EnrollmentStatus::AWAITING_AUTHENTICATION => ("not-enrolled", None),
+        EnrollmentStatus::ENROLLING => ("issuing", None),
+        EnrollmentStatus::STARTING => ("not-enrolled", None),
+        EnrollmentStatus::NOT_CONFIGURED => ("not-configured", None),
+        EnrollmentStatus::FAILED => ("unavailable", Some("Device enrollment failed.".to_owned())),
         _ => (
             "unavailable",
             Some("Enrollment state is unavailable.".to_owned()),
@@ -647,7 +647,7 @@ where
                 open_url(url)?;
                 return Ok(status);
             }
-            if status.status != "starting" {
+            if status.status != EnrollmentStatus::STARTING {
                 return Ok(status);
             }
             tokio::time::sleep(ENROLLMENT_URL_POLL_INTERVAL).await;

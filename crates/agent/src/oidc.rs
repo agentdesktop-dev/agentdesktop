@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
-use agentdesktop_core::config::ControllerConnectionConfig;
+use agentdesktop_core::{config::ControllerConnectionConfig, model::EnrollmentStatus};
 use agentdesktop_proto::fleet::{
     AttachUserRequest, EnrollDeviceRequest, LoginConfiguration, LoginConfigurationRequest,
     enroll_device_request::Credential, fleet_agent_client::FleetAgentClient,
@@ -314,7 +314,7 @@ pub async fn enroll(
         &device_key,
     )
     .await?;
-    enrollment.set("enrolling").await;
+    enrollment.set(EnrollmentStatus::ENROLLING).await;
     complete_enrollment(&client, &device_key, &csr, sign_in).await
 }
 
@@ -328,7 +328,7 @@ pub async fn enroll_with_token(
     warn_if_token_file_is_shared(token_path);
     let token = read_enrollment_token(token_path)?;
     let (device_key, csr) = device_csr()?;
-    enrollment.set("enrolling").await;
+    enrollment.set(EnrollmentStatus::ENROLLING).await;
     let mut request = tonic::Request::new(EnrollDeviceRequest {
         hostname: remote::hostname(),
         certificate_signing_request_der: csr.der().as_ref().to_vec(),

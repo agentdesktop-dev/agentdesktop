@@ -272,6 +272,20 @@ pub struct EnrollmentStatus {
     pub user: Option<String>,
 }
 
+/// The values of `status`, then of `user`.
+impl EnrollmentStatus {
+    pub const NOT_CONFIGURED: &'static str = "notConfigured";
+    pub const STARTING: &'static str = "starting";
+    pub const AWAITING_AUTHENTICATION: &'static str = "awaitingAuthentication";
+    pub const ENROLLING: &'static str = "enrolling";
+    pub const ENROLLED: &'static str = "enrolled";
+    pub const FAILED: &'static str = "failed";
+
+    pub const USER_SIGNED_OUT: &'static str = "signedOut";
+    pub const USER_AWAITING_AUTHENTICATION: &'static str = "awaitingAuthentication";
+    pub const USER_SIGNED_IN: &'static str = "signedIn";
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmGatewayCredential {

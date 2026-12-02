@@ -263,16 +263,7 @@ impl FleetAgent for FleetAgentService {
         let issuer = self.gateway_jwt_issuer.as_ref().ok_or_else(|| {
             Status::failed_precondition("controller gateway JWT issuer is not configured")
         })?;
-        // The credential carries the identity of the device's user.
-        let user = principal
-            .user
-            .ok_or_else(|| Status::failed_precondition("sign in to use the LLM gateway"))?;
-        if principal.enrollment_token.is_some() {
-            // The certificate alone authenticated the device. The credential is
-            // the user's, so it also takes the access token of the user signed
-            // in on the device.
-            self.authenticate_signed_in_user(&user, &metadata).await?;
-        }
+        let user = self.gateway_credential_user(principal, &metadata).await?;
         let (credential, expires_at_unix_seconds) = issuer
             .issue(
                 &user.subject,
@@ -333,6 +324,10 @@ impl FleetAgent for FleetAgentService {
         &self,
         request: Request<DetachUserRequest>,
     ) -> Result<Response<DetachUserResponse>, Status> {
+        // Deliberately the device certificate alone, without the user's
+        // access token: the device is the principal here, and clearing its
+        // user only removes access. The device also signs its user out when
+        // their session has ended, when there is no token left to send.
         let device_id = peer_certificate_device_id(&request)?;
         self.detach_device_user(&device_id).await?;
         Ok(Response::new(DetachUserResponse {}))
@@ -688,6 +683,24 @@ impl FleetAgentService {
             .map_err(internal)?;
         info!(device_id, "signed out user on device");
         Ok(())
+    }
+
+    /// The user an LLM gateway credential for `principal`'s device is issued
+    /// to: the device's user. A device enrolled with an enrollment token was
+    /// authenticated by its certificate alone, so the credential, being the
+    /// user's, also takes the access token of the user signed in on it.
+    async fn gateway_credential_user(
+        &self,
+        principal: DevicePrincipal,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<EnrolledUser, Status> {
+        let user = principal
+            .user
+            .ok_or_else(|| Status::failed_precondition("sign in to use the LLM gateway"))?;
+        if principal.enrollment_token.is_some() {
+            self.authenticate_signed_in_user(&user, metadata).await?;
+        }
+        Ok(user)
     }
 
     /// Checks that the bearer access token belongs to `user`, the user
@@ -1961,25 +1974,50 @@ mod tests {
             .await
             .expect("the certificate alone still authenticates the device");
 
-        service
-            .authenticate_signed_in_user(&user, &bearer("access-token"))
-            .await
-            .expect("the signed-in user's access token is accepted");
-        let status = service
-            .authenticate_signed_in_user(&user, &bearer("other-user"))
+        // Whom `GetLlmGatewayCredential` issues the device's credential to.
+        let credential_user = |device_id: &str, metadata: tonic::metadata::MetadataMap| {
+            let (service, database) = (service.clone(), database.clone());
+            let device_id = device_id.to_owned();
+            async move {
+                let principal = database.device_principal(&device_id).await.unwrap();
+                service.gateway_credential_user(principal, &metadata).await
+            }
+        };
+        assert_eq!(
+            credential_user(&device_id, bearer("access-token"))
+                .await
+                .expect("the signed-in user's access token is accepted"),
+            user
+        );
+        let status = credential_user(&device_id, bearer("other-user"))
             .await
             .unwrap_err();
-        assert_eq!(status.code(), Code::PermissionDenied);
-        let status = service
-            .authenticate_signed_in_user(&user, &no_access_token)
+        assert_eq!(
+            status.code(),
+            Code::PermissionDenied,
+            "another user's access token must not get the signed-in user's credential"
+        );
+        let status = credential_user(&device_id, no_access_token.clone())
             .await
             .unwrap_err();
-        assert_eq!(status.code(), Code::Unauthenticated);
+        assert_eq!(
+            status.code(),
+            Code::Unauthenticated,
+            "the device certificate alone must not get the signed-in user's credential"
+        );
 
         service.detach_device_user(&device_id).await.unwrap();
         let principal = database.device_principal(&device_id).await.unwrap();
         assert_eq!(principal.user, None);
         assert!(principal.enrollment_token.is_some());
+        let status = credential_user(&device_id, bearer("access-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "no credential without a signed-in user"
+        );
 
         let revoked = service
             .clone()
@@ -2019,6 +2057,12 @@ mod tests {
         ] {
             assert_eq!(status.code(), Code::FailedPrecondition);
         }
+        assert_eq!(
+            credential_user(&user_device, no_access_token.clone())
+                .await
+                .expect("the access token that authenticated the device is not checked again"),
+            user
+        );
         assert_eq!(
             database.device_principal(&user_device).await.unwrap().user,
             Some(user)

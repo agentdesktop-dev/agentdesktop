@@ -417,7 +417,7 @@ async fn login(
     })?;
     let status = sign_in.status().await;
     if status.user.is_none() {
-        let message = if status.status != "enrolled" {
+        let message = if status.status != EnrollmentStatus::ENROLLED {
             "the device is not enrolled yet"
         } else {
             "only a device enrolled with an enrollment token has a separate user sign-in"
@@ -433,7 +433,7 @@ async fn login(
 
 async fn logout(State(state): State<AppState>) -> Result<StatusCode, (StatusCode, String)> {
     // Whether the device stays enrolled depends on how it enrolled; the
-    // controller session decides (`session::sign_out`).
+    // controller session decides (`session::end`).
     if let Some(sign_in) = &state.sign_in {
         sign_in.cancel().await;
     }

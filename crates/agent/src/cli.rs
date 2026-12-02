@@ -110,7 +110,13 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
         }
         ClientCommand::SignIn => {
             let enrollment: EnrollmentStatus = client::post(&socket, "/v1/login").await?;
-            println!("{}", enrollment.user.as_deref().unwrap_or("signedOut"));
+            println!(
+                "{}",
+                enrollment
+                    .user
+                    .as_deref()
+                    .unwrap_or(EnrollmentStatus::USER_SIGNED_OUT)
+            );
             if let Some(url) = enrollment.authorization_url {
                 println!("Sign in at: {url}");
             }
@@ -120,7 +126,7 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
         }
         ClientCommand::SignOut => {
             client::post_json(&socket, "/v1/logout", &()).await?;
-            println!("signedOut");
+            println!("{}", EnrollmentStatus::USER_SIGNED_OUT);
         }
         ClientCommand::Login => {
             let login: LlmGatewayLoginStatus =

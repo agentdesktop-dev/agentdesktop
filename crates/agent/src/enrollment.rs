@@ -24,7 +24,7 @@ impl LoginPrompt<'_> {
         match self {
             Self::Enrollment(enrollment) => {
                 *enrollment.status.write().await = EnrollmentStatus {
-                    status: "awaitingAuthentication".to_owned(),
+                    status: EnrollmentStatus::AWAITING_AUTHENTICATION.to_owned(),
                     authorization_url: Some(authorization_url),
                     user_code,
                     user: None,
@@ -33,10 +33,10 @@ impl LoginPrompt<'_> {
             Self::User(enrollment) => {
                 let mut status = enrollment.status.write().await;
                 // The device may have lost its enrollment meanwhile.
-                if status.status == "enrolled" {
+                if status.status == EnrollmentStatus::ENROLLED {
                     status.authorization_url = Some(authorization_url);
                     status.user_code = user_code;
-                    status.user = Some("awaitingAuthentication".to_owned());
+                    status.user = Some(EnrollmentStatus::USER_AWAITING_AUTHENTICATION.to_owned());
                 }
             }
         }
@@ -48,10 +48,11 @@ impl EnrollmentState {
         Self {
             status: Arc::new(RwLock::new(EnrollmentStatus {
                 status: if configured {
-                    "starting".to_owned()
+                    EnrollmentStatus::STARTING
                 } else {
-                    "notConfigured".to_owned()
-                },
+                    EnrollmentStatus::NOT_CONFIGURED
+                }
+                .to_owned(),
                 authorization_url: None,
                 user_code: None,
                 user: None,

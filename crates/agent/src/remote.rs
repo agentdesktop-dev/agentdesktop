@@ -25,8 +25,8 @@ use agentdesktop_core::{
     config::{self, ControllerConnectionConfig, ControllerLimits},
     model::{
         ControllerConnectionError, ControllerConnectionStatus, DeviceUsage,
-        Discovery as AgentDiscovery, TelemetryEvent as ModelTelemetryEvent, TelemetryEventKind,
-        UsageBucket, UsageGroup, UsageTotals,
+        Discovery as AgentDiscovery, EnrollmentStatus, TelemetryEvent as ModelTelemetryEvent,
+        TelemetryEventKind, UsageBucket, UsageGroup, UsageTotals,
     },
 };
 use agentdesktop_proto::fleet::{
@@ -239,7 +239,7 @@ pub async fn run(
         if started.elapsed() > MAX_RETRY_DELAY {
             delay = INITIAL_RETRY_DELAY;
         }
-        enrollment.set("failed").await;
+        enrollment.set(EnrollmentStatus::FAILED).await;
         controller_status
             .mark_disconnected(Some(ControllerConnectionError::LocalError))
             .await;
@@ -345,14 +345,14 @@ async fn run_session(
                     "stored device identity is unreadable, for example after the app's code signature changed; removing it and restarting enrollment"
                 );
                 identity::discard(&identity_path).await?;
-                enrollment.set("starting").await;
+                enrollment.set(EnrollmentStatus::STARTING).await;
                 None
             }
             Err(error) => return Err(error),
         };
         let mut identity = match stored {
             Some(identity) => {
-                enrollment.set("enrolled").await;
+                enrollment.set(EnrollmentStatus::ENROLLED).await;
                 identity
             }
             None => {
@@ -384,7 +384,7 @@ async fn run_session(
                     session::save(state_dir, &identity.device_id, user_session).await?;
                 }
                 identity::save(&identity_path, &identity)?;
-                enrollment.set("enrolled").await;
+                enrollment.set(EnrollmentStatus::ENROLLED).await;
                 info!(device_id = %identity.device_id, "enrolled device");
                 identity
             }
@@ -403,7 +403,7 @@ async fn run_session(
                     .filter(|_| force_refresh)
                     .map(|session| session.oauth.access_token.clone());
                 let refresh_result = tokio::select! {
-                    result = session::current(state_dir, &identity.device_id, rejected.as_deref()) => result,
+                    result = session::current_or_end(controller, &identity_path, &identity, rejected.as_deref()) => result,
                     Some(request) = logout.recv() => {
                         if complete_logout(request, controller, &identity_path, &identity, enrollment, controller_status, &channels.current).await {
                             break;
@@ -412,12 +412,11 @@ async fn run_session(
                     }
                 };
                 let session_ended = match refresh_result {
-                    Ok(Some(current)) => {
-                        user_session = Some(current);
+                    Ok(current) => {
+                        user_session = current;
                         None
                     }
-                    Ok(None) => Some("the user's OIDC session ended".to_owned()),
-                    Err(error) if is_oauth_refresh_rejected(&error) => Some(format!("{error:#}")),
+                    Err(error) if session::has_ended(&error) => Some(format!("{error:#}")),
                     Err(error) if is_transient_refresh_failure(&error) => {
                         // Network failures and token endpoint outages are transient: the
                         // stored refresh token is still valid, so keep the identity and retry
@@ -449,10 +448,9 @@ async fn run_session(
                     // fixed by waiting; let the supervisor report them as failed.
                     Err(error) => return Err(error),
                 };
-                // The device is the user's, so its enrollment ends with their session.
+                // The device is the user's, so ending their session removed its identity.
                 if let Some(error_chain) = session_ended {
-                    identity::delete(&identity_path, &identity.device_id).await?;
-                    enrollment.set("starting").await;
+                    enrollment.set(EnrollmentStatus::STARTING).await;
                     controller_status
                         .mark_disconnected(Some(ControllerConnectionError::SessionExpired))
                         .await;
@@ -526,7 +524,7 @@ async fn run_session(
                         continue;
                     }
                     identity::delete(&identity_path, &identity.device_id).await?;
-                    enrollment.set("starting").await;
+                    enrollment.set(EnrollmentStatus::STARTING).await;
                     controller_status
                         .mark_disconnected(Some(ControllerConnectionError::IdentityRejected))
                         .await;
@@ -546,7 +544,7 @@ async fn run_session(
                     let error_chain = format!("{error:#}");
                     if token_file_changed(controller, &identity) {
                         identity::delete(&identity_path, &identity.device_id).await?;
-                        enrollment.set("starting").await;
+                        enrollment.set(EnrollmentStatus::STARTING).await;
                         controller_status
                             .mark_disconnected(Some(ControllerConnectionError::IdentityRejected))
                             .await;
@@ -643,7 +641,7 @@ where
         match result {
             Ok(identity) => return identity,
             Err(error) => {
-                enrollment.set("starting").await;
+                enrollment.set(EnrollmentStatus::STARTING).await;
                 warn!(
                     controller,
                     retry_in_seconds = delay.as_secs(),
@@ -664,7 +662,7 @@ where
 }
 
 async fn complete_unenrolled_logout(request: LogoutRequest, enrollment: &EnrollmentState) {
-    enrollment.set("starting").await;
+    enrollment.set(EnrollmentStatus::STARTING).await;
     let _ = request.completion.send(Ok(()));
 }
 
@@ -672,9 +670,9 @@ fn next_retry_delay(delay: Duration) -> Duration {
     (delay * 2).min(MAX_RETRY_DELAY)
 }
 
-/// Signs the user out ([`session::sign_out`]). Returns `true` when that
-/// removed the device identity, which it does on a device that is the
-/// user's; any other device stays enrolled.
+/// Signs the user out ([`session::end`]). Returns `true` when that removed
+/// the device identity, which it does on a device that is the user's; any
+/// other device stays enrolled.
 async fn complete_logout(
     request: LogoutRequest,
     controller: &ControllerConnectionConfig,
@@ -685,7 +683,7 @@ async fn complete_logout(
     current: &watch::Sender<Option<CurrentConfig>>,
 ) -> bool {
     let unenrolls = identity.enrollment.belongs_to_user();
-    let result = session::sign_out(controller, identity_path, identity)
+    let result = session::end(controller, identity_path, identity)
         .await
         .map_err(|error| {
             if unenrolls {
@@ -699,7 +697,7 @@ async fn complete_logout(
         // The organization's configuration is no longer enforced by the
         // reconcile tick; the managed files stay until the next configuration.
         current.send_replace(None);
-        enrollment.set("starting").await;
+        enrollment.set(EnrollmentStatus::STARTING).await;
         controller_status.reset().await;
         info!(device_id = %identity.device_id, "logged out local organization session");
     }
@@ -766,10 +764,10 @@ pub async fn llm_gateway_credential(
     client_id: &str,
     subscription: bool,
 ) -> anyhow::Result<agentdesktop_core::model::LlmGatewayCredential> {
-    let identity =
-        identity::load(&state_dir.join("identity.json"))?.context("device is not enrolled")?;
+    let identity_path = state_dir.join("identity.json");
+    let identity = identity::load(&identity_path)?.context("device is not enrolled")?;
     // On any device the credential is for the user signed in on it.
-    let user_session = session::current(state_dir, &identity.device_id, None).await?;
+    let user_session = session::current_or_end(controller, &identity_path, &identity, None).await?;
     // The refresh above is not cut off (its result is saved); the controller
     // connection and call are bounded together.
     let call = async {
@@ -808,10 +806,10 @@ pub async fn device_usage(
     range: &str,
     utc_offset_minutes: i32,
 ) -> anyhow::Result<DeviceUsage> {
-    let identity =
-        identity::load(&state_dir.join("identity.json"))?.context("device is not enrolled")?;
+    let identity_path = state_dir.join("identity.json");
+    let identity = identity::load(&identity_path)?.context("device is not enrolled")?;
     let user_session = if identity.enrollment.belongs_to_user() {
-        session::current(state_dir, &identity.device_id, None).await?
+        session::current_or_end(controller, &identity_path, &identity, None).await?
     } else {
         None
     };
@@ -2443,6 +2441,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "remote/auth_recovery_tests.rs"]
 mod auth_recovery_tests;

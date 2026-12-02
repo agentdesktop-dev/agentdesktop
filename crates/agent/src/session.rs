@@ -2,10 +2,10 @@
 //!
 //! Every device keeps its user's session in this one store, apart from the
 //! device identity, and goes through one lifecycle: a user signs in
-//! ([`oidc::enroll`] or [`oidc::attach_user`]), [`current`] refreshes the
-//! session, and [`sign_out`] or a refresh token the identity provider
-//! rejects ends it. How the device enrolled ([`Enrollment`]) decides only
-//! what the session is for:
+//! ([`oidc::enroll`] or [`oidc::attach_user`]), [`current_or_end`] refreshes
+//! the session, and [`end`] ends it, whether the user signs out or the
+//! session ends by itself. How the device enrolled ([`Enrollment`]) decides
+//! only what the session is for:
 //!
 //! - A device a user enrolled by signing in is that user's. Every controller
 //!   call carries the session's access token, and ending the session also
@@ -45,7 +45,7 @@ pub(crate) const OAUTH_SERVICE: &str = "dev.agentdesktop.device-oauth";
 const METADATA_FILE: &str = "session.json";
 /// How long starting a sign-in waits for the page the user signs in at.
 const SIGN_IN_PROMPT_TIMEOUT: Duration = Duration::from_secs(15);
-const SIGN_OUT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const DETACH_USER_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Serializes refreshing and ending the session, so a rotated refresh token
 /// is used once and a refresh never stores a session that just ended.
@@ -91,6 +91,22 @@ impl std::fmt::Display for SessionUnreadable {
     }
 }
 
+/// Marks the error of a session that ended by itself: its refresh token was
+/// rejected, or it could no longer be read. [`has_ended`] tells.
+#[derive(Debug)]
+struct SessionEnded;
+
+impl std::fmt::Display for SessionEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the user's session ended; sign in again")
+    }
+}
+
+/// Whether `error` reports that the user's session ended.
+pub(crate) fn has_ended(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SessionEnded>().is_some()
+}
+
 /// Runs `work`, which uses the secret store or writes files, off the async
 /// runtime's threads.
 async fn blocking<T: Send + 'static>(
@@ -115,8 +131,8 @@ pub async fn user_status(state_dir: &Path) -> Option<&'static str> {
         return None;
     }
     match load_metadata(state_dir, &device_id).await {
-        Ok(Some(_)) => Some("signedIn"),
-        Ok(None) | Err(_) => Some("signedOut"),
+        Ok(Some(_)) => Some(EnrollmentStatus::USER_SIGNED_IN),
+        Ok(None) | Err(_) => Some(EnrollmentStatus::USER_SIGNED_OUT),
     }
 }
 
@@ -252,14 +268,38 @@ async fn forget_locked(state_dir: &Path, device_id: &str) -> anyhow::Result<()> 
     .await
 }
 
+/// The session of the user signed in on `identity`'s device ([`current`]).
+/// A session that ended by itself is also ended on the device ([`end`]),
+/// and so is a missing session on a device that is its user's.
+pub(crate) async fn current_or_end(
+    controller: &ControllerConnectionConfig,
+    identity_path: &Path,
+    identity: &Identity,
+    rejected: Option<&str>,
+) -> anyhow::Result<Option<Session>> {
+    let state_dir = identity_path
+        .parent()
+        .context("identity path has no parent")?;
+    let result = match current(state_dir, &identity.device_id, rejected).await {
+        Ok(None) if identity.enrollment.belongs_to_user() => Err(anyhow::Error::msg(SessionEnded)),
+        result => result,
+    };
+    if let Err(error) = &result
+        && has_ended(error)
+    {
+        end(controller, identity_path, identity).await?;
+    }
+    result
+}
+
 /// The session of the user signed in on `device_id`, with its access token
 /// refreshed when it is about to expire or is `rejected`: the token the
 /// controller just turned down. `None` when no user is signed in.
 ///
-/// A refresh token the identity provider rejects ends the session (the error
-/// tells: [`remote::is_oauth_refresh_rejected`]), as does a session that can
-/// no longer be read. Either way the session is forgotten; what else that
-/// means depends on the device's [`Enrollment`] and is up to the caller.
+/// A refresh token the identity provider rejects ends the session, as does a
+/// session that can no longer be read; the error tells ([`has_ended`]).
+/// Either way the session is forgotten here, and nothing else:
+/// [`current_or_end`] also ends it on the device.
 pub(crate) async fn current(
     state_dir: &Path,
     device_id: &str,
@@ -276,7 +316,7 @@ pub(crate) async fn current(
                 "the stored OIDC session is unreadable; signing the user out"
             );
             forget_locked(state_dir, device_id).await?;
-            return Ok(None);
+            return Err(error.context(SessionEnded));
         }
         Err(error) => return Err(error),
     };
@@ -299,7 +339,7 @@ pub(crate) async fn current(
                 error = %format!("{error:#}"),
                 "the OIDC refresh token was rejected; signed the user out"
             );
-            return Err(error.context("the user's session ended; sign in again"));
+            return Err(error.context(SessionEnded));
         }
         Err(error) => return Err(error),
     };
@@ -322,14 +362,16 @@ fn refreshed_credentials(
     }
 }
 
-/// Signs the user out. On a device that is the user's this removes the device
-/// identity too, so the device enrolls again. Any other device stays
-/// enrolled, and the controller is told that the user left.
+/// Ends the session of the user signed in on `identity`'s device, whether
+/// the user signs out or the session ended by itself. On a device that is
+/// the user's this removes the device identity too, so the device enrolls
+/// again. Any other device stays enrolled, and the controller is told that
+/// the user left.
 ///
 /// The controller is told on a best-effort basis. If it cannot be reached it
 /// keeps naming the user on the device, but issues no LLM gateway credential:
 /// that takes the user's access token, which is gone.
-pub(crate) async fn sign_out(
+pub(crate) async fn end(
     controller: &ControllerConnectionConfig,
     identity_path: &Path,
     identity: &Identity,
@@ -350,7 +392,7 @@ pub(crate) async fn sign_out(
             .context("sign out user on device")?;
         anyhow::Ok(())
     };
-    match tokio::time::timeout(SIGN_OUT_CALL_TIMEOUT, detach).await {
+    match tokio::time::timeout(DETACH_USER_CALL_TIMEOUT, detach).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(
             error = %format!("{error:#}"),
@@ -398,7 +440,7 @@ impl SignIn {
     /// The device's enrollment status, with whether a user is signed in.
     pub async fn status(&self) -> EnrollmentStatus {
         let mut status = self.enrollment.get().await;
-        if status.status == "enrolled" && status.user.is_none() {
+        if status.status == EnrollmentStatus::ENROLLED && status.user.is_none() {
             status.user = user_status(&self.state_dir).await.map(str::to_owned);
         }
         status
@@ -411,9 +453,11 @@ impl SignIn {
     pub async fn start(&self) -> anyhow::Result<EnrollmentStatus> {
         let status = self.status().await;
         match status.user.as_deref() {
-            None if status.status != "enrolled" => bail!("the device is not enrolled yet"),
+            None if status.status != EnrollmentStatus::ENROLLED => {
+                bail!("the device is not enrolled yet")
+            }
             None => bail!("the device is not enrolled with an enrollment token"),
-            Some("signedIn") => return Ok(status),
+            Some(EnrollmentStatus::USER_SIGNED_IN) => return Ok(status),
             Some(_) => {}
         }
         let mut pending = self.pending.lock().await;
@@ -436,7 +480,8 @@ impl SignIn {
         let prompt = async {
             loop {
                 let status = self.status().await;
-                if status.authorization_url.is_some() || status.user.as_deref() != Some("signedOut")
+                if status.authorization_url.is_some()
+                    || status.user.as_deref() != Some(EnrollmentStatus::USER_SIGNED_OUT)
                 {
                     return status;
                 }
@@ -538,8 +583,7 @@ mod credential_tests {
     }
 }
 
-/// Linux uses a temporary file-backed secret store, not a user's Keychain.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::sync::{
         Arc,
@@ -784,10 +828,22 @@ mod tests {
                 .map(|session| session.oauth.access_token))
         }
 
+        /// The signed-in user's access token, the way controller calls get
+        /// it: a session that ended is also ended on the device.
+        async fn access_token_or_end(&self) -> anyhow::Result<Option<String>> {
+            let identity_path = self.directory.path().join("identity.json");
+            let identity = identity::load(&identity_path).unwrap().unwrap();
+            Ok(
+                current_or_end(&self.controller, &identity_path, &identity, None)
+                    .await?
+                    .map(|session| session.oauth.access_token),
+            )
+        }
+
         async fn sign_out(&self) {
             let identity_path = self.directory.path().join("identity.json");
             let identity = identity::load(&identity_path).unwrap().unwrap();
-            sign_out(&self.controller, &identity_path, &identity)
+            end(&self.controller, &identity_path, &identity)
                 .await
                 .unwrap();
         }
@@ -858,17 +914,29 @@ mod tests {
         fixture.signed_in().await;
         fixture.expire_access_token("ended").await;
 
-        let error = fixture.access_token().await.unwrap_err();
+        let error = fixture.access_token_or_end().await.unwrap_err();
+        assert!(has_ended(&error), "{error:#}");
         assert!(remote::is_oauth_refresh_rejected(&error), "{error:#}");
         assert!(format!("{error:#}").contains("sign in again"), "{error:#}");
         assert_eq!(
             fixture.sign_in.status().await.user.as_deref(),
             Some("signedOut")
         );
+        assert_eq!(
+            fixture.detached.load(Ordering::SeqCst),
+            1,
+            "the controller is told that the user left, as on signing out"
+        );
         assert!(
             identity::load(&state_dir.join("identity.json"))
                 .unwrap()
                 .is_some()
+        );
+        assert_eq!(fixture.access_token_or_end().await.unwrap(), None);
+        assert_eq!(
+            fixture.detached.load(Ordering::SeqCst),
+            1,
+            "no session is not a session that ended"
         );
     }
 
@@ -883,11 +951,13 @@ mod tests {
             .set(OAUTH_SERVICE, "token-device", "not json")
             .unwrap();
 
-        assert_eq!(fixture.access_token().await.unwrap(), None);
+        let error = fixture.access_token_or_end().await.unwrap_err();
+        assert!(has_ended(&error), "{error:#}");
         assert_eq!(
             fixture.sign_in.status().await.user.as_deref(),
             Some("signedOut")
         );
+        assert_eq!(fixture.detached.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

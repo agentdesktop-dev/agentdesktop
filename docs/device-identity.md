@@ -423,9 +423,11 @@ controller cannot be reached, it keeps naming the user on the device until the
 next sign-in or sign-out, but it issues no gateway credential, because that
 takes the user's access token.
 
-When the IdP rejects the user's refresh token, the daemon signs the user out
-locally and the next gateway credential request fails until the user signs in
-again.
+When the IdP rejects the user's refresh token, the session ends the same way:
+the daemon deletes it and calls `DetachUser`, and gateway credential requests
+fail until the user signs in again. `DetachUser` takes the device certificate
+alone, because the device is the principal and clearing its user only removes
+access; after a rejected refresh there is no access token left to send.
 
 ### Controller validation
 
@@ -568,7 +570,7 @@ device identity.
 | Controller returns `PermissionDenied` to a token-enrolled device (its token was revoked or its issuer removed) | Keep the identity and reconnect with backoff. The app reports the token as no longer accepted. If the token file has changed since the device enrolled, delete the identity and enroll again with the new token. |
 | Controller returns another error, such as `PermissionDenied` (subject mismatch) or `Unavailable` (IdP unreachable at open), or the stream closes | Keep the identity and reconnect with backoff. |
 | Certificate renewal fails | Keep the current certificate and try again before the next session. |
-| On a token-enrolled device, the IdP rejects the signed-in user's refresh token | Sign the user out and keep the identity. Gateway credential requests fail until the user signs in again. |
+| On a token-enrolled device, the IdP rejects the signed-in user's refresh token | Sign the user out, tell the controller (`DetachUser`, best effort), and keep the identity. Gateway credential requests fail until the user signs in again. |
 
 ## Logout and revocation
 
