@@ -236,7 +236,10 @@ native app (RFC 8252):
      in the user's browser. The browser goes straight to the IdP.
    - **In user mode** (`--user`, development), the daemon opens the browser
      on its own landing page, and **Continue to sign in** redirects to the
-     IdP.
+     IdP. If sign-in times out, enrollment retries without opening another
+     tab. The landing page's button uses the current sign-in URL when a retry
+     is ready; the desktop app can also open the current URL. A failure before
+     the browser opens does not prevent a later attempt from opening it.
 
    `agentdesktop enrollment` prints the same URL.
 4. After the user authenticates, the IdP redirects to the loopback callback.
