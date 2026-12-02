@@ -20,3 +20,6 @@ mod grok;
 
 #[path = "../src/provider/copilot/integration_tests.rs"]
 mod copilot;
+
+#[path = "../src/provider/omp/integration_tests.rs"]
+mod omp;
