@@ -264,6 +264,26 @@ pub struct EnrollmentStatus {
     /// authorization enrollment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_code: Option<String>,
+    /// On a device enrolled with an enrollment token, whether a user is
+    /// signed in: `signedOut`, `awaitingAuthentication` (the user signs in at
+    /// `authorization_url`) or `signedIn`. Absent on any other device, where
+    /// the user who enrolled the device is its user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+/// The values of `status`, then of `user`.
+impl EnrollmentStatus {
+    pub const NOT_CONFIGURED: &'static str = "notConfigured";
+    pub const STARTING: &'static str = "starting";
+    pub const AWAITING_AUTHENTICATION: &'static str = "awaitingAuthentication";
+    pub const ENROLLING: &'static str = "enrolling";
+    pub const ENROLLED: &'static str = "enrolled";
+    pub const FAILED: &'static str = "failed";
+
+    pub const USER_SIGNED_OUT: &'static str = "signedOut";
+    pub const USER_AWAITING_AUTHENTICATION: &'static str = "awaitingAuthentication";
+    pub const USER_SIGNED_IN: &'static str = "signedIn";
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
