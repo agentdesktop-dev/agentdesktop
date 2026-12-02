@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use agentdesktop_core::serdes::yamlviajson;
 use anyhow::ensure;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tracing::info;
 
 use crate::common::{Container, Gateway, TOKEN};
@@ -175,6 +177,121 @@ async fn user_mode_gateway_lifecycle() -> anyhow::Result<()> {
             container
                 .exec(&["test", "!", "-e", SETTINGS_SIDECAR])
                 .await?;
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// With gateway authentication the key in `models.yml` is a command: the
+/// real CLI runs the credential helper and sends the signed-in user's token.
+#[tokio::test]
+async fn oidc_credential_helper_lifecycle() -> anyhow::Result<()> {
+    Container::run(
+        "omp",
+        "crates/agent/src/provider/omp/testdata/Dockerfile",
+        async |container| {
+            let gateway = Gateway::start().await?;
+            let state_dir = "/home/tester/.local/state/omp-oidc";
+            let issuer = "https://omp-fixture.example/";
+            let client_id = "omp-fixture";
+            // A stored sign-in, so no browser is needed.
+            let account = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{issuer} {client_id}")));
+            let entry = Sha256::digest(format!("dev.agentdesktop.gateway-oidc {account}"));
+            let entry = entry
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            container
+                .write(
+                    &format!("{state_dir}/secrets/{entry}"),
+                    &json!({
+                        "accessToken": TOKEN,
+                        "refreshToken": null,
+                        "expiresAtUnixSeconds": 4_000_000_000u64,
+                        "tokenEndpoint": "https://omp-fixture.example/token",
+                    })
+                    .to_string(),
+                )
+                .await?;
+            container
+                .write(&format!("{AGENT_DIR}/last-changelog-version"), VERSION)
+                .await?;
+            container
+                .exec(&[
+                    "chown",
+                    "-R",
+                    "tester:tester",
+                    state_dir,
+                    "/home/tester/.omp",
+                ])
+                .await?;
+            container
+                .exec(&["chmod", "700", state_dir, &format!("{state_dir}/secrets")])
+                .await?;
+            container
+                .write(
+                    CONFIG,
+                    &json!({
+                        "daemon": { "user": true, "stateDir": state_dir },
+                        "llmGateway": {
+                            "url": gateway.url,
+                            "authentication": { "type": "oidc", "issuer": issuer, "clientId": client_id },
+                        },
+                        "programs": { "omp": { "modelRoles": { "default": MODEL } } },
+                    })
+                    .to_string(),
+                )
+                .await?;
+            container
+                .start_process(
+                    "oidc-daemon",
+                    &[
+                        "runuser",
+                        "-u",
+                        "tester",
+                        "--",
+                        "agentdesktop",
+                        "daemon",
+                        "--config",
+                        CONFIG,
+                    ],
+                )
+                .await?;
+            container
+                .wait_ready(&["agentdesktop", "--socket", SOCKET, "status"])
+                .await?;
+
+            let models: Value = yamlviajson::from_str(&container.read(MODELS).await?)?;
+            let api_key = models["providers"]["agentdesktop"]["apiKey"]
+                .as_str()
+                .unwrap_or_default();
+            ensure!(
+                api_key.starts_with("!") && api_key.contains("credential"),
+                "credential helper command missing: {models}"
+            );
+            ensure!(
+                !container.read(MODELS).await?.contains(TOKEN),
+                "the token must not be written to the models file"
+            );
+
+            info!("Running oh-my-pi with the credential helper");
+            let output = container
+                .exec_as("tester", &["omp", "-p", PROMPT], Duration::from_secs(90))
+                .await?;
+            ensure!(
+                output.contains("provider-integration-ok"),
+                "unexpected oh-my-pi output: {output}"
+            );
+            let requests = gateway.requests();
+            ensure!(
+                requests.iter().any(|request| {
+                    request["path"] == "/v1/messages"
+                        && request["body"]["model"] == MODEL
+                        && request["authorization"] == format!("Bearer {TOKEN}")
+                }),
+                "the helper's token did not reach the gateway: {requests:?}"
+            );
             Ok(())
         },
     )
