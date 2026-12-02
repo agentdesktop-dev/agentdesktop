@@ -639,11 +639,8 @@ const configurableAgents: Array<{
     label: "oh-my-pi",
     iconKind: "omp",
     placeholder:
-      "modelRoles:
-  default: claude-sonnet-4-5
-  smol: claude-haiku-4-5",
-    initialSettings: "modelRoles:
-  default: claude-sonnet-4-5",
+      "modelRoles:\n  default: claude-sonnet-4-5\n  smol: claude-haiku-4-5",
+    initialSettings: "modelRoles:\n  default: claude-sonnet-4-5",
   },
 ];
 
