@@ -74,9 +74,9 @@ catalog are merged into `models.yml`, and `modelRoles` plus any
 `managedConfig` values into `config.yml` (or an existing `config.yaml`);
 the user's other providers, roles and settings are kept. Both files are
 rewritten as plain YAML, so comments and key order are not preserved. Each
-`modelRoles` value is written as `agentdesktop/<model>`. oh-my-pi resolves
-the `!command` credential once per process, so a session keeps the
-credential it started with.
+`modelRoles` value is written as `agentdesktop/<model>`. oh-my-pi runs the
+`!command` when it needs a credential and runs it again after the gateway
+rejects one with 401, so a long session picks up a refreshed credential.
 A package install is recognized by its manifest. The release binary is one
 self-contained file, so it is recognized only when an agent directory exists
 (`~/.omp/agent`, or `PI_CODING_AGENT_DIR`), and its version is the one
