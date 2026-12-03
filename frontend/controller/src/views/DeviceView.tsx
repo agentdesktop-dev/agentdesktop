@@ -64,9 +64,17 @@ export function DeviceView({
     (total, runtime) => total + runtime.models.length,
     0,
   );
+  // A device enrolled with an enrollment token has no user of its own; the
+  // user fields name whoever is signed in on it.
+  const tokenIssuer = device.enrollment_token_issuer;
   // Shown only when the identity provider gave a readable name.
   const enrolledBy: Array<[string, string]> = device.enrolled_by_name
-    ? [["Enrolled by", device.enrolled_by_name]]
+    ? [
+        [
+          tokenIssuer ? "Signed-in user" : "Enrolled by",
+          device.enrolled_by_name,
+        ],
+      ]
     : [];
   // A rejected configuration was not applied: the programs are those of the
   // configuration still in effect.
@@ -414,22 +422,26 @@ function DeleteDeviceDialog({
 }
 
 function enrollmentIdentity(device: DeviceDetail): Array<[string, string]> {
-  const user: Array<[string, string]> = device.enrolled_by_subject
-    ? [
-        ["Issuer", device.enrolled_by_issuer],
-        ["Subject", device.enrolled_by_subject],
-      ]
-    : [];
   if (device.enrollment_token_id) {
+    const signedInUser: Array<[string, string]> = device.enrolled_by_subject
+      ? [
+          ["Signed-in user issuer", device.enrolled_by_issuer],
+          ["Signed-in user subject", device.enrolled_by_subject],
+        ]
+      : [["Signed-in user", "None"]];
     return [
       ["Method", "Enrollment token"],
       ["Token issuer", device.enrollment_token_issuer ?? "Unknown"],
       ["Token ID", device.enrollment_token_id],
-      ...user,
+      ...signedInUser,
     ];
   }
   if (device.enrolled_by_issuer && device.enrolled_by_subject) {
-    return [["Method", "User sign-in"], ...user];
+    return [
+      ["Method", "User sign-in"],
+      ["Issuer", device.enrolled_by_issuer],
+      ["Subject", device.enrolled_by_subject],
+    ];
   }
   return [
     ["Issuer", device.enrolled_by_issuer || "Enrollment token"],

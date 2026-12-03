@@ -1,5 +1,4 @@
 //! Exercise the real session loop against isolated OAuth and gRPC services.
-//! Linux uses a temporary file-backed secret store, not a user's Keychain.
 use super::*;
 use agentdesktop_proto::fleet::{
     fleet_agent_server::{FleetAgent, FleetAgentServer},
@@ -13,10 +12,21 @@ type Reply<T> = Result<tonic::Response<T>, tonic::Status>;
 
 #[derive(Debug)]
 enum Event {
-    Connected { token: String, device_id: String },
+    /// `token` is the request's `authorization` header, if any.
+    Connected {
+        token: Option<String>,
+        device_id: String,
+    },
     EnrollmentRequested,
     TokenDeviceRejected,
     TokenEnrollmentRequested,
+    RenewalRequested {
+        token: Option<String>,
+    },
+    CredentialRequested {
+        token: Option<String>,
+    },
+    UserDetached,
 }
 
 #[derive(Clone)]
@@ -24,16 +34,36 @@ struct Controller {
     events: mpsc::UnboundedSender<Event>,
     reject_fresh: bool,
     expire_first_fresh: bool,
-    /// How `connect` rejects a token-enrolled device, which sends no access token.
-    token_rejection: tonic::Code,
+    /// How `connect` rejects a token-enrolled device, which sends no access
+    /// token; `None` accepts it.
+    token_rejection: Option<tonic::Code>,
 }
 
-/// A device enrolled with an enrollment token the controller rejects.
+/// A device enrolled with an enrollment token.
 #[derive(Clone, Copy)]
 struct TokenDevice {
-    rejection: tonic::Code,
+    /// How the controller rejects the device; `None` accepts it.
+    rejection: Option<tonic::Code>,
     /// Whether the token file changed after the device enrolled.
     file_changed: bool,
+    user: SignedIn,
+}
+
+/// Whether a user is signed in on a token-enrolled device. A signed-in
+/// user's device also has a certificate due for renewal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignedIn {
+    No,
+    Yes,
+    /// Signed in with an access token that is due for a refresh.
+    WithExpiredAccessToken,
+}
+
+fn authorization<T>(request: &Request<T>) -> Option<String> {
+    request
+        .metadata()
+        .get("authorization")
+        .map(|value| value.to_str().unwrap().to_owned())
 }
 
 #[tonic::async_trait]
@@ -58,39 +88,62 @@ impl FleetAgent for Controller {
     }
     async fn renew_device_certificate(
         &self,
-        _: Request<RenewDeviceCertificateRequest>,
+        request: Request<RenewDeviceCertificateRequest>,
     ) -> Reply<DeviceCertificateResponse> {
-        Err(tonic::Status::unimplemented("not used"))
+        let _ = self.events.send(Event::RenewalRequested {
+            token: authorization(&request),
+        });
+        Err(tonic::Status::unavailable(
+            "renewal is not part of this test",
+        ))
     }
     async fn get_llm_gateway_credential(
         &self,
-        _: Request<LlmGatewayCredentialRequest>,
+        request: Request<LlmGatewayCredentialRequest>,
     ) -> Reply<LlmGatewayCredentialResponse> {
-        Err(tonic::Status::unimplemented("not used"))
+        let _ = self.events.send(Event::CredentialRequested {
+            token: authorization(&request),
+        });
+        Ok(tonic::Response::new(LlmGatewayCredentialResponse {
+            credential: "credential".to_owned(),
+            expires_at_unix_seconds: unix_time_seconds() + 600,
+        }))
     }
     async fn get_device_usage(&self, _: Request<DeviceUsageRequest>) -> Reply<DeviceUsageResponse> {
         Err(tonic::Status::unimplemented("not used"))
+    }
+    async fn attach_user(&self, _: Request<AttachUserRequest>) -> Reply<AttachUserResponse> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+    async fn detach_user(&self, _: Request<DetachUserRequest>) -> Reply<DetachUserResponse> {
+        let _ = self.events.send(Event::UserDetached);
+        Ok(tonic::Response::new(DetachUserResponse {}))
     }
     type ConnectStream = ReceiverStream<Result<ControllerMessage, tonic::Status>>;
     async fn connect(
         &self,
         request: Request<tonic::Streaming<AgentMessage>>,
     ) -> Reply<Self::ConnectStream> {
-        // A token-enrolled device sends no access token; this controller no
-        // longer accepts its token.
-        let Some(token) = request.metadata().get("authorization") else {
+        let token = authorization(&request);
+        // A token-enrolled device sends no access token.
+        if token.is_none()
+            && let Some(rejection) = self.token_rejection
+        {
             let _ = self.events.send(Event::TokenDeviceRejected);
             return Err(tonic::Status::new(
-                self.token_rejection,
+                rejection,
                 "device enrollment token is no longer accepted",
             ));
-        };
-        let token = token.to_str().unwrap().to_owned();
-        if self.reject_fresh && token.starts_with("Bearer fresh-") {
+        }
+        if self.reject_fresh
+            && token
+                .as_deref()
+                .is_some_and(|token| token.starts_with("Bearer fresh-"))
+        {
             return Err(tonic::Status::unauthenticated("device was revoked"));
         }
-        let rejected =
-            token == "Bearer stale" || (self.expire_first_fresh && token == "Bearer fresh-1");
+        let rejected = token.as_deref() == Some("Bearer stale")
+            || (self.expire_first_fresh && token.as_deref() == Some("Bearer fresh-1"));
         let mut inbound = request.into_inner();
         let (sender, receiver) = mpsc::channel(4);
         let events = self.events.clone();
@@ -125,8 +178,14 @@ impl FleetAgent for Controller {
 
 struct Fixture {
     directory: tempfile::TempDir,
+    controller: ControllerConnectionConfig,
     events: mpsc::UnboundedReceiver<Event>,
     refreshes: Arc<AtomicUsize>,
+    logout: mpsc::Sender<LogoutRequest>,
+    /// The configuration the reconcile tick enforces; the session starts
+    /// with one.
+    current: watch::Receiver<Option<CurrentConfig>>,
+    controller_status: ControllerConnectionState,
     tasks: Vec<JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -145,8 +204,8 @@ impl Fixture {
         Self::launch(statuses, reject_fresh, expire_first_fresh, None).await
     }
 
-    async fn start_token_enrolled(token_device: TokenDevice) -> Self {
-        Self::launch(vec![], false, false, Some(token_device)).await
+    async fn start_token_enrolled(token_device: TokenDevice, statuses: Vec<StatusCode>) -> Self {
+        Self::launch(statuses, false, false, Some(token_device)).await
     }
 
     async fn launch(
@@ -187,14 +246,7 @@ impl Fixture {
             client_certificate_pem: cert.cert.pem(),
             client_private_key_pem: cert.signing_key.serialize_pem(),
             client_certificate_expires_at_unix_seconds: unix_time_seconds() + 30 * 86400,
-            oauth: Some(crate::identity::OAuthCredentials {
-                access_token: "stale".to_owned(),
-                refresh_token: "refresh-stale".to_owned(),
-                // A server rejection must force refresh even before our local deadline.
-                expires_at_unix_seconds: unix_time_seconds() + 3600,
-            }),
-            oauth_token_endpoint: token_endpoint,
-            oauth_client_id: "test-client".to_owned(),
+            enrollment: identity::Enrollment::UserSignIn,
             enrollment_token_sha256: None,
         };
         let enrollment_token_path = token_device.map(|_| path.join("enrollment-token"));
@@ -206,24 +258,62 @@ impl Fixture {
                     std::fs::write(token_path, "rotated-token").unwrap();
                 }
                 Identity {
-                    oauth: None,
-                    oauth_token_endpoint: String::new(),
-                    oauth_client_id: String::new(),
+                    enrollment: identity::Enrollment::EnrollmentToken,
                     enrollment_token_sha256: Some(enrolled_with),
+                    client_certificate_expires_at_unix_seconds: if token_device.user == SignedIn::No
+                    {
+                        identity.client_certificate_expires_at_unix_seconds
+                    } else {
+                        unix_time_seconds() + 3600
+                    },
                     ..identity
                 }
             }
             _ => identity,
         };
+        let user_oauth = match token_device.map(|token_device| token_device.user) {
+            None => Some(session::OAuthCredentials {
+                access_token: "stale".to_owned(),
+                refresh_token: "refresh-stale".to_owned(),
+                // A server rejection must force refresh even before our local deadline.
+                expires_at_unix_seconds: unix_time_seconds() + 3600,
+            }),
+            Some(SignedIn::No) => None,
+            Some(SignedIn::Yes) => Some(session::OAuthCredentials {
+                access_token: "user-access".to_owned(),
+                refresh_token: "user-refresh".to_owned(),
+                expires_at_unix_seconds: unix_time_seconds() + 3600,
+            }),
+            Some(SignedIn::WithExpiredAccessToken) => Some(session::OAuthCredentials {
+                access_token: "user-access".to_owned(),
+                refresh_token: "user-refresh".to_owned(),
+                expires_at_unix_seconds: 0,
+            }),
+        };
+        if let Some(oauth) = user_oauth {
+            session::save(
+                path,
+                "existing-device",
+                &Session {
+                    id: "session".to_owned(),
+                    oauth,
+                    token_endpoint,
+                    client_id: "test-client".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        }
         identity::save(&path.join("identity.json"), &identity).unwrap();
         let (events_sender, events) = mpsc::unbounded_channel();
         let controller = Controller {
             events: events_sender,
             reject_fresh,
             expire_first_fresh,
-            token_rejection: token_device.map_or(tonic::Code::Unauthenticated, |token_device| {
-                token_device.rejection
-            }),
+            token_rejection: match token_device {
+                Some(token_device) => token_device.rejection,
+                None => Some(tonic::Code::Unauthenticated),
+            },
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -241,42 +331,54 @@ impl Fixture {
             device_authorization: false,
             enrollment_token_path,
         };
+        let (logout_sender, mut logout) = mpsc::channel(1);
+        let (current, current_receiver) = watch::channel(Some(CurrentConfig {
+            revision: Some(1),
+            config: Arc::default(),
+        }));
+        let controller_status = ControllerConnectionState::new();
         let state_dir = path.to_owned();
-        let session_task = tokio::spawn(async move {
-            let (inventory_sender, mut discovered) = watch::channel(Arc::new(AgentDiscovery {
-                agents: vec![],
-                model_runtimes: vec![],
-            }));
-            let (telemetry_sender, mut telemetry) = mpsc::channel(1);
-            let (logout_sender, mut logout) = mpsc::channel(1);
-            let (current, _current_receiver) = watch::channel(None);
-            let mut channels = ConfigChannels {
-                current,
-                tick_statuses: None,
-                limits: Default::default(),
-            };
-            let reconciler = super::tests::test_reconciler(&state_dir);
-            let _keep_channels_open = (inventory_sender, telemetry_sender, logout_sender);
-            run_session(
-                &controller,
-                &mut discovered,
-                &state_dir,
-                None,
-                false,
-                &reconciler,
-                &EnrollmentState::new(true),
-                &ControllerConnectionState::new(),
-                &mut telemetry,
-                &mut logout,
-                &mut channels,
-            )
-            .await
-            .unwrap();
+        let session_task = tokio::spawn({
+            let controller = controller.clone();
+            let controller_status = controller_status.clone();
+            async move {
+                let (inventory_sender, mut discovered) = watch::channel(Arc::new(AgentDiscovery {
+                    agents: vec![],
+                    model_runtimes: vec![],
+                }));
+                let (telemetry_sender, mut telemetry) = mpsc::channel(1);
+                let mut channels = ConfigChannels {
+                    current,
+                    tick_statuses: None,
+                    limits: Default::default(),
+                };
+                let reconciler = super::tests::test_reconciler(&state_dir);
+                let _keep_channels_open = (inventory_sender, telemetry_sender);
+                run_session(
+                    &controller,
+                    &mut discovered,
+                    &state_dir,
+                    None,
+                    false,
+                    &reconciler,
+                    &EnrollmentState::new(true),
+                    &controller_status,
+                    &mut telemetry,
+                    &mut logout,
+                    &mut channels,
+                )
+                .await
+                .unwrap();
+            }
         });
         Self {
             directory,
+            controller,
             events,
             refreshes,
+            logout: logout_sender,
+            current: current_receiver,
+            controller_status,
             tasks: vec![session_task, server_task, oauth_task],
         }
     }
@@ -291,6 +393,39 @@ impl Fixture {
             .unwrap()
             .unwrap()
     }
+    async fn stored_session(&self) -> Session {
+        session::current(self.directory.path(), "existing-device", None)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    fn signed_in(&self) -> bool {
+        self.directory.path().join("session.json").exists()
+    }
+    async fn log_out(&self) -> Result<(), String> {
+        let (completion, completed) = oneshot::channel();
+        self.logout
+            .send(LogoutRequest { completion })
+            .await
+            .unwrap();
+        time::timeout(Duration::from_secs(10), completed)
+            .await
+            .expect("logout did not complete")
+            .unwrap()
+    }
+    async fn llm_gateway_credential(&self) -> anyhow::Result<String> {
+        super::llm_gateway_credential(&self.controller, self.directory.path(), "codex", false)
+            .await
+            .map(|credential| credential.credential)
+    }
+}
+
+fn token_device(user: SignedIn) -> TokenDevice {
+    TokenDevice {
+        rejection: None,
+        file_changed: false,
+        user,
+    }
 }
 
 #[tokio::test]
@@ -298,11 +433,14 @@ async fn rejected_access_token_refreshes_without_discarding_enrollment() {
     let mut fixture = Fixture::start(vec![], false, false).await;
     let event = fixture.next_event().await;
     assert!(
-        matches!(event, Event::Connected { ref token, ref device_id } if token == "Bearer fresh-1" && device_id == "existing-device"),
+        matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-1") && device_id == "existing-device"),
         "{event:?}"
     );
     assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.stored().oauth.unwrap().refresh_token, "rotated-1");
+    assert_eq!(
+        fixture.stored_session().await.oauth.refresh_token,
+        "rotated-1"
+    );
     assert_eq!(fixture.stored().device_id, "existing-device");
 }
 
@@ -311,11 +449,14 @@ async fn transient_refresh_failure_preserves_enrollment_until_recovery() {
     let mut fixture = Fixture::start(vec![StatusCode::SERVICE_UNAVAILABLE], false, false).await;
     let event = fixture.next_event().await;
     assert!(
-        matches!(event, Event::Connected { ref token, ref device_id } if token == "Bearer fresh-2" && device_id == "existing-device"),
+        matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
         "{event:?}"
     );
     assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 2);
-    assert_eq!(fixture.stored().oauth.unwrap().refresh_token, "rotated-2");
+    assert_eq!(
+        fixture.stored_session().await.oauth.refresh_token,
+        "rotated-2"
+    );
 }
 
 #[tokio::test]
@@ -327,6 +468,7 @@ async fn rejected_refresh_token_still_requires_enrollment() {
     ));
     assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 1);
     assert!(!fixture.directory.path().join("identity.json").exists());
+    assert!(!fixture.signed_in());
 }
 
 #[tokio::test]
@@ -349,19 +491,25 @@ async fn accepted_stream_resets_recovery_for_the_next_token_expiry() {
     let mut fixture = Fixture::start(vec![], false, true).await;
     let event = fixture.next_event().await;
     assert!(
-        matches!(event, Event::Connected { ref token, ref device_id } if token == "Bearer fresh-2" && device_id == "existing-device"),
+        matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
         "{event:?}"
     );
     assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 2);
-    assert_eq!(fixture.stored().oauth.unwrap().refresh_token, "rotated-2");
+    assert_eq!(
+        fixture.stored_session().await.oauth.refresh_token,
+        "rotated-2"
+    );
 }
 
 #[tokio::test]
 async fn unknown_token_device_reenrolls_without_reconnecting() {
-    let mut fixture = Fixture::start_token_enrolled(TokenDevice {
-        rejection: tonic::Code::Unauthenticated,
-        file_changed: false,
-    })
+    let mut fixture = Fixture::start_token_enrolled(
+        TokenDevice {
+            rejection: Some(tonic::Code::Unauthenticated),
+            ..token_device(SignedIn::No)
+        },
+        vec![],
+    )
     .await;
     assert!(matches!(
         fixture.next_event().await,
@@ -378,10 +526,13 @@ async fn unknown_token_device_reenrolls_without_reconnecting() {
 
 #[tokio::test]
 async fn token_device_whose_token_is_no_longer_accepted_keeps_its_identity() {
-    let mut fixture = Fixture::start_token_enrolled(TokenDevice {
-        rejection: tonic::Code::PermissionDenied,
-        file_changed: false,
-    })
+    let mut fixture = Fixture::start_token_enrolled(
+        TokenDevice {
+            rejection: Some(tonic::Code::PermissionDenied),
+            ..token_device(SignedIn::No)
+        },
+        vec![],
+    )
     .await;
     for _ in 0..2 {
         let event = fixture.next_event().await;
@@ -395,10 +546,14 @@ async fn token_device_whose_token_is_no_longer_accepted_keeps_its_identity() {
 
 #[tokio::test]
 async fn token_device_reenrolls_when_its_rejected_token_was_replaced() {
-    let mut fixture = Fixture::start_token_enrolled(TokenDevice {
-        rejection: tonic::Code::PermissionDenied,
-        file_changed: true,
-    })
+    let mut fixture = Fixture::start_token_enrolled(
+        TokenDevice {
+            rejection: Some(tonic::Code::PermissionDenied),
+            file_changed: true,
+            ..token_device(SignedIn::No)
+        },
+        vec![],
+    )
     .await;
     assert!(matches!(
         fixture.next_event().await,
@@ -410,4 +565,106 @@ async fn token_device_reenrolls_when_its_rejected_token_was_replaced() {
         "a replaced token must be used to enroll again: {event:?}"
     );
     assert!(!fixture.directory.path().join("identity.json").exists());
+}
+
+#[tokio::test]
+async fn token_device_authenticates_with_its_certificate_alone_while_a_user_is_signed_in() {
+    let mut fixture = Fixture::start_token_enrolled(token_device(SignedIn::Yes), vec![]).await;
+    let event = fixture.next_event().await;
+    assert!(
+        matches!(event, Event::RenewalRequested { token: None }),
+        "certificate renewal carries no access token: {event:?}"
+    );
+    let event = fixture.next_event().await;
+    assert!(
+        matches!(event, Event::Connected { token: None, ref device_id } if device_id == "existing-device"),
+        "the controller stream carries no access token: {event:?}"
+    );
+
+    assert_eq!(
+        fixture.llm_gateway_credential().await.unwrap(),
+        "credential"
+    );
+    let event = fixture.next_event().await;
+    assert!(
+        matches!(event, Event::CredentialRequested { ref token } if token.as_deref() == Some("Bearer user-access")),
+        "the LLM gateway credential is the user's: {event:?}"
+    );
+    assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn logout_on_a_token_device_signs_the_user_out_and_keeps_the_device() {
+    let mut fixture = Fixture::start_token_enrolled(token_device(SignedIn::Yes), vec![]).await;
+    assert!(matches!(
+        fixture.next_event().await,
+        Event::RenewalRequested { .. }
+    ));
+    assert!(matches!(
+        fixture.next_event().await,
+        Event::Connected { .. }
+    ));
+    assert!(fixture.signed_in());
+
+    fixture.log_out().await.unwrap();
+    assert!(matches!(fixture.next_event().await, Event::UserDetached));
+    assert!(!fixture.signed_in());
+    assert_eq!(fixture.stored().device_id, "existing-device");
+    assert!(
+        fixture.current.borrow().is_some(),
+        "the organization's configuration is still enforced"
+    );
+    assert!(
+        fixture
+            .controller_status
+            .get()
+            .await
+            .last_seen_unix_seconds
+            .is_some(),
+        "the controller status is kept"
+    );
+    let reconnected = loop {
+        match fixture.next_event().await {
+            Event::RenewalRequested { .. } => {}
+            event => break event,
+        }
+    };
+    assert!(
+        matches!(reconnected, Event::Connected { token: None, .. }),
+        "the device keeps connecting: {reconnected:?}"
+    );
+}
+
+#[tokio::test]
+async fn token_device_whose_users_refresh_token_is_rejected_keeps_its_identity() {
+    let mut fixture = Fixture::start_token_enrolled(
+        token_device(SignedIn::WithExpiredAccessToken),
+        vec![StatusCode::BAD_REQUEST],
+    )
+    .await;
+    assert!(matches!(
+        fixture.next_event().await,
+        Event::RenewalRequested { .. }
+    ));
+    assert!(matches!(
+        fixture.next_event().await,
+        Event::Connected { token: None, .. }
+    ));
+    assert_eq!(
+        fixture.refreshes.load(Ordering::SeqCst),
+        0,
+        "the session loop does not refresh the user's session"
+    );
+
+    let error = fixture.llm_gateway_credential().await.unwrap_err();
+    assert!(session::has_ended(&error), "{error:#}");
+    assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(fixture.next_event().await, Event::UserDetached),
+        "the controller is told that the user left"
+    );
+    assert!(!fixture.signed_in());
+    assert_eq!(fixture.stored().device_id, "existing-device");
+    assert!(fixture.current.borrow().is_some());
+    assert!(fixture.controller_status.get().await.connected);
 }

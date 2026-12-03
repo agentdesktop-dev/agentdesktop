@@ -47,7 +47,15 @@ export function DeviceTable({
                   <div>
                     <strong>{device.hostname || "Unnamed device"}</strong>
                     {device.enrolled_by_name ? (
-                      <span title="Enrolled by">{device.enrolled_by_name}</span>
+                      <span
+                        title={
+                          device.enrollment_token_issuer
+                            ? "Signed-in user"
+                            : "Enrolled by"
+                        }
+                      >
+                        {device.enrolled_by_name}
+                      </span>
                     ) : (
                       device.enrollment_token_id && (
                         <span
