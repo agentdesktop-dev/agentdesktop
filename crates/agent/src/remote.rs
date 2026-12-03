@@ -356,21 +356,23 @@ async fn run_session(
                 identity
             }
             None => {
+                let prompt = oidc::BrowserPrompt::new(open_browser);
                 let (identity, user_session) = enroll_with_retry(
                     &controller.address,
                     enrollment,
                     logout,
                     INITIAL_RETRY_DELAY,
+                    &prompt,
                     || async {
                         match &controller.enrollment_token_path {
                             Some(path) => oidc::enroll_with_token(controller, enrollment, path)
                                 .await
                                 .map(|identity| (identity, None)),
-                            None => oidc::enroll(
+                            None => oidc::enroll_with_prompt(
                                 controller,
                                 enrollment,
                                 oidc_callback_listen,
-                                open_browser,
+                                &prompt,
                             )
                             .await
                             .map(|(identity, session)| (identity, Some(session))),
@@ -624,6 +626,7 @@ async fn enroll_with_retry<F, Fut, T>(
     enrollment: &EnrollmentState,
     logout: &mut mpsc::Receiver<LogoutRequest>,
     mut delay: Duration,
+    prompt: &oidc::BrowserPrompt,
     mut enroll: F,
 ) -> T
 where
@@ -634,6 +637,7 @@ where
         let result = tokio::select! {
             result = enroll() => result,
             Some(request) = logout.recv() => {
+                prompt.reset();
                 complete_unenrolled_logout(request, enrollment).await;
                 continue;
             }
@@ -654,6 +658,7 @@ where
         tokio::select! {
             _ = time::sleep(delay) => {}
             Some(request) = logout.recv() => {
+                prompt.reset();
                 complete_unenrolled_logout(request, enrollment).await;
             }
         }
@@ -1593,13 +1598,7 @@ fn normalize_hostname(value: impl AsRef<std::ffi::OsStr>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
     use tokio::sync::mpsc;
 
@@ -1756,9 +1755,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_enrollment_is_retried() {
-        let attempts = Arc::new(AtomicUsize::new(0));
+    async fn enrollment_opens_browser_after_an_initial_connection_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let opens = AtomicUsize::new(0);
         let enrollment = EnrollmentState::new(true);
+        let prompt = crate::oidc::BrowserPrompt::new(true);
         let (_logout_sender, mut logout) = mpsc::channel(1);
 
         let identity = enroll_with_retry(
@@ -1766,21 +1769,71 @@ mod tests {
             &enrollment,
             &mut logout,
             Duration::ZERO,
-            || {
-                let attempts = attempts.clone();
-                async move {
-                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                        Err(anyhow::anyhow!("controller unavailable"))
-                    } else {
-                        Ok("identity")
-                    }
+            &prompt,
+            || async {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(anyhow::anyhow!("controller unavailable before sign-in"));
                 }
+                prompt.open_with("http://localhost/", |_| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                });
+                Ok("identity")
             },
         )
         .await;
 
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(identity, "identity");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn logout_during_enrollment_allows_a_new_browser_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let opens = AtomicUsize::new(0);
+        let started = tokio::sync::Notify::new();
+        let enrollment = EnrollmentState::new(true);
+        let prompt = crate::oidc::BrowserPrompt::new(true);
+        let (logout_sender, mut logout) = mpsc::channel(1);
+
+        let enroll = enroll_with_retry(
+            "https://controller.example",
+            &enrollment,
+            &mut logout,
+            Duration::ZERO,
+            &prompt,
+            || async {
+                prompt.open_with("http://localhost/", |_| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                });
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    started.notify_one();
+                    std::future::pending().await
+                } else {
+                    Ok("identity")
+                }
+            },
+        );
+        let sign_out = async {
+            started.notified().await;
+            let (completion, completed) = tokio::sync::oneshot::channel();
+            logout_sender
+                .send(super::LogoutRequest { completion })
+                .await
+                .unwrap();
+            completed.await.unwrap().unwrap();
+        };
+        let (identity, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(enroll, sign_out)
+        })
+        .await
+        .unwrap();
+        assert_eq!(identity, "identity");
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

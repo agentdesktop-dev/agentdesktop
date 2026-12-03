@@ -1,4 +1,12 @@
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use agentdesktop_core::{config::ControllerConnectionConfig, model::EnrollmentStatus};
 use agentdesktop_proto::fleet::{
@@ -45,6 +53,36 @@ const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_co
 /// forever.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const BRAND_MARK_SVG: &str = include_str!("../../../images/mark.svg");
+
+pub(crate) struct BrowserPrompt {
+    enabled: bool,
+    opened: AtomicBool,
+}
+
+impl BrowserPrompt {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            opened: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn open_with(&self, url: &str, open: impl FnOnce(&str) -> std::io::Result<()>) {
+        if self.enabled && !self.opened.swap(true, Ordering::AcqRel) {
+            tracing::info!(%url, "opening agentdesktop authorization page");
+            if let Err(error) = open(url) {
+                self.opened.store(false, Ordering::Release);
+                tracing::warn!(%error, "could not open the browser automatically");
+            }
+        } else {
+            tracing::info!(%url, "continuing in existing agentdesktop authorization page");
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.opened.store(false, Ordering::Release);
+    }
+}
 
 pub(crate) fn page(title: &str, content: &str) -> String {
     format!(
@@ -296,6 +334,16 @@ pub async fn enroll(
     callback_listen: Option<SocketAddr>,
     open_browser: bool,
 ) -> anyhow::Result<(Identity, Session)> {
+    let prompt = BrowserPrompt::new(open_browser);
+    enroll_with_prompt(controller, enrollment, callback_listen, &prompt).await
+}
+
+pub(crate) async fn enroll_with_prompt(
+    controller: &ControllerConnectionConfig,
+    enrollment: &EnrollmentState,
+    callback_listen: Option<SocketAddr>,
+    prompt: &BrowserPrompt,
+) -> anyhow::Result<(Identity, Session)> {
     let client = remote::client(controller, None).await?;
     let config = client
         .clone()
@@ -310,7 +358,7 @@ pub async fn enroll(
         &config,
         LoginPrompt::Enrollment(enrollment),
         callback_listen,
-        open_browser,
+        prompt,
         &device_key,
     )
     .await?;
@@ -415,12 +463,13 @@ pub async fn attach_user(
         .into_inner();
     let device_key = KeyPair::from_pem(&identity.client_private_key_pem)
         .context("parse device TLS private key")?;
+    let browser_prompt = BrowserPrompt::new(open_browser);
     let sign_in = sign_in(
         controller,
         &config,
         LoginPrompt::User(enrollment),
         callback_listen,
-        open_browser,
+        &browser_prompt,
         &device_key,
     )
     .await?;
@@ -455,14 +504,14 @@ async fn sign_in(
     config: &LoginConfiguration,
     prompt: LoginPrompt<'_>,
     callback_listen: Option<SocketAddr>,
-    open_browser: bool,
+    browser_prompt: &BrowserPrompt,
     device_key: &KeyPair,
 ) -> anyhow::Result<SignIn> {
     let tokens = if controller.device_authorization {
         device_authorization_login(config, prompt).await?
     } else {
         let nonce = agentdesktop_proto::enrollment_nonce(&device_key.subject_public_key_info());
-        browser_login(config, prompt, callback_listen, open_browser, &nonce).await?
+        browser_login(config, prompt, callback_listen, browser_prompt, &nonce).await?
     };
     let signed_in = unix_time_seconds();
     let id_token = tokens
@@ -531,7 +580,7 @@ async fn browser_login(
     config: &LoginConfiguration,
     prompt: LoginPrompt<'_>,
     callback_listen: Option<SocketAddr>,
-    open_browser: bool,
+    browser_prompt: &BrowserPrompt,
     nonce: &str,
 ) -> anyhow::Result<TokenResponse> {
     let (verifier, challenge) = pkce();
@@ -554,7 +603,7 @@ async fn browser_login(
         &redirect_uri,
         state,
         callback_listen,
-        open_browser,
+        browser_prompt,
     )
     .await?;
     let tokens = exchange_authorization_code(
@@ -843,9 +892,9 @@ pub(crate) async fn wait_for_authorization_code(
     redirect_uri: &Url,
     expected_state: String,
     callback_listen: Option<SocketAddr>,
-    open_browser: bool,
+    prompt: &BrowserPrompt,
 ) -> anyhow::Result<String> {
-    wait_for_authorization_code_with_page(
+    wait_for_authorization_code_with_callback(
         authorization_url,
         redirect_uri,
         expected_state,
@@ -854,7 +903,9 @@ pub(crate) async fn wait_for_authorization_code(
             subscription_available: false,
             github_available: false,
         },
-        open_browser,
+        prompt,
+        None,
+        |url| open::that_detached(url),
     )
     .await?
     .context("required authorization was skipped")
@@ -868,14 +919,16 @@ pub(crate) async fn wait_for_authorization_code_with_page(
     page: AuthorizationPage,
     open_browser: bool,
 ) -> anyhow::Result<Option<String>> {
+    let prompt = BrowserPrompt::new(open_browser);
     wait_for_authorization_code_with_callback(
         authorization_url,
         redirect_uri,
         expected_state,
         callback_listen,
         page,
-        open_browser,
+        &prompt,
         None,
+        |url| open::that_detached(url),
     )
     .await
 }
@@ -889,26 +942,30 @@ pub(crate) async fn wait_for_subscription_authorization_code(
 ) -> anyhow::Result<Option<String>> {
     let prompt_uri =
         Url::parse("http://localhost:51327/callback").expect("valid subscription prompt URI");
+    let prompt = BrowserPrompt::new(open_browser);
     wait_for_authorization_code_with_callback(
         authorization_url,
         &prompt_uri,
         expected_state,
         callback_listen,
         AuthorizationPage::Subscription,
-        open_browser,
+        &prompt,
         Some(provider_callback),
+        |url| open::that_detached(url),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_authorization_code_with_callback(
     authorization_url: &str,
     redirect_uri: &Url,
     expected_state: String,
     callback_listen: Option<SocketAddr>,
     page: AuthorizationPage,
-    open_browser: bool,
+    prompt: &BrowserPrompt,
     provider_callback: Option<&Url>,
+    open: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     let listener = bind_callback(redirect_uri, callback_listen).await?;
     let provider_listener = match provider_callback {
@@ -964,24 +1021,16 @@ async fn wait_for_authorization_code_with_callback(
     prompt_url.set_query(None);
     prompt_url.set_fragment(None);
     println!("Open this URL to connect Agentdesktop:\n{prompt_url}");
-    if open_browser {
-        tracing::info!(%authorization_url, %prompt_url, "opening Agentdesktop authorization page");
-        // Detached: `open::that` waits for the launcher to exit, and a stuck
-        // `xdg-open` (no display, portal call hanging) would block this runtime
-        // worker with the just-spawned callback server behind it, so the page
-        // the user is told to open never answers.
-        if let Err(error) = open::that_detached(prompt_url.as_str()) {
-            tracing::warn!(%error, "could not open the browser automatically");
-        }
-    } else {
-        tracing::info!(%prompt_url, "continuing in existing Agentdesktop authorization page");
-    }
+    // Detached: a stuck launcher must not block the callback server.
+    prompt.open_with(prompt_url.as_str(), open);
 
     let authorization_code = async {
-        tokio::time::timeout(CALLBACK_TIMEOUT, result_receiver)
+        let result = tokio::time::timeout(CALLBACK_TIMEOUT, result_receiver)
             .await
             .context("timed out waiting for OIDC callback")?
-            .context("OIDC callback server stopped")?
+            .context("OIDC callback server stopped")?;
+        prompt.reset();
+        result
     }
     .await;
     let _ = shutdown_sender.send(());
@@ -1171,6 +1220,130 @@ mod tests {
         AuthorizationPage, DevicePoll, classify_device_token_error, continue_subscription_page,
         poll_device_token,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_browser_launch_can_be_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let redirect = url::Url::parse(&format!("http://{address}/callback")).unwrap();
+        let prompt = super::BrowserPrompt::new(true);
+        let opens = AtomicUsize::new(0);
+
+        for _ in 0..3 {
+            let result = super::wait_for_authorization_code_with_callback(
+                "https://idp.example/authorize",
+                &redirect,
+                "state".to_owned(),
+                None,
+                AuthorizationPage::Identity {
+                    subscription_available: false,
+                    github_available: false,
+                },
+                &prompt,
+                None,
+                |_| {
+                    if opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(std::io::Error::other("browser unavailable"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err());
+        }
+
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn existing_prompt_uses_current_authorization_after_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let redirect = url::Url::parse(&format!("http://{address}/callback")).unwrap();
+        let prompt = super::BrowserPrompt::new(true);
+        let opens = AtomicUsize::new(0);
+        let page = AuthorizationPage::Identity {
+            subscription_available: false,
+            github_available: false,
+        };
+        for authorization_url in ["https://idp.example/old", "https://idp.example/retry"] {
+            let result = super::wait_for_authorization_code_with_callback(
+                authorization_url,
+                &redirect,
+                "old-state".to_owned(),
+                None,
+                page,
+                &prompt,
+                None,
+                |_| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        }
+
+        tokio::time::resume();
+        let flow = super::wait_for_authorization_code_with_callback(
+            "https://idp.example/latest",
+            &redirect,
+            "new-state".to_owned(),
+            None,
+            page,
+            &prompt,
+            None,
+            |_| {
+                opens.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let browser = async {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let response = loop {
+                if let Ok(response) = client
+                    .get(format!("http://{address}/continue"))
+                    .send()
+                    .await
+                {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!(response.headers()["location"], "https://idp.example/latest");
+            let response = client
+                .get(format!(
+                    "http://{address}/callback?code=approved&state=new-state"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(flow, browser)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().as_deref(), Some("approved"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        prompt.open_with("http://localhost/", |_| {
+            opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
 
     #[derive(Clone)]
     struct EnrollmentController {
@@ -1684,14 +1857,16 @@ mod tests {
                 url::Url::parse(&format!("http://{provider_address}/auth/callback")).unwrap();
             let callback = provider.clone();
             let task = tokio::spawn(async move {
+                let browser = super::BrowserPrompt::new(false);
                 super::wait_for_authorization_code_with_callback(
                     "https://provider.example/authorize",
                     &prompt,
                     "expected-state".to_owned(),
                     None,
                     super::AuthorizationPage::Subscription,
-                    false,
+                    &browser,
                     Some(&callback),
+                    |url| open::that_detached(url),
                 )
                 .await
             });
