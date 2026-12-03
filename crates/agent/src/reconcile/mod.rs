@@ -7,8 +7,8 @@ pub(crate) use plan::grants_beyond;
 
 use crate::provider::{
     Provider, ReconcileContext, claude_code::ClaudeCode, claude_desktop::ClaudeDesktop,
-    codex::Codex, copilot::Copilot, cursor::Cursor, grok::Grok, ollama::Ollama, opencode::OpenCode,
-    pi::Pi, vscode::VsCode,
+    codex::Codex, copilot::Copilot, cursor::Cursor, grok::Grok, ollama::Ollama, omp::Omp,
+    opencode::OpenCode, pi::Pi, vscode::VsCode,
 };
 use agentdesktop_core::{
     config::{DaemonConfig, ProgramsConfig},
@@ -111,11 +111,27 @@ impl Reconciler {
                     models_path: pi_models_path,
                     settings_path: pi_settings_path,
                 }),
+                Box::new(Omp::default()),
                 Box::new(Ollama),
             ]),
             last_apply: Arc::new(std::sync::Mutex::new(None)),
             choice: Arc::new(std::sync::RwLock::new(ProgramChoice::All)),
         }
+    }
+
+    /// Set the oh-my-pi agent directory whose files a user daemon manages.
+    pub fn with_omp_agent_dir(mut self, agent_dir: Option<PathBuf>) -> Self {
+        if let Some(providers) = Arc::get_mut(&mut self.providers) {
+            for provider in providers
+                .iter_mut()
+                .filter(|provider| provider.id() == Omp::ID)
+            {
+                *provider = Box::new(Omp {
+                    agent_dir: agent_dir.clone(),
+                });
+            }
+        }
+        self
     }
 
     /// Attach the bound loopback LLM proxy so reconcilers can point client files at it.
@@ -685,7 +701,7 @@ fn outcome(program: &'static str, state: ProgramState, detail: String) -> Progra
 
 /// The provider IDs of every program a configuration can manage, in provider
 /// order: the programs a device user can choose.
-pub const MANAGED_PROGRAMS: [&str; 8] = [
+pub const MANAGED_PROGRAMS: [&str; 9] = [
     ClaudeCode::ID,
     ClaudeDesktop::ID,
     Codex::ID,
@@ -694,6 +710,7 @@ pub const MANAGED_PROGRAMS: [&str; 8] = [
     Copilot::ID,
     VsCode::ID,
     Pi::ID,
+    Omp::ID,
 ];
 
 /// `config` without the configured programs `choice` leaves out, and those
@@ -729,6 +746,7 @@ pub fn apply_program_choice<'a>(
         copilot,
         vscode,
         pi,
+        omp,
     } = &mut chosen.programs;
     let mut opted_out = Vec::new();
     leave_out(claude_code, ClaudeCode::ID, choice, &mut opted_out);
@@ -739,6 +757,7 @@ pub fn apply_program_choice<'a>(
     leave_out(copilot, Copilot::ID, choice, &mut opted_out);
     leave_out(vscode, VsCode::ID, choice, &mut opted_out);
     leave_out(pi, Pi::ID, choice, &mut opted_out);
+    leave_out(omp, Omp::ID, choice, &mut opted_out);
     (Cow::Owned(chosen), opted_out)
 }
 
@@ -755,6 +774,7 @@ pub fn programs_use_llm_gateway(programs: &ProgramsConfig) -> bool {
         copilot,
         vscode,
         pi,
+        omp,
     } = programs;
     [
         claude_code.as_ref().map(|program| program.use_llm_gateway),
@@ -767,6 +787,7 @@ pub fn programs_use_llm_gateway(programs: &ProgramsConfig) -> bool {
         copilot.as_ref().map(|program| program.use_llm_gateway),
         vscode.as_ref().map(|program| program.use_llm_gateway),
         pi.as_ref().map(|program| program.use_llm_gateway),
+        omp.as_ref().map(|program| program.use_llm_gateway),
     ]
     .into_iter()
     .any(|uses| uses == Some(true))
@@ -784,6 +805,7 @@ pub fn configured_programs(programs: &ProgramsConfig) -> Vec<&'static str> {
         copilot,
         vscode,
         pi,
+        omp,
     } = programs;
     [
         (claude_code.is_some(), ClaudeCode::ID),
@@ -794,6 +816,7 @@ pub fn configured_programs(programs: &ProgramsConfig) -> Vec<&'static str> {
         (copilot.is_some(), Copilot::ID),
         (vscode.is_some(), VsCode::ID),
         (pi.is_some(), Pi::ID),
+        (omp.is_some(), Omp::ID),
     ]
     .into_iter()
     .filter_map(|(configured, id)| configured.then_some(id))
@@ -2110,7 +2133,7 @@ programs:
     #[test]
     fn managed_programs_are_every_program_key() {
         let every = parse_daemon(
-            "programs: { claudeCode: {}, claudeDesktop: {}, codex: {}, openCode: {}, grok: {}, copilot: {}, vscode: {}, pi: {} }",
+            "programs: { claudeCode: {}, claudeDesktop: {}, codex: {}, openCode: {}, grok: {}, copilot: {}, vscode: {}, pi: {}, omp: {} }",
         )
         .unwrap();
         assert_eq!(
@@ -2534,6 +2557,7 @@ programs:
             "vscode",
             "opencode",
             "pi",
+            "omp",
         ] {
             assert!(
                 program_outcome(&report, absent).is_none(),

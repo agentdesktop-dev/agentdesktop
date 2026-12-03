@@ -17,14 +17,17 @@ struct MergeState {
     after: Value,
 }
 
-/// How an existing user file is parsed. The merged file is always written as
-/// standard JSON.
+/// How an existing user file is parsed. The merged file is written as standard
+/// JSON, or as YAML for a YAML file.
 #[derive(Clone, Copy)]
 pub(super) enum JsonFormat {
     Json,
     /// JSON with comments and trailing commas; they are not kept when the
     /// file is rewritten.
     Jsonc,
+    /// YAML read and written through JSON's data model. Comments, anchors
+    /// and key order are not kept when the file is rewritten.
+    Yaml,
 }
 
 impl JsonFormat {
@@ -36,7 +39,26 @@ impl JsonFormat {
                 // Normalize commented input to ordinary JSON when writing it.
                 Ok(json5::from_str(contents.trim_start_matches('\u{feff}'))?)
             }
+            Self::Yaml => {
+                let contents = std::str::from_utf8(contents)?;
+                let value: Value = agentdesktop_core::serdes::yamlviajson::from_str(
+                    contents.trim_start_matches('\u{feff}'),
+                )?;
+                // A document holding only comments has nothing to keep.
+                Ok(if value.is_null() { json!({}) } else { value })
+            }
         }
+    }
+
+    fn serialize(&self, value: &Value) -> anyhow::Result<Vec<u8>> {
+        let mut contents = match self {
+            Self::Json | Self::Jsonc => serde_json::to_vec_pretty(value)?,
+            Self::Yaml => agentdesktop_core::serdes::yamlviajson::to_string(value)?.into_bytes(),
+        };
+        if !contents.ends_with(b"\n") {
+            contents.push(b'\n');
+        }
+        Ok(contents)
     }
 }
 
@@ -206,9 +228,10 @@ pub(super) fn plan_merge_with(
     }
     merge_overlay(&mut combined, managed);
 
-    let mut contents = serde_json::to_vec_pretty(&combined)
+    let contents = options
+        .format
+        .serialize(&combined)
         .with_context(|| format!("serialize merged {display_name}"))?;
-    contents.push(b'\n');
     // An unchanged file that grants more than `options.mode` is rewritten
     // with the same bytes at that mode (the plan skips identical writes
     // otherwise).
@@ -338,9 +361,10 @@ pub(super) fn plan_remove_with(
     let proposed = if state.created && empty {
         None
     } else {
-        let mut contents = serde_json::to_vec_pretty(&settings)
+        let contents = options
+            .format
+            .serialize(&settings)
             .with_context(|| format!("serialize {display_name} after removing managed values"))?;
-        contents.push(b'\n');
         Some(contents)
     };
     let action = match proposed.as_deref() {
@@ -1007,5 +1031,138 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the loosened file must be tightened");
+    }
+
+    fn yaml_options() -> MergeOptions {
+        MergeOptions {
+            format: JsonFormat::Yaml,
+            ..MergeOptions::default()
+        }
+    }
+
+    fn read_yaml(path: &Path) -> Value {
+        let contents = std::fs::read_to_string(path).unwrap();
+        agentdesktop_core::serdes::yamlviajson::from_str(&contents).unwrap()
+    }
+
+    #[test]
+    fn yaml_merge_keeps_user_values_and_removal_restores_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        let state = state_path(&path);
+        std::fs::write(
+            &path,
+            "# A comment the rewrite does not keep.\n\
+             theme:\n  dark: titanium\n\
+             collab:\n  autoStart: \"off\"   # a string, not a boolean\n\
+             roles:\n  default: personal/model\n  plan: personal/planner\n\
+             limits: [1, 2]\n",
+        )
+        .unwrap();
+        let original = read_yaml(&path);
+        assert_eq!(original["collab"]["autoStart"], "off");
+
+        let managed = json!({"roles": {"default": "managed/model"}, "managed": {"enabled": true}});
+        let plan = ReconcilePlan::default();
+        plan_merge_with(
+            &path,
+            &state,
+            managed,
+            false,
+            "settings",
+            "Test",
+            yaml_options(),
+            &plan,
+        )
+        .unwrap();
+        assert!(!plan.has_conflicts(), "{}", plan.render());
+        plan.apply().unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.trim_start().starts_with('{'),
+            "written as YAML: {written}"
+        );
+        let merged = read_yaml(&path);
+        assert_eq!(merged["roles"]["default"], "managed/model");
+        assert_eq!(merged["roles"]["plan"], "personal/planner");
+        assert_eq!(merged["managed"]["enabled"], true);
+        assert_eq!(merged["theme"], original["theme"]);
+        assert_eq!(merged["limits"], original["limits"]);
+        // A string that reads as a YAML 1.1 boolean must stay a quoted string.
+        assert_eq!(merged["collab"]["autoStart"], "off");
+        assert!(
+            written.contains("\"off\"") || written.contains("'off'"),
+            "{written}"
+        );
+
+        // A second merge of the same document changes nothing.
+        let managed = json!({"roles": {"default": "managed/model"}, "managed": {"enabled": true}});
+        let repeated = ReconcilePlan::default();
+        plan_merge_with(
+            &path,
+            &state,
+            managed,
+            false,
+            "settings",
+            "Test",
+            yaml_options(),
+            &repeated,
+        )
+        .unwrap();
+        assert!(
+            repeated.render().contains("Summary: 0 changes"),
+            "{}",
+            repeated.render()
+        );
+
+        let removal = ReconcilePlan::default();
+        plan_remove_with(&path, &state, "settings", "Test", yaml_options(), &removal).unwrap();
+        removal.apply().unwrap();
+        assert_eq!(read_yaml(&path), original);
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn yaml_merge_fills_a_comment_only_file_and_refuses_an_invalid_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.yml");
+        let state = state_path(&path);
+        std::fs::write(&path, "# nothing configured yet\n").unwrap();
+        let plan = ReconcilePlan::default();
+        plan_merge_with(
+            &path,
+            &state,
+            managed(),
+            false,
+            "models",
+            "Test",
+            yaml_options(),
+            &plan,
+        )
+        .unwrap();
+        assert!(!plan.has_conflicts(), "{}", plan.render());
+        plan.apply().unwrap();
+        assert_eq!(read_yaml(&path), managed());
+
+        for invalid in ["providers: [unclosed\n", "- a list\n- at the root\n"] {
+            let path = dir.path().join("invalid.yml");
+            std::fs::write(&path, invalid).unwrap();
+            let plan = ReconcilePlan::default();
+            plan_merge_with(
+                &path,
+                &state_path(&path),
+                managed(),
+                false,
+                "models",
+                "Test",
+                yaml_options(),
+                &plan,
+            )
+            .unwrap();
+            assert!(plan.has_conflicts(), "{invalid:?}: {}", plan.render());
+            plan.apply().expect_err("a conflicting plan is not applied");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
     }
 }

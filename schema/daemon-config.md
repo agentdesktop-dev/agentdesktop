@@ -84,6 +84,12 @@
 |`programs.grok.model`|string|Catalog ID and API model used when pointing Grok at the LLM gateway.<br><br>This is required when a top-level `llmGateway` is configured. If `models`<br>is empty, agentdesktop creates a catalog entry with this ID.|
 |`programs.grok.models`|object|Extra Grok `[model.<id>]` catalog entries, keyed by catalog ID.<br><br>Each value is an arbitrary Grok model object. Generated gateway<br>`base_url` and `auth_provider` values take precedence. When gateway<br>authentication is configured, `api_key` and `env_key` are removed from<br>these entries, including values supplied through `managedConfig`.<br>When this map is non-empty, `model` must name one of its keys.|
 |`programs.grok.useLlmGateway`|boolean|Whether this program uses the top-level LLM gateway.|
+|`programs.omp`|object|oh-my-pi (`omp`) managed configuration.<br><br>Managed in user mode (`--user`); system daemons skip it with an inactive reason.|
+|`programs.omp.api`|string|oh-my-pi API dialect for the managed provider. Defaults to `anthropic-messages`.|
+|`programs.omp.managedConfig`|object|Arbitrary values merged into oh-my-pi's `config.yml`.|
+|`programs.omp.modelRoles`|object|Model ID for each oh-my-pi model role (`default`, `smol`, `task`,<br>`plan` and so on), written to `modelRoles` in `config.yml`.<br><br>`default` is required when a top-level `llmGateway` is configured.<br>Roles left out keep the user's own selection. If `models` is empty,<br>agentdesktop creates a catalog entry for every model named here.|
+|`programs.omp.models`|object|Extra oh-my-pi model objects, keyed by model ID.<br><br>Each value is an arbitrary oh-my-pi `models.yml` model object. The map<br>key sets its `id`. Generated gateway `baseUrl` and `apiKey` values take<br>precedence, including per-model URLs. When this map is non-empty, every<br>`modelRoles` value must name one of its keys. Every key must contain a<br>non-whitespace character.|
+|`programs.omp.useLlmGateway`|boolean|Whether this program uses the top-level LLM gateway.|
 |`programs.openCode`|object|OpenCode managed configuration.|
 |`programs.openCode.api`|enum|OpenAI API dialect of the managed LLM gateway provider. Defaults to<br>`openai-responses`.<br>Possible values: `openai-responses`, `openai-completions`.|
 |`programs.openCode.managedConfig`|object|Arbitrary values written to OpenCode's system-managed configuration.|

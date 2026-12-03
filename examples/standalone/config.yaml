@@ -22,6 +22,11 @@ programs:
 #  pi:
 #    useLlmGateway: true
 #    model: claude-sonnet-4-5
+#  oh-my-pi is optional and requires --user.
+#  omp:
+#    useLlmGateway: true
+#    modelRoles:
+#      default: claude-sonnet-4-5
 #  Claude Desktop requires system mode; user daemons skip it.
 #  claudeDesktop:
 #    useLlmGateway: true

@@ -634,6 +634,14 @@ const configurableAgents: Array<{
     placeholder: "model: claude-sonnet-4-5",
     initialSettings: "model: claude-sonnet-4-5",
   },
+  {
+    kind: "omp",
+    label: "oh-my-pi",
+    iconKind: "omp",
+    placeholder:
+      "modelRoles:\n  default: claude-sonnet-4-5\n  smol: claude-haiku-4-5",
+    initialSettings: "modelRoles:\n  default: claude-sonnet-4-5",
+  },
 ];
 
 const sandboxUnsupportedAgents = new Set<AgentKind>([
@@ -643,6 +651,7 @@ const sandboxUnsupportedAgents = new Set<AgentKind>([
   "copilot",
   "vscode",
   "pi",
+  "omp",
 ]);
 
 function daemonConfigYaml(options: {
@@ -676,7 +685,7 @@ function daemonConfigYaml(options: {
         "  authentication:",
         "    type: controllerJwt",
         `    audience: ${yamlString(options.audience)}`,
-        "    allowedClientIds: [claude-code, claude-desktop, codex, opencode, grok, copilot-cli, vscode-copilot, pi]",
+        "    allowedClientIds: [claude-code, claude-desktop, codex, opencode, grok, copilot-cli, vscode-copilot, pi, omp]",
       );
     }
     lines.push("");
