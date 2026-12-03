@@ -7,8 +7,28 @@ mode cannot manage are skipped and reported as **inactive**, with a reason in
 configuration status and dry-run output. Supported programs continue applying.
 Skipped programs' files and ownership metadata are left untouched, even when
 those programs are removed from the policy. Cleanup runs in the mode that manages
-the program. Claude Desktop and Grok Build require system mode; Pi, Copilot CLI,
-and VS Code require user mode.
+the program. Claude Desktop, Grok Build, and Cursor require system mode; Pi,
+Copilot CLI, and VS Code require user mode.
+
+Cursor managed configuration requires system mode. `programs.cursor` keys are
+Cursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...), passed through
+as they are. On macOS they are written to the managed preferences property
+list of Cursor's production channel,
+`/Library/Managed Preferences/com.todesktop.230313mzl4w4u92.plist`. Cursor
+reads no system policy file on Linux (`~/.cursor/policy.json`) or Windows
+(Group Policy), so there the keys are reported as inactive unless
+`daemon.cursor.config` names a file to write them to as JSON. Cursor reads
+its policy when it starts: after a policy change or removal, a running Cursor
+keeps the earlier policy until it is restarted. The Cursor CLI
+(`cursor-agent`) does not enforce `AllowedTeamId`.
+With `telemetry.events`, the daemon also writes Cursor's enterprise
+`hooks.json` (`/Library/Application Support/Cursor/hooks.json`,
+`/etc/cursor/hooks.json`, or `%ProgramData%\Cursor\hooks.json`) with
+`sessionStart` and `preToolUse` hooks that report `session.new` and `tool.use`
+events as `cursor`. The hooks print nothing and always succeed, so they never
+decide whether a tool runs. Cursor reads hooks when a session starts. A policy
+or hooks file that agentdesktop did not write, such as one installed by an MDM
+profile, is reported as a conflict and left as it is.
 
 VS Code managed configuration (Copilot Chat custom models in the user's
 `chatLanguageModels.json`, or the Copilot Chat API override in the user's
@@ -75,12 +95,12 @@ files are not scanned until the adapter imports them into a Pi-owned file.
 | Local model discovery | — | — | — | — | — | ✅ | — | — | — | — |
 | MCP server discovery | ✅ | ✅ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ |
 | Skill discovery | ✅ | ◯ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ |
-| Managed configuration | ✅ | ✅ | ✅ | ✅ | ✅ | ◯ | ◯ | ✅ | ✅ | ✅ |
-| LLM gateway routing | ✅ | ✅ | ✅ | ✅ | ✅ | — | ◯ | ✅ | ✅ | ✅ |
-| Gateway credentials | ✅ | ✅ | ✅ | ✅ | ✅ | — | ◯ | ✅ | ✅ | ✅ |
+| Managed configuration | ✅ | ✅ | ✅ | ✅ | ✅ | ◯ | ✅ | ✅ | ✅ | ✅ |
+| LLM gateway routing | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
+| Gateway credentials | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
 | Sandbox configuration | ✅ | ◯ | ✅ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ |
-| Tool-use telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ |
-| Session-start telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ |
+| Tool-use telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ✅ | ◯ | ◯ | ◯ |
+| Session-start telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ✅ | ◯ | ◯ | ◯ |
 
 - ◯ describes a gap in agentdesktop; it does not mean the upstream provider
   cannot support the feature.

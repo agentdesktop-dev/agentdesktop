@@ -1236,7 +1236,7 @@ runs this setup.
 | Claude Code | Yes | Yes | MCP and skills | Yes |
 | Claude Desktop | Yes | System mode | MCP | — |
 | Codex | Yes | Yes | MCP and skills | Yes |
-| Cursor | Yes | — | MCP and skills | — |
+| Cursor | Yes | System mode (policy on macOS, telemetry hooks) | MCP and skills | — |
 | OpenCode | Yes | Yes | MCP | — |
 | VS Code | Yes | User mode (Copilot Chat) | MCP and skills | — |
 | Grok Build | Yes | System mode | MCP and skills | — |
