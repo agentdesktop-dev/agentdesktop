@@ -714,8 +714,11 @@ fn run_desktop() -> anyhow::Result<()> {
                     let _ = status.set_text(snapshot.tray_text());
                     if snapshot.state != previous_state {
                         if let Ok(icon) = tray_icon(snapshot.state) {
-                            let _ = tray
-                                .set_icon_with_as_template(Some(icon), cfg!(target_os = "macos"));
+                            let _ = if cfg!(target_os = "macos") {
+                                tray.set_icon_templated(Some(icon))
+                            } else {
+                                tray.set_icon(Some(icon))
+                            };
                         }
                         let _ = tray.set_tooltip(Some(match snapshot.state {
                             "ready" => "Agent Desktop — ready",
