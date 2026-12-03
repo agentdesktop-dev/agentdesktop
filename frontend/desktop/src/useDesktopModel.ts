@@ -1,6 +1,7 @@
 import type { ColorMode } from "@agentdesktop/ui";
 import {
   startTransition,
+  useCallback,
   useEffect,
   useOptimistic,
   useRef,
@@ -119,35 +120,38 @@ export function useDesktopModel() {
   }, [view, hasLoadedStatus, showUsage]);
 
   /** `programChange` is `programChanges` from before `update` was read. */
-  function applyStatusUpdate(update: StatusUpdate, programChange: number) {
-    const nextErrors: StatusErrors = {};
-    startTransition(() => {
-      if (update.connector.status === "fulfilled") {
-        setConnector(update.connector.value);
-      } else {
-        nextErrors.connector = errorMessage(update.connector.reason);
-      }
-      if (update.managedDevice.status === "fulfilled") {
-        setManagedDevice(update.managedDevice.value);
-      } else {
-        nextErrors.managedDevice = errorMessage(update.managedDevice.reason);
-      }
-      if (update.discovery.status === "fulfilled") {
-        setDiscovery(update.discovery.value);
-      } else {
-        nextErrors.discovery = errorMessage(update.discovery.reason);
-      }
-      if (programChange === programChanges.current) {
-        if (update.programs.status === "fulfilled") {
-          setProgramManagement(update.programs.value);
+  const applyStatusUpdate = useCallback(
+    (update: StatusUpdate, programChange: number) => {
+      const nextErrors: StatusErrors = {};
+      startTransition(() => {
+        if (update.connector.status === "fulfilled") {
+          setConnector(update.connector.value);
         } else {
-          nextErrors.programs = errorMessage(update.programs.reason);
+          nextErrors.connector = errorMessage(update.connector.reason);
         }
-      }
-      setStatusErrors(nextErrors);
-      setHasLoadedStatus(true);
-    });
-  }
+        if (update.managedDevice.status === "fulfilled") {
+          setManagedDevice(update.managedDevice.value);
+        } else {
+          nextErrors.managedDevice = errorMessage(update.managedDevice.reason);
+        }
+        if (update.discovery.status === "fulfilled") {
+          setDiscovery(update.discovery.value);
+        } else {
+          nextErrors.discovery = errorMessage(update.discovery.reason);
+        }
+        if (programChange === programChanges.current) {
+          if (update.programs.status === "fulfilled") {
+            setProgramManagement(update.programs.value);
+          } else {
+            nextErrors.programs = errorMessage(update.programs.reason);
+          }
+        }
+        setStatusErrors(nextErrors);
+        setHasLoadedStatus(true);
+      });
+    },
+    [],
+  );
 
   useEffect(() => {
     let active = true;
@@ -176,14 +180,16 @@ export function useDesktopModel() {
     });
   }, [hasLoadedBootstrap]);
 
+  const managedEnrollment = managedDevice?.enrollment;
+  const managedUser = managedDevice?.user;
   useEffect(() => {
     if (
-      !managedDevice ||
-      (!["pending", "issuing"].includes(managedDevice.enrollment) &&
-        managedDevice.user !== "awaitingAuthentication")
+      managedEnrollment === undefined ||
+      (!["pending", "issuing"].includes(managedEnrollment) &&
+        managedUser !== "awaitingAuthentication")
     )
       return;
-    const wasSigningIn = managedDevice.user === "awaitingAuthentication";
+    const wasSigningIn = managedUser === "awaitingAuthentication";
     let active = true;
     let timeout: number | undefined;
     let polling = false;
@@ -250,7 +256,7 @@ export function useDesktopModel() {
       stopPolling();
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [managedDevice?.enrollment, managedDevice?.user]);
+  }, [managedEnrollment, managedUser]);
 
   useEffect(() => {
     let active = true;
@@ -286,7 +292,7 @@ export function useDesktopModel() {
       stopPolling();
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, []);
+  }, [applyStatusUpdate]);
 
   function refresh() {
     setNotice(null);
