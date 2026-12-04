@@ -1136,6 +1136,8 @@ programs:
                 root.join("opencode/config.json"),
                 root.join("opencode/plugin.js"),
                 root.join("grok/managed_config.toml"),
+                Some(root.join("cursor/policy")),
+                root.join("cursor/hooks.json"),
                 None,
                 None,
                 None,
@@ -1232,9 +1234,9 @@ programs:
         fn a_choice_naming_an_unmanaged_program_is_a_bad_request() {
             let root = tempfile::tempdir().unwrap();
             let (control, _) = control(root.path(), Some(ALLOWED));
-            let (status, message) = control.change(only("cursor")).unwrap_err();
+            let (status, message) = control.change(only("ollama")).unwrap_err();
             assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert!(message.contains("cursor"), "{message}");
+            assert!(message.contains("ollama"), "{message}");
         }
     }
 }

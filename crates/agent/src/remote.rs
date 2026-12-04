@@ -1961,6 +1961,8 @@ mod tests {
             root.join("opencode/config.json"),
             root.join("opencode/plugin.js"),
             root.join("grok/managed_config.toml"),
+            Some(root.join("cursor/policy")),
+            root.join("cursor/hooks.json"),
             Some(root.join("copilot/providers.json")),
             None,
             None,

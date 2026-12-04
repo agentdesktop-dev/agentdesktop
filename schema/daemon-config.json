@@ -264,6 +264,32 @@
         }
       ]
     },
+    "CursorConfig": {
+      "description": "Policy reconciled into Cursor's managed configuration.\n\nArbitrary keys are written directly to Cursor's policy source, using\nCursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...). Only system\nmode on macOS applies them, as a managed preferences property list. With\n`telemetry.events`, the daemon also writes Cursor's enterprise `hooks.json`\non every platform.",
+      "type": "object",
+      "additionalProperties": true
+    },
+    "CursorStartupConfig": {
+      "description": "Local Cursor paths.",
+      "type": "object",
+      "properties": {
+        "config": {
+          "description": "Policy file. Defaults to Cursor's managed preferences property list\non macOS; Cursor reads no system policy file on other platforms.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hooks": {
+          "description": "Enterprise `hooks.json` that reports telemetry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "DaemonStartupConfig": {
       "description": "Settings read only at local daemon startup. Paths use the process working directory.",
       "type": "object",
@@ -297,6 +323,11 @@
         "copilot": {
           "description": "GitHub Copilot CLI paths (`config` = the `providers.json` to manage;\ndefaults to `COPILOT_PROVIDERS_CONFIG`, `$COPILOT_HOME/providers.json`,\nthen `~/.copilot/providers.json`).",
           "$ref": "#/$defs/ToolConfigPath",
+          "default": {}
+        },
+        "cursor": {
+          "description": "Cursor paths.",
+          "$ref": "#/$defs/CursorStartupConfig",
           "default": {}
         },
         "grok": {
@@ -781,6 +812,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/CopilotConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cursor": {
+          "description": "Cursor system-managed policy and telemetry hooks. User daemons skip it.\nArbitrary keys are passed through directly as Cursor policies\n(`AllowedTeamId`, `UpdateMode`, ...); the policy file is written on\nmacOS only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CursorConfig"
             },
             {
               "type": "null"
