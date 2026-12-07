@@ -1,4 +1,4 @@
-use std::{io::Read, path::PathBuf};
+use std::{io::Read, path::PathBuf, time::Duration};
 
 use agentdesktop_client as client;
 use agentdesktop_core::{
@@ -15,6 +15,10 @@ const MAX_HOOK_INPUT_BYTES: u64 = 1024 * 1024;
 
 /// The client ID of Cursor's telemetry events: the Cursor provider's ID.
 const CURSOR_CLIENT_ID: &str = "cursor";
+
+/// How long a Cursor hook waits for the daemon: Cursor waits for the hook
+/// before every tool call and session.
+const CURSOR_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Subcommand)]
 pub enum ClientCommand {
@@ -340,13 +344,25 @@ async fn report_cursor_pre_tool_use(
 ) -> anyhow::Result<()> {
     let input = read_hook_input()?;
     let event = parse_cursor_pre_tool_use(&input, include_input)?;
-    client::post_json(socket, "/v1/telemetry", &event).await
+    post_cursor_telemetry(socket, &event).await
 }
 
 async fn report_cursor_session_start(socket: &std::path::Path) -> anyhow::Result<()> {
     let input = read_hook_input()?;
     let event = parse_cursor_session_start(&input)?;
-    client::post_json(socket, "/v1/telemetry", &event).await
+    post_cursor_telemetry(socket, &event).await
+}
+
+async fn post_cursor_telemetry(
+    socket: &std::path::Path,
+    event: &TelemetryEventKind,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        CURSOR_TELEMETRY_TIMEOUT,
+        client::post_json(socket, "/v1/telemetry", event),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the daemon did not answer within {CURSOR_TELEMETRY_TIMEOUT:?}"))?
 }
 
 fn read_hook_input() -> anyhow::Result<Vec<u8>> {
@@ -569,6 +585,27 @@ mod tests {
                 session_id: "session-1".to_owned(),
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn cursor_telemetry_gives_up_on_a_daemon_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agentdesktop.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let _stalled = tokio::spawn(async move {
+            let (_connection, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let event = TelemetryEventKind::SessionNew {
+            client_id: "cursor".to_owned(),
+            session_id: "session-1".to_owned(),
+        };
+        let error = super::post_cursor_telemetry(&socket, &event)
+            .await
+            .expect_err("a stalled daemon must time out");
+        assert!(error.to_string().contains("did not answer"), "{error:#}");
     }
 
     #[test]

@@ -92,12 +92,17 @@ impl ReconcilePlan {
         *self.inactive.borrow_mut() = Some(reason.to_owned());
     }
 
-    /// A program outside this daemon's scope has no file operations. Keep its
-    /// reason in both per-program status and the combined dry-run report.
+    /// Records why the configured program is inactive in both per-program
+    /// status and the combined dry-run report.
+    pub(crate) fn report_inactive(&self, reason: &str) {
+        self.inactive(reason);
+        self.report.inactive.borrow_mut().push(reason.to_owned());
+    }
+
+    /// A program outside this daemon's scope has no file operations.
     pub(crate) fn skipped(reason: &str) -> Self {
         let plan = Self::default();
-        plan.inactive(reason);
-        plan.report.inactive.borrow_mut().push(reason.to_owned());
+        plan.report_inactive(reason);
         plan
     }
 

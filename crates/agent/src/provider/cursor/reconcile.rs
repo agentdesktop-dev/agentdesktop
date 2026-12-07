@@ -70,7 +70,7 @@ pub(super) fn plan(
             )?;
         }
         None if config.policy.is_empty() => {}
-        None => plan.inactive(NO_POLICY_FILE_REASON),
+        None => plan.report_inactive(NO_POLICY_FILE_REASON),
     }
 
     match hooks_file(&hooks) {
@@ -145,21 +145,11 @@ fn write_owned(
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     let action = match existing.as_deref() {
-        Some(existing)
-            if existing == contents
-                && !crate::reconcile::grants_beyond(path, MANAGED_FILE_MODE) =>
-        {
-            if !owned {
-                plan.write_file(owner_path, OWNER_MARKER, 0o644)?;
-            }
-            "unchanged"
-        }
-        // Identical bytes at a mode looser than planned are rewritten, like
-        // an owned file (the arm above claims identical bytes as ours).
-        Some(existing) if owned || existing == contents => "update",
         // A file from another source, such as an MDM profile or an
-        // administrator's own hooks, is never replaced.
-        Some(existing) => {
+        // administrator's own hooks, is never replaced or claimed, even with
+        // identical contents: a claimed file would be removed with
+        // `programs.cursor`.
+        Some(existing) if !owned => {
             plan.record_diff(
                 Cursor::DISPLAY_NAME,
                 description,
@@ -170,11 +160,20 @@ fn write_owned(
             );
             return Ok(());
         }
+        Some(existing)
+            if existing == contents
+                && !crate::reconcile::grants_beyond(path, MANAGED_FILE_MODE) =>
+        {
+            "unchanged"
+        }
+        Some(_) => "update",
         None => "create",
     };
     if action != "unchanged" {
-        plan.write_file(path, contents, MANAGED_FILE_MODE)?;
+        // The marker goes first: a file written without its marker would be
+        // a conflict on every later apply.
         plan.write_file(owner_path, OWNER_MARKER, 0o644)?;
+        plan.write_file(path, contents, MANAGED_FILE_MODE)?;
     }
     debug!(program = Cursor::ID, action, path = %path.display(), "planned {description}");
     plan.record_diff(
@@ -413,6 +412,29 @@ programs:
     }
 
     #[test]
+    fn identical_files_from_another_source_are_not_claimed() {
+        let root = tempfile::tempdir().unwrap();
+        let cursor = cursor(root.path());
+        let policy_path = cursor.policy_path.as_ref().unwrap();
+        apply(&cursor, CONFIGURED);
+        let policy = fs::read(policy_path).unwrap();
+        let hooks = fs::read(&cursor.hooks_path).unwrap();
+        // The same bytes, as an MDM profile or an administrator would write them.
+        fs::remove_file(super::owner_path(policy_path)).unwrap();
+        fs::remove_file(super::owner_path(&cursor.hooks_path)).unwrap();
+
+        let planned = plan(&cursor, &parse_daemon(CONFIGURED).unwrap());
+        assert!(planned.has_conflicts(), "{}", planned.render());
+        assert!(planned.apply().is_err());
+        assert!(!super::owner_path(policy_path).exists());
+        assert!(!super::owner_path(&cursor.hooks_path).exists());
+
+        apply(&cursor, "programs: {}\n");
+        assert_eq!(fs::read(policy_path).unwrap(), policy);
+        assert_eq!(fs::read(&cursor.hooks_path).unwrap(), hooks);
+    }
+
+    #[test]
     fn policy_keys_are_inactive_without_a_policy_file_and_hooks_still_apply() {
         let root = tempfile::tempdir().unwrap();
         let cursor = Cursor {
@@ -425,6 +447,12 @@ programs:
             planned.inactive_reason().as_deref(),
             Some(NO_POLICY_FILE_REASON)
         );
+        let rendered = planned.render();
+        assert!(
+            rendered.contains(&format!("INACTIVE  {NO_POLICY_FILE_REASON}")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("CREATE  Cursor hooks"), "{rendered}");
         planned.apply().expect("apply");
         assert!(cursor.hooks_path.exists());
 
