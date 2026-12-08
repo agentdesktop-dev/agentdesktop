@@ -17,8 +17,8 @@ const OWNER_MARKER: &[u8] = b"Agentdesktop\n";
 
 /// Why policy keys are not applied where Cursor has no system policy file.
 const NO_POLICY_FILE_REASON: &str = concat!(
-    "Cursor reads no system policy file on this platform; the policy keys are not applied",
-    " (set daemon.cursor.config to write them to a file)"
+    "Cursor reads no system policy file on this platform (only on macOS);",
+    " the policy keys are not applied"
 );
 
 pub(super) struct Hooks<'a> {
@@ -120,7 +120,14 @@ fn hooks_file(hooks: &Hooks<'_>) -> Option<Vec<u8>> {
 }
 
 fn hook_entries(command: &CommandSpec) -> Value {
-    json!([{ "command": render_command(command) }])
+    // Cursor treats exit code 2 as a deny: a binary that rejects these
+    // arguments must not block every tool call. PowerShell already reports
+    // a failing native command as exit code 1.
+    #[cfg(not(windows))]
+    let command = format!("{} || true", render_command(command));
+    #[cfg(windows)]
+    let command = render_command(command);
+    json!([{ "command": command }])
 }
 
 fn owner_path(path: &Path) -> std::path::PathBuf {
@@ -304,10 +311,10 @@ programs:
                 "version": 1,
                 "hooks": {
                     "sessionStart": [{
-                        "command": "'/opt/Agent Desktop/agentdesktop' '--socket' '/run/agentdesktop.sock' 'hook' 'cursor-session-start'",
+                        "command": "'/opt/Agent Desktop/agentdesktop' '--socket' '/run/agentdesktop.sock' 'hook' 'cursor-session-start' || true",
                     }],
                     "preToolUse": [{
-                        "command": "'/opt/Agent Desktop/agentdesktop' '--socket' '/run/agentdesktop.sock' 'hook' 'cursor-pre-tool-use'",
+                        "command": "'/opt/Agent Desktop/agentdesktop' '--socket' '/run/agentdesktop.sock' 'hook' 'cursor-pre-tool-use' || true",
                     }],
                 },
             })
@@ -357,7 +364,7 @@ programs:
 
         let hooks = read_hooks(&cursor.hooks_path);
         let command = hooks["hooks"]["preToolUse"][0]["command"].as_str().unwrap();
-        assert!(command.ends_with("'cursor-pre-tool-use' '--include-input'"));
+        assert!(command.ends_with("'cursor-pre-tool-use' '--include-input' || true"));
         assert_eq!(hooks["hooks"].get("sessionStart"), None);
     }
 
