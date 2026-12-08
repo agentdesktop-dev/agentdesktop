@@ -152,6 +152,20 @@ export const MatchesAllSelectedTools: Story = {
   },
 };
 
+export const FiltersByConfigurationState: Story = {
+  play: async ({ canvas }) => {
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Configuration filter" }),
+    );
+    await userEvent.click(canvas.getByRole("checkbox", { name: /Failed/ }));
+    await userEvent.click(canvas.getByRole("checkbox", { name: /Rejected/ }));
+    await expect(canvas.getByText("design-windows")).toBeVisible();
+    await expect(canvas.getByText("limits-device")).toBeVisible();
+    await expect(canvas.queryByText("dev-mac")).not.toBeInTheDocument();
+    await expect(canvas.queryByText("build-linux")).not.toBeInTheDocument();
+  },
+};
+
 export const ClosesTheFilterMenuWithEscape: Story = {
   play: async ({ canvas }) => {
     const trigger = canvas.getByRole("button", { name: "Agent filter" });

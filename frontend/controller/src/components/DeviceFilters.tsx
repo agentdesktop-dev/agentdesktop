@@ -1,6 +1,13 @@
 import { ToolIcon, UsageSegmented } from "@agentdesktop/ui";
 import { ChevronDown, Search, X } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import {
   activeFilterCount,
@@ -99,6 +106,7 @@ function FilterMenu({
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLFieldSetElement>(null);
   const [optionSearch, setOptionSearch] = useState("");
+  const [alignEnd, setAlignEnd] = useState(false);
   const searchable = options.length > 8;
   const visible = optionSearch
     ? options.filter((option) =>
@@ -115,9 +123,17 @@ function FilterMenu({
   const latestOnOpenChange = useRef(onOpenChange);
   latestOnOpenChange.current = onOpenChange;
 
+  // A menu that would overflow the viewport opens towards the left instead.
+  useLayoutEffect(() => {
+    if (!open || !panel.current) return;
+    const { right } = panel.current.getBoundingClientRect();
+    setAlignEnd(right > document.documentElement.clientWidth);
+  }, [open]);
+
   useEffect(() => {
     if (!open) {
       setOptionSearch("");
+      setAlignEnd(false);
       return;
     }
     panel.current?.querySelector<HTMLInputElement>("input")?.focus();
@@ -167,7 +183,11 @@ function FilterMenu({
         <ChevronDown size={14} className="filter-trigger-chevron" />
       </button>
       {open && (
-        <fieldset ref={panel} className="filter-menu" id={menuId}>
+        <fieldset
+          ref={panel}
+          className={`filter-menu${alignEnd ? " align-end" : ""}`}
+          id={menuId}
+        >
           <legend className="sr-only">{label} options</legend>
           {searchable && (
             <div className="filter-menu-search">
@@ -232,7 +252,7 @@ function OptionIcon({
   facet: DeviceFacet;
   option: FacetOption;
 }) {
-  if (facet === "status") {
+  if (facet === "status" || facet === "config") {
     return <span className={`filter-status-dot ${option.value}`} />;
   }
   if (facet === "tool" && option.kind) {

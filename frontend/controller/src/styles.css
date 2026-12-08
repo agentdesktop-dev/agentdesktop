@@ -714,29 +714,38 @@ code {
   white-space: nowrap;
 }
 
+.devices-intro {
+  flex-wrap: wrap;
+  row-gap: 16px;
+}
+
 .device-intro-text {
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 280px;
 }
 
 .device-toolbar {
   position: relative;
-  flex: none;
+  min-width: 0;
+  flex: 0 1 auto;
+  margin-left: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: flex-end;
   gap: 8px;
 }
 
 .device-toolbar .search-box {
-  width: 220px;
-  flex: none;
+  max-width: 220px;
+  flex: 1 1 150px;
 }
 
 .device-filters {
   min-width: 0;
   margin: 0;
   padding: 0;
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -764,28 +773,6 @@ code {
 
 .filter-clear:focus-visible {
   outline: 3px solid var(--focus-ring);
-}
-
-@media (max-width: 1279px) {
-  .devices-intro {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 16px;
-  }
-
-  .device-toolbar,
-  .device-filters {
-    justify-content: flex-start;
-  }
-
-  .device-toolbar .search-box {
-    margin-left: auto;
-  }
-
-  .filter-menu {
-    right: auto;
-    left: 0;
-  }
 }
 
 .filter-menu-root {
@@ -855,7 +842,7 @@ code {
   position: absolute;
   z-index: 10;
   top: calc(100% + 5px);
-  right: 0;
+  left: 0;
   width: 270px;
   min-width: 0;
   max-width: calc(100vw - 32px);
@@ -867,6 +854,11 @@ code {
   border: 1px solid var(--border);
   border-radius: 6px;
   box-shadow: var(--menu-shadow);
+}
+
+.filter-menu.align-end {
+  right: 0;
+  left: auto;
 }
 
 .filter-menu-search {
@@ -973,8 +965,14 @@ code {
   background: var(--icon-muted);
 }
 
-.filter-status-dot.online {
+.filter-status-dot.online,
+.filter-status-dot.applied {
   background: var(--green);
+}
+
+.filter-status-dot.failed,
+.filter-status-dot.rejected {
+  background: var(--red);
 }
 
 .filter-menu-empty {
@@ -1935,20 +1933,31 @@ code {
     width: 100%;
   }
 
+  .device-intro-text {
+    flex: none;
+  }
+
   .device-toolbar {
-    flex-wrap: wrap;
+    margin-left: 0;
   }
 
   .device-toolbar .search-box {
-    width: 100%;
+    max-width: none;
+    flex-basis: 100%;
     order: -1;
+  }
+
+  .device-filters {
+    flex: 1 1 100%;
+    justify-content: flex-start;
   }
 
   .filter-menu-root {
     position: static;
   }
 
-  .filter-menu {
+  .filter-menu,
+  .filter-menu.align-end {
     right: 0;
     left: 0;
     width: auto;

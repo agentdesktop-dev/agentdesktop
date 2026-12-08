@@ -3,7 +3,7 @@ import { friendlyTool } from "@agentdesktop/ui";
 import { friendlyOs, isOnline } from "./format";
 import type { Device } from "./types";
 
-export type DeviceFacet = "status" | "platform" | "agent" | "tool";
+export type DeviceFacet = "status" | "platform" | "agent" | "tool" | "config";
 export type ToolMatch = "any" | "all";
 
 export type DeviceQuery = {
@@ -12,6 +12,7 @@ export type DeviceQuery = {
   platform: string[];
   agent: string[];
   tool: string[];
+  config: string[];
   /** Whether a device needs any or all of the selected tools. */
   toolMatch: ToolMatch;
 };
@@ -34,6 +35,7 @@ export const deviceFacets: ReadonlyArray<{
   { facet: "platform", label: "Platform" },
   { facet: "agent", label: "Agent" },
   { facet: "tool", label: "Tools" },
+  { facet: "config", label: "Configuration" },
 ];
 
 export const emptyDeviceQuery: DeviceQuery = {
@@ -42,10 +44,25 @@ export const emptyDeviceQuery: DeviceQuery = {
   platform: [],
   agent: [],
   tool: [],
+  config: [],
   toolMatch: "any",
 };
 
 const statusOrder = ["online", "offline"];
+
+/** `config_state` values, as `ConfigBadge` shows them. */
+const configStates: Record<number, string> = {
+  1: "applied",
+  2: "failed",
+  3: "rejected",
+};
+const configLabels: Record<string, string> = {
+  applied: "Applied",
+  failed: "Failed",
+  rejected: "Rejected",
+  "": "Not reported",
+};
+const configOrder = Object.keys(configLabels);
 
 function facetValues(device: Device, facet: DeviceFacet): string[] {
   switch (facet) {
@@ -63,6 +80,9 @@ function facetValues(device: Device, facet: DeviceFacet): string[] {
       // An empty value stands for devices that report no tools.
       return tools.length ? tools : [""];
     }
+    case "config":
+      // An empty value stands for devices that have not reported a state.
+      return [configStates[device.config_state ?? 0] ?? ""];
   }
 }
 
@@ -90,6 +110,8 @@ function describe(
               (kind) => friendlyTool(kind) === value,
             ),
           };
+    case "config":
+      return { label: configLabels[value] ?? value };
   }
 }
 
@@ -157,7 +179,10 @@ export function facetOptions(
     if (!options.has(value)) {
       options.set(value, {
         value,
-        label: value || (facet === "tool" ? "No tools" : "Unknown"),
+        label:
+          facet === "config"
+            ? (configLabels[value] ?? value)
+            : value || (facet === "tool" ? "No tools" : "Unknown"),
         count: 0,
         total: 0,
       });
@@ -175,6 +200,9 @@ function compareOptions(
 ) {
   if (facet === "status") {
     return statusOrder.indexOf(left.value) - statusOrder.indexOf(right.value);
+  }
+  if (facet === "config") {
+    return configOrder.indexOf(left.value) - configOrder.indexOf(right.value);
   }
   // Unknown versions and devices without tools come last.
   if (!left.value || !right.value) {
@@ -197,6 +225,7 @@ export function readDeviceQuery(search: string): DeviceQuery {
     platform: params.getAll("platform"),
     agent: params.getAll("agent"),
     tool: params.getAll("tool"),
+    config: params.getAll("config"),
     toolMatch: params.get("toolMatch") === "all" ? "all" : "any",
   };
 }
