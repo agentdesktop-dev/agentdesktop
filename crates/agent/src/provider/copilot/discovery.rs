@@ -12,6 +12,7 @@
 
 use std::{
     collections::BTreeSet,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -26,7 +27,7 @@ pub(super) fn discover() -> Option<Agent> {
     let executable = metadata::find_executable("copilot", executable_candidates())?;
     Some(Agent {
         version: running_version(
-            cached_build_version(&package_cache_roots()),
+            cached_build_version(&package_cache_roots(), &cache_platform(host_libc_is_musl())),
             npm_version(&executable),
         ),
         executable,
@@ -84,27 +85,67 @@ fn package_cache_roots() -> Vec<PathBuf> {
     roots.into_iter().collect()
 }
 
-/// The prefix of the per-platform directory inside a package cache
-/// (`darwin-arm64`, `win32-x64`, `linux-x64`, `linuxmusl-x64`).
+/// The launcher's name for this operating system.
 #[cfg(target_os = "macos")]
-pub(super) const CACHE_PLATFORM: &str = "darwin";
+const CACHE_OS: &str = "darwin";
 #[cfg(windows)]
-pub(super) const CACHE_PLATFORM: &str = "win32";
+const CACHE_OS: &str = "win32";
 #[cfg(not(any(target_os = "macos", windows)))]
-pub(super) const CACHE_PLATFORM: &str = "linux";
+const CACHE_OS: &str = "linux";
 
-/// The newest complete build in the given package caches.
+/// The per-platform directory of a package cache that a launcher on this
+/// device reads: `<os>-<arch>` in Node's names (`darwin-arm64`, `win32-x64`,
+/// `linux-x64`), with `linuxmusl` as the operating system on a musl host. A
+/// launcher never runs a build cached for another architecture or C library.
 ///
-/// A cache holds `universal/<version>/` and `<platform>-<arch>/<version>/`
+/// The architecture is the daemon's own, so a daemon that runs under
+/// emulation looks in the wrong directory and falls back to the manifest.
+pub(super) fn cache_platform(musl: bool) -> String {
+    let os = if musl && CACHE_OS == "linux" {
+        "linuxmusl"
+    } else {
+        CACHE_OS
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    format!("{os}-{arch}")
+}
+
+/// Whether this host's C library is musl. The Linux daemon is statically
+/// linked and runs on either, so its own build does not say.
+fn host_libc_is_musl() -> bool {
+    cfg!(target_os = "linux") && ldd_mentions_musl(Path::new("/usr/bin/ldd"))
+}
+
+/// The file check the launcher's libc detection uses: `ldd` is a script that
+/// names the musl loader on a musl host and the GNU C Library otherwise.
+pub(super) fn ldd_mentions_musl(ldd: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(ldd) else {
+        return false;
+    };
+    let mut contents = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut contents).is_err() {
+        return false;
+    }
+    contents.windows(4).any(|window| window == b"musl")
+}
+
+/// The newest complete build in the given package caches that a launcher for
+/// `platform` (see [`cache_platform`]) can run.
+///
+/// A cache holds `universal/<version>/` and `<platform>/<version>/`
 /// directories, and a build counts once its `app.js` exists. With several
 /// users on one device this is the newest build any of them has; a user who
 /// turned automatic updates off still runs the installed build, which this
 /// cannot see.
-pub(super) fn cached_build_version(roots: &[PathBuf]) -> Option<String> {
+pub(super) fn cached_build_version(roots: &[PathBuf], platform: &str) -> Option<String> {
     roots
         .iter()
         .flat_map(|root| subdirectories(root))
-        .filter(|(name, _)| name == "universal" || name.starts_with(CACHE_PLATFORM))
+        .filter(|(name, _)| name == "universal" || name == platform)
         .flat_map(|(_, platform)| subdirectories(&platform))
         .filter(|(_, build)| build.join("app.js").is_file())
         .filter_map(|(name, _)| Some((version_order(&name)?, name)))
