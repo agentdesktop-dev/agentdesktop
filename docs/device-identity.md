@@ -562,6 +562,19 @@ signs the user in to the gateway's own OIDC client, using the browser or
 device authorization flow, and stores those tokens separately from the
 device identity.
 
+For gateway browser sign-in, an unanswered callback times out after ten
+minutes, but later credential requests do not automatically open more tabs.
+The daemon prints the sign-in URL on each attempt; users can open it manually
+if they closed the original tab. Browser prompts are tracked separately per
+credential store and gateway issuer/client. A completed sign-in or a daemon
+restart permits another automatic prompt.
+
+Gateway token refresh failures only trigger sign-in when the token endpoint
+rejects the credentials (HTTP 400, 401, or 403). Network failures, timeouts,
+server errors, and malformed responses fail the credential request without
+opening a browser or replacing the stored tokens, allowing refresh to
+succeed when the provider recovers.
+
 ## Failure handling
 
 | Condition | Daemon behavior |

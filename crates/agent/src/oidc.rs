@@ -75,7 +75,7 @@ impl BrowserPrompt {
                 tracing::warn!(%error, "could not open the browser automatically");
             }
         } else {
-            tracing::info!(%url, "continuing in existing agentdesktop authorization page");
+            tracing::info!(%url, "automatic browser launch suppressed; use the authorization URL to sign in");
         }
     }
 
@@ -957,7 +957,7 @@ pub(crate) async fn wait_for_subscription_authorization_code(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn wait_for_authorization_code_with_callback(
+pub(crate) async fn wait_for_authorization_code_with_callback(
     authorization_url: &str,
     redirect_uri: &Url,
     expected_state: String,
