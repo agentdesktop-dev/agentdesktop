@@ -143,6 +143,7 @@ export type AgentKind =
   | "codex"
   | "openCode"
   | "grok"
+  | "cursor"
   | "copilot"
   | "vscode"
   | "pi";
