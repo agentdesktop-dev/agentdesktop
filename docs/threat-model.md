@@ -77,8 +77,9 @@ does not help, because the attacker speaks through the real controller.
   configuration: `llmGateway` (including `url`, `proxyUrl`, and
   `authentication`), `sandbox`, `telemetry.events`, and `programs`.
 - Most program sections pass arbitrary keys through to the tool's managed
-  settings: the flattened Claude Code and Claude Desktop settings, and
-  `managedConfig` for Codex, OpenCode, Grok Build, and Pi. Agentdesktop does
+  settings: the flattened Claude Code and Claude Desktop settings, the
+  flattened Cursor policy, and `managedConfig` for Codex, OpenCode, Grok
+  Build, and Pi. Agentdesktop does
   not check these keys, except that its own generated values take precedence
   where they overlap.
 - The `sha256` field of `DaemonConfig` is computed by the controller. It

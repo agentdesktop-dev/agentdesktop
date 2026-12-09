@@ -38,7 +38,7 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use crate::windows_security::SecurityDescriptor;
 use crate::{
     api, enrollment::EnrollmentState, gateway_oidc, inventory_watch::InventoryWatch, llm_proxy,
-    reconcile, remote, secure_fs,
+    reconcile, remote, secure_fs, session::SignIn,
 };
 
 #[cfg(unix)]
@@ -86,6 +86,7 @@ struct ResolvedDaemonArgs {
     codex: ResolvedToolConfigPath,
     open_code: ResolvedOpenCodeStartupConfig,
     grok: ResolvedToolConfigPath,
+    cursor: ResolvedCursorStartupConfig,
     /// The Copilot CLI providers file; `None` in system mode (user-only program).
     copilot_providers: Option<PathBuf>,
     /// VS Code's `chatLanguageModels.json`; `None` in system mode (user-only program).
@@ -106,6 +107,11 @@ struct ResolvedToolConfigPath {
 struct ResolvedClaudeDesktopStartupConfig {
     config: PathBuf,
     credential_helper: PathBuf,
+}
+
+struct ResolvedCursorStartupConfig {
+    policy: Option<PathBuf>,
+    hooks: PathBuf,
 }
 
 struct ResolvedOpenCodeStartupConfig {
@@ -218,6 +224,7 @@ impl DaemonArgs {
                         .config
                         .unwrap_or_else(reconcile::default_grok_managed_config_path),
                 },
+                cursor: resolve_cursor(startup.cursor),
                 copilot_providers: {
                     if startup.copilot.config.is_some() {
                         bail!("daemon.copilot.config requires --user (or daemon.user: true)");
@@ -307,6 +314,8 @@ impl DaemonArgs {
                         .join("managed_config.toml")
                 }),
             },
+            // Cursor is managed in system mode only; a user daemon skips it.
+            cursor: resolve_cursor(startup.cursor),
             copilot_providers: Some(match startup.copilot.config {
                 Some(path) => path,
                 None => reconcile::default_copilot_providers_path()?,
@@ -390,6 +399,17 @@ fn user_socket_path(state_dir: &Path) -> PathBuf {
 #[cfg(windows)]
 fn user_socket_path(_state_dir: &std::path::Path) -> PathBuf {
     PathBuf::from(DEFAULT_SOCKET_PATH)
+}
+
+fn resolve_cursor(startup: config::CursorStartupConfig) -> ResolvedCursorStartupConfig {
+    ResolvedCursorStartupConfig {
+        policy: startup
+            .config
+            .or_else(reconcile::default_cursor_policy_path),
+        hooks: startup
+            .hooks
+            .unwrap_or_else(reconcile::default_cursor_hooks_path),
+    }
 }
 
 fn user_claude_desktop_settings(_home: &Path, _config_home: &Path) -> PathBuf {
@@ -487,6 +507,8 @@ where
         args.open_code.config.clone(),
         args.open_code.plugin.clone(),
         args.grok.config.clone(),
+        args.cursor.policy.clone(),
+        args.cursor.hooks.clone(),
         args.copilot_providers.clone(),
         args.vscode_chat_models.clone(),
         args.vscode_settings.clone(),
@@ -640,6 +662,16 @@ where
         ));
     }
     let has_controller = config.controller.is_some();
+    let sign_in = config.controller.clone().map(|controller| {
+        SignIn::new(
+            controller,
+            args.state_dir.clone(),
+            enrollment.clone(),
+            args.oidc_callback_listen,
+            // As for enrollment: a system-mode daemon's browser is not the user's.
+            args.user,
+        )
+    });
     let state = api::AppState {
         config,
         daemon_info,
@@ -650,6 +682,7 @@ where
         oidc_callback_listen: args.oidc_callback_listen,
         telemetry,
         logout,
+        sign_in,
         usage: usage_store,
         programs: Some(program_control),
     };
@@ -1704,6 +1737,7 @@ programs:
             oidc_callback_listen: None,
             telemetry: None,
             logout: None,
+            sign_in: None,
             usage: None,
             programs: None,
         });
@@ -1843,6 +1877,7 @@ programs:
             oidc_callback_listen: None,
             telemetry: None,
             logout: None,
+            sign_in: None,
             usage: store,
             programs: None,
         });
@@ -1929,6 +1964,7 @@ programs:
             oidc_callback_listen: None,
             telemetry: None,
             logout: None,
+            sign_in: None,
             usage: None,
             programs: None,
         });

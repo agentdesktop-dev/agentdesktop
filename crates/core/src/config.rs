@@ -86,6 +86,9 @@ pub struct DaemonStartupConfig {
     /// Grok Build paths.
     #[serde(default)]
     pub grok: ToolConfigPath,
+    /// Cursor paths.
+    #[serde(default)]
+    pub cursor: CursorStartupConfig,
     /// GitHub Copilot CLI paths (`config` = the `providers.json` to manage;
     /// defaults to `COPILOT_PROVIDERS_CONFIG`, `$COPILOT_HOME/providers.json`,
     /// then `~/.copilot/providers.json`).
@@ -252,6 +255,20 @@ pub struct ClaudeDesktopStartupConfig {
     /// Credential helper path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_helper: Option<PathBuf>,
+}
+
+/// Local Cursor paths.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CursorStartupConfig {
+    /// Policy file. Defaults to Cursor's managed preferences property list
+    /// on macOS; Cursor reads no system policy file on other platforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
+    /// Enterprise `hooks.json` that reports telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<PathBuf>,
 }
 
 /// Local tool configuration path.
@@ -574,14 +591,17 @@ pub struct ControllerConnectionConfig {
     /// any other device. The identity provider must support device
     /// authorization for the controller's client. The daemon must be able to
     /// reach the IdP's device-authorization and token endpoints directly.
+    ///
+    /// With `enrollmentTokenPath`, this is how a user signs in on the device
+    /// after it enrolled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_authorization: bool,
     /// Path to a file holding an enrollment token signed by an issuer the
     /// controller trusts (`enrollmentTokens`).
     ///
     /// The daemon enrolls with this token instead of a user sign-in, so a
-    /// device management system can enroll devices unattended. Cannot be
-    /// combined with `deviceAuthorization`.
+    /// device management system can enroll devices unattended. A user can
+    /// sign in on the device afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_token_path: Option<PathBuf>,
 }
@@ -1272,6 +1292,12 @@ pub struct ProgramsConfig {
     /// Grok Build managed configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok: Option<GrokConfig>,
+    /// Cursor system-managed policy and telemetry hooks. User daemons skip it.
+    /// Arbitrary keys are passed through directly as Cursor policies
+    /// (`AllowedTeamId`, `UpdateMode`, ...); the policy file is written on
+    /// macOS only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<CursorConfig>,
     /// GitHub Copilot CLI managed configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copilot: Option<CopilotConfig>,
@@ -1312,6 +1338,7 @@ impl ProgramsConfig {
             && self.codex.is_none()
             && self.open_code.is_none()
             && self.grok.is_none()
+            && self.cursor.is_none()
             && self.copilot.is_none()
             && self.vscode.is_none()
             && self.pi.is_none()
@@ -1429,6 +1456,21 @@ pub enum OpenCodeApi {
     /// `@ai-sdk/openai-compatible`, for OpenAI-compatible backends such as
     /// vLLM that do not accept replayed Responses input items.
     OpenaiCompletions,
+}
+
+/// Policy reconciled into Cursor's managed configuration.
+///
+/// Arbitrary keys are written directly to Cursor's policy source, using
+/// Cursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...). Only system
+/// mode on macOS applies them, as a managed preferences property list. With
+/// `telemetry.events`, the daemon also writes Cursor's enterprise `hooks.json`
+/// on every platform.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CursorConfig {
+    /// Arbitrary Cursor policy values, flattened into this object.
+    #[serde(default, flatten)]
+    pub policy: BTreeMap<String, serde_json::Value>,
 }
 
 /// Settings reconciled into Grok Build's organization-managed configuration.
@@ -2159,11 +2201,6 @@ fn parse_local_daemon(contents: &str) -> anyhow::Result<DaemonConfig> {
         if controller.ca_certificate_path.as_os_str().is_empty() {
             anyhow::bail!("controller.caCertificatePath cannot be empty");
         }
-        if controller.enrollment_token_path.is_some() && controller.device_authorization {
-            anyhow::bail!(
-                "controller.enrollmentTokenPath cannot be combined with deviceAuthorization"
-            );
-        }
     }
     if config.inventory_interval.is_zero() {
         anyhow::bail!("inventoryInterval must be greater than zero");
@@ -2239,6 +2276,9 @@ fn validate_daemon(
         }
         if programs.grok.is_some() {
             anyhow::bail!("sandbox is not supported for Grok Build");
+        }
+        if programs.cursor.is_some() {
+            anyhow::bail!("sandbox is not supported for Cursor");
         }
         if programs.copilot.is_some() {
             anyhow::bail!("sandbox is not supported for GitHub Copilot CLI");
@@ -3119,9 +3159,10 @@ controller:
             ))
         );
 
-        let error = parse_daemon(&format!("{token}  deviceAuthorization: true\n"))
-            .expect_err("enrollment token combined with device authorization");
-        assert!(error.to_string().contains("enrollmentTokenPath"), "{error}");
+        // Device authorization then selects how a user signs in afterwards.
+        let daemon = parse_daemon(&format!("{token}  deviceAuthorization: true\n"))
+            .expect("enrollment token with device authorization");
+        assert!(daemon.controller.unwrap().device_authorization);
     }
 
     #[test]
@@ -3987,7 +4028,7 @@ programs:
     #[test]
     fn accepts_mixed_user_and_system_programs() {
         parse_daemon(
-            "programs:\n  pi: {}\n  claudeDesktop: {}\n  grok: {}\n  copilot: {}\n  vscode: {}",
+            "programs:\n  pi: {}\n  claudeDesktop: {}\n  grok: {}\n  cursor: {}\n  copilot: {}\n  vscode: {}",
         )
         .expect("each daemon manages the programs supported in its mode");
     }

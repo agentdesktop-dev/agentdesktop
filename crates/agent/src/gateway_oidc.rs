@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
@@ -19,7 +19,9 @@ use crate::{oidc, secret_store::SecretStore};
 
 const SECRET_SERVICE: &str = "dev.agentdesktop.gateway-oidc";
 const EXPIRY_SKEW_SECONDS: u64 = 60;
-static LOGIN: Mutex<()> = Mutex::const_new(());
+/// Serialize credential acquisition and retain prompts across unattended retries.
+static LOGIN: Mutex<BTreeMap<(PathBuf, String), oidc::BrowserPrompt>> =
+    Mutex::const_new(BTreeMap::new());
 /// Device authorization sign-ins waiting for approval, keyed by token account.
 static PENDING_DEVICE_LOGINS: std::sync::Mutex<BTreeMap<String, PendingDeviceLogin>> =
     std::sync::Mutex::new(BTreeMap::new());
@@ -136,6 +138,7 @@ pub async fn credential(
             allow_insecure,
             &state_dir,
             login,
+            |url| open::that_detached(url),
         )
         .await
     })
@@ -143,6 +146,7 @@ pub async fn credential(
     .context("join gateway OIDC credential task")?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn credential_inner(
     issuer: &Url,
     client_id: &str,
@@ -151,11 +155,16 @@ async fn credential_inner(
     allow_insecure: bool,
     state_dir: &Path,
     login: LoginOptions,
+    open: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> anyhow::Result<CredentialAcquisition> {
-    let _login = LOGIN.lock().await;
+    let mut logins = LOGIN.lock().await;
     let store = SecretStore::new(state_dir)?;
     let account = account(issuer, client_id);
+    let prompt_key = (state_dir.to_owned(), account.clone());
     if let Some(credential) = stored_credential(&store, &account, client_id).await? {
+        if let Some(prompt) = logins.get(&prompt_key) {
+            prompt.reset();
+        }
         return Ok(CredentialAcquisition {
             credential,
             interactive: false,
@@ -180,7 +189,10 @@ async fn credential_inner(
         &state,
         &challenge,
     );
-    let authorization_code = oidc::wait_for_authorization_code_with_page(
+    let prompt = logins
+        .entry(prompt_key)
+        .or_insert_with(|| oidc::BrowserPrompt::new(true));
+    let authorization_code = oidc::wait_for_authorization_code_with_callback(
         authorization_url.as_str(),
         &redirect_uri,
         state,
@@ -189,7 +201,9 @@ async fn credential_inner(
             subscription_available: login.subscription_available,
             github_available: login.github_client_id.is_some(),
         },
-        true,
+        prompt,
+        None,
+        open,
     )
     .await?
     .context("required identity authorization was skipped")?;
@@ -249,10 +263,11 @@ async fn stored_credential(
             save(store, account, &tokens)?;
             Ok(Some(as_credential(&tokens)))
         }
-        Err(error) => {
+        Err(error) if crate::remote::is_oauth_refresh_rejected(&error) => {
             tracing::warn!(error = %format!("{error:#}"), "OIDC token refresh failed; signing in again");
             Ok(None)
         }
+        Err(error) => Err(error).context("refresh LLM gateway OIDC token"),
     }
 }
 
@@ -623,7 +638,7 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU16, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -635,6 +650,343 @@ mod tests {
         PendingDeviceLogin, SignInRequired, authorization_url, device_authorization_form,
         device_login, lock_pending, pending_from, poll_interval, validate_device,
     };
+
+    // Serve OIDC discovery and token responses on localhost. Tests can change
+    // the token response status without restarting the mock provider.
+    async fn browser_idp(
+        refresh_status: axum::http::StatusCode,
+        refreshes: Arc<AtomicUsize>,
+        discoveries: Arc<AtomicUsize>,
+    ) -> (Url, Arc<AtomicU16>, tokio::task::JoinHandle<()>) {
+        use axum::{Json, Router, routing::get, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let metadata = serde_json::json!({
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+        });
+        let status = Arc::new(AtomicU16::new(refresh_status.as_u16()));
+        let token_status = status.clone();
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let metadata = metadata.clone();
+                    let discoveries = discoveries.clone();
+                    async move {
+                        discoveries.fetch_add(1, Ordering::SeqCst);
+                        Json(metadata)
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                post(move || {
+                    let refreshes = refreshes.clone();
+                    let status = token_status.clone();
+                    async move {
+                        refreshes.fetch_add(1, Ordering::SeqCst);
+                        let status =
+                            axum::http::StatusCode::from_u16(status.load(Ordering::SeqCst))
+                                .unwrap();
+                        let body = if status.is_success() {
+                            serde_json::json!({
+                                "access_token": "fresh-access",
+                                "refresh_token": "rotated-refresh",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            })
+                        } else {
+                            serde_json::json!({"error": "invalid_grant"})
+                        };
+                        (status, Json(body))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (Url::parse(&base).unwrap(), status, server)
+    }
+
+    // Pick a loopback port and release it for the real callback server to bind.
+    async fn callback_uri() -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Url::parse(&format!(
+            "http://{}/callback",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap()
+    }
+
+    // Run the production credential flow, counting browser launches instead
+    // of opening tabs.
+    fn credential_request(
+        issuer: &Url,
+        state_dir: &std::path::Path,
+        redirect: &Url,
+        opens: Arc<AtomicUsize>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<super::CredentialAcquisition>> {
+        let issuer = issuer.clone();
+        let state_dir = state_dir.to_owned();
+        let redirect_uri = redirect.to_string();
+        tokio::spawn(async move {
+            super::credential_inner(
+                &issuer,
+                "browser-test",
+                &redirect_uri,
+                &[],
+                true,
+                &state_dir,
+                super::LoginOptions {
+                    callback_listen: None,
+                    subscription_available: false,
+                    github_client_id: None,
+                    device_authorization: false,
+                },
+                move |_| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+        })
+    }
+
+    // Wait for the local landing page and read its current authorization URL
+    // without following the redirect to the identity provider.
+    async fn authorization_page(redirect: &Url) -> Url {
+        let mut page = redirect.clone();
+        page.set_path("/");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            loop {
+                if let Ok(response) = client.get(page.clone()).send().await {
+                    assert!(response.status().is_success());
+                    assert!(response.text().await.unwrap().contains("Connect"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            page.set_path("/continue");
+            let response = client.get(page).send().await.unwrap();
+            assert!(response.status().is_redirection());
+            Url::parse(response.headers()["location"].to_str().unwrap()).unwrap()
+        })
+        .await
+        .expect("callback page must become available")
+    }
+
+    // If sign-in is needed, wait for the callback page before advancing the
+    // clock past the ten-minute timeout without submitting a callback.
+    async fn unattended_credential(
+        issuer: &Url,
+        state_dir: &std::path::Path,
+        redirect: &Url,
+        opens: Arc<AtomicUsize>,
+    ) -> anyhow::Result<super::CredentialAcquisition> {
+        let mut request = credential_request(issuer, state_dir, redirect, opens);
+        tokio::select! {
+            result = &mut request => result.unwrap(),
+            _ = authorization_page(redirect) => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(601)).await;
+                let result = request.await.unwrap();
+                tokio::time::resume();
+                result
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_login_timeouts_do_not_reopen_tabs_on_repeated_requests() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let discoveries = Arc::new(AtomicUsize::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (issuer, _, server) =
+            browser_idp(axum::http::StatusCode::OK, refreshes, discoveries.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let redirect = callback_uri().await;
+
+        for _ in 0..3 {
+            let error = unattended_credential(&issuer, directory.path(), &redirect, opens.clone())
+                .await
+                .err()
+                .expect("unanswered sign-in must time out");
+            assert!(format!("{error:#}").contains("timed out waiting for OIDC callback"));
+        }
+        assert_eq!(discoveries.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "unanswered gateway sign-in must not open another tab on each request"
+        );
+
+        let request = credential_request(&issuer, directory.path(), &redirect, opens.clone());
+        let authorization = authorization_page(&redirect).await;
+        let state = authorization
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let mut callback = redirect.clone();
+        callback
+            .query_pairs_mut()
+            .append_pair("state", &state)
+            .append_pair("code", "approved");
+        assert!(
+            reqwest::get(callback).await.unwrap().status().is_success(),
+            "the user must still be able to sign in using the original landing URL"
+        );
+        let acquired = request.await.unwrap().unwrap();
+        assert!(acquired.interactive);
+        assert_eq!(acquired.credential.credential, "fresh-access");
+        let acquired = credential_request(&issuer, directory.path(), &redirect, opens.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!acquired.interactive);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        let store = crate::secret_store::SecretStore::new(directory.path()).unwrap();
+        store
+            .delete(
+                super::SECRET_SERVICE,
+                &super::account(&issuer, "browser-test"),
+            )
+            .unwrap();
+        assert!(
+            unattended_credential(&issuer, directory.path(), &redirect, opens.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "completed sign-in must allow future reauthentication"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_refresh_prompts_once_per_credential_store() {
+        let (issuer, _, server) = browser_idp(
+            axum::http::StatusCode::BAD_REQUEST,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let redirect = callback_uri().await;
+        let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for (index, directory) in directories.iter().enumerate() {
+            let store = crate::secret_store::SecretStore::new(directory.path()).unwrap();
+            super::save(
+                &store,
+                &super::account(&issuer, "browser-test"),
+                &super::StoredTokens {
+                    access_token: "expired-access".to_owned(),
+                    refresh_token: Some("revoked-refresh".to_owned()),
+                    expires_at_unix_seconds: 0,
+                    token_endpoint: issuer.join("/token").unwrap().to_string(),
+                },
+            )
+            .unwrap();
+            for _ in 0..3 {
+                let error =
+                    unattended_credential(&issuer, directory.path(), &redirect, opens.clone())
+                        .await
+                        .err()
+                        .expect("rejected refresh must require sign-in");
+                assert!(format!("{error:#}").contains("timed out waiting for OIDC callback"));
+            }
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                index + 1,
+                "a pending prompt must neither reopen nor suppress another credential store"
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_failure_does_not_open_login_tabs_on_repeated_requests() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let discoveries = Arc::new(AtomicUsize::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (issuer, status, server) = browser_idp(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            refreshes.clone(),
+            discoveries.clone(),
+        )
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::secret_store::SecretStore::new(directory.path()).unwrap();
+        let account = super::account(&issuer, "browser-test");
+        super::save(
+            &store,
+            &account,
+            &super::StoredTokens {
+                access_token: "expired-access".to_owned(),
+                refresh_token: Some("still-valid-refresh".to_owned()),
+                expires_at_unix_seconds: 0,
+                token_endpoint: issuer.join("/token").unwrap().to_string(),
+            },
+        )
+        .unwrap();
+        let redirect = callback_uri().await;
+        for _ in 0..3 {
+            let error = unattended_credential(&issuer, directory.path(), &redirect, opens.clone())
+                .await
+                .err()
+                .expect("an outage must fail the credential request");
+            assert_eq!(
+                error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+                    .and_then(reqwest::Error::status),
+                Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+            );
+        }
+        assert_eq!(refreshes.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "a token-endpoint outage must not launch an interactive login on each request"
+        );
+        assert_eq!(discoveries.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            super::load(&store, &account)
+                .unwrap()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("still-valid-refresh")
+        );
+        status.store(axum::http::StatusCode::OK.as_u16(), Ordering::SeqCst);
+        let acquired = credential_request(&issuer, directory.path(), &redirect, opens.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!acquired.interactive);
+        assert_eq!(acquired.credential.credential, "fresh-access");
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert_eq!(discoveries.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            super::load(&store, &account)
+                .unwrap()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("rotated-refresh")
+        );
+        server.abort();
+    }
 
     fn device(value: serde_json::Value) -> DeviceAuthorizationResponse {
         serde_json::from_value(value).unwrap()

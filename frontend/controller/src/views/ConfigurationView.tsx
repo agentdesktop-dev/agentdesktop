@@ -502,21 +502,23 @@ export function ConfigurationView({
                           <Trash2 size={14} />
                         </button>
                       </div>
-                      <label className="toggle-row compact">
-                        <span>
-                          <strong>Use LLM gateway</strong>
-                        </span>
-                        <input
-                          type="checkbox"
-                          disabled={!gateway}
-                          checked={gateway && agent.useGateway}
-                          onChange={(event) =>
-                            updateAgent(agent.kind, {
-                              useGateway: event.target.checked,
-                            })
-                          }
-                        />
-                      </label>
+                      {!gatewayUnsupportedAgents.has(agent.kind) && (
+                        <label className="toggle-row compact">
+                          <span>
+                            <strong>Use LLM gateway</strong>
+                          </span>
+                          <input
+                            type="checkbox"
+                            disabled={!gateway}
+                            checked={gateway && agent.useGateway}
+                            onChange={(event) =>
+                              updateAgent(agent.kind, {
+                                useGateway: event.target.checked,
+                              })
+                            }
+                          />
+                        </label>
+                      )}
                       <label className="field">
                         <span>Agent settings (YAML)</span>
                         <textarea
@@ -604,6 +606,12 @@ const configurableAgents: Array<{
     initialSettings: "model: grok-4.6",
   },
   {
+    kind: "cursor",
+    label: "Cursor",
+    iconKind: "cursor",
+    placeholder: 'AllowedTeamId: "12345"',
+  },
+  {
     kind: "copilot",
     label: "GitHub Copilot CLI",
     iconKind: "copilot",
@@ -631,10 +639,14 @@ const sandboxUnsupportedAgents = new Set<AgentKind>([
   "claudeDesktop",
   "openCode",
   "grok",
+  "cursor",
   "copilot",
   "vscode",
   "pi",
 ]);
+
+// Programs with no gateway routing: they take no `useLlmGateway` key.
+const gatewayUnsupportedAgents = new Set<AgentKind>(["cursor"]);
 
 function daemonConfigYaml(options: {
   gateway: boolean;
@@ -702,7 +714,10 @@ function daemonConfigYaml(options: {
     lines.push("programs:");
     for (const agent of options.agents) {
       const settings = agent.settings.trim();
-      const disablesGateway = options.gateway && !agent.useGateway;
+      const disablesGateway =
+        options.gateway &&
+        !agent.useGateway &&
+        !gatewayUnsupportedAgents.has(agent.kind);
       if (!settings && !disablesGateway) {
         lines.push(`  ${agent.kind}: {}`);
         continue;
