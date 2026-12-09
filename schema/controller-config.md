@@ -21,8 +21,10 @@
 |`audit`|object|Audit log of management actions, permission denials, device enrollment and certificate renewal.|
 |`audit.stream`|enum|Where audit records are also written for a SIEM. Defaults to `stdout`.<br><br>`stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so neither the stream nor its limits can refuse a request (a change still rolls back if its completion cannot be stored); a SIEM then gets nothing, and `action.attempted` is not recorded.<br>Possible values: `stdout`, `none`.|
 |`daemonConfig`|object|Daemon configuration distributed to enrolled devices.|
+|`daemonConfig.database`|object|Store the fleet configuration in the controller database.|
+|`daemonConfig.database.seedPath`|string|YAML file imported once when the revision table is empty.<br><br>Relative paths are resolved from the controller configuration directory.|
 |`daemonConfig.path`|string|Path to the watched YAML configuration distributed to enrolled devices.<br><br>Relative paths are resolved from the controller configuration directory.<br>Valid file changes are published to connected devices automatically.|
-|`daemonConfig.revision`|integer|Monotonically increasing revision assigned to the daemon configuration.|
+|`daemonConfig.revision`|integer|Monotonically increasing revision assigned to the daemon configuration.<br><br>Applies to file mode only. Older configurations that omit it start at 1.|
 |`databaseUrl`|string|SQLite or PostgreSQL URL used for controller state.|
 |`enrollmentTokens`|object|Unattended device enrollment with operator-signed tokens. Disabled when unset.|
 |`enrollmentTokens.audience`|string|Audience (`aud`) every enrollment token must carry.|
