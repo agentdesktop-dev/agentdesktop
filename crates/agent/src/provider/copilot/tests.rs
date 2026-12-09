@@ -221,6 +221,139 @@ fn npm_version_ignores_a_manifest_of_another_package() {
     assert_eq!(discovery::npm_version(&dir.path().join("copilot")), None);
 }
 
+fn cached_build(root: &std::path::Path, platform: &str, version: &str, complete: bool) {
+    let build = root.join(platform).join(version);
+    fs::create_dir_all(&build).unwrap();
+    if complete {
+        fs::write(build.join("app.js"), "").unwrap();
+    }
+}
+
+fn cache_platform() -> String {
+    discovery::cache_platform(false)
+}
+
+fn cached_version(roots: &[std::path::PathBuf]) -> Option<String> {
+    discovery::cached_build_version(roots, &cache_platform())
+}
+
+#[test]
+fn cached_build_version_is_the_newest_complete_build() {
+    let cache = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    cached_build(cache.path(), &cache_platform(), "1.0.88", true);
+    cached_build(cache.path(), &cache_platform(), "1.0.9", true);
+    cached_build(other.path(), "universal", "1.0.114", true);
+    // Still downloading, staged elsewhere, or built for another platform.
+    cached_build(cache.path(), &cache_platform(), "1.0.200", false);
+    cached_build(cache.path(), "tmp", "1.0.300", true);
+    cached_build(cache.path(), "other-arm64", "1.0.400", true);
+    cached_build(cache.path(), &cache_platform(), "latest", true);
+
+    let roots = [cache.path().to_path_buf(), other.path().to_path_buf()];
+    assert_eq!(cached_version(&roots).as_deref(), Some("1.0.114"));
+}
+
+#[test]
+fn cached_build_version_ignores_a_build_for_another_platform() {
+    let cache = tempfile::tempdir().unwrap();
+    let platform = cache_platform();
+    let (os, arch) = platform.split_once('-').unwrap();
+    let other_arch = if arch == "arm64" { "x64" } else { "arm64" };
+    cached_build(cache.path(), &platform, "1.0.114", true);
+    // Newer, but for another architecture or C library.
+    cached_build(cache.path(), &format!("{os}-{other_arch}"), "1.0.200", true);
+    cached_build(cache.path(), &format!("{os}musl-{arch}"), "1.0.300", true);
+    cached_build(
+        cache.path(),
+        &format!("{os}musl-{other_arch}"),
+        "1.0.400",
+        true,
+    );
+
+    let roots = [cache.path().to_path_buf()];
+    assert_eq!(cached_version(&roots).as_deref(), Some("1.0.114"));
+}
+
+#[test]
+fn cache_platform_names_the_c_library_only_on_linux() {
+    let glibc = discovery::cache_platform(false);
+    let musl = discovery::cache_platform(true);
+    if cfg!(target_os = "linux") {
+        assert_eq!(musl, glibc.replacen("linux-", "linuxmusl-", 1));
+    } else {
+        assert_eq!(musl, glibc);
+    }
+}
+
+#[test]
+fn ldd_mentions_musl_tells_a_musl_host_from_a_glibc_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let ldd = dir.path().join("ldd");
+    assert!(!discovery::ldd_mentions_musl(&ldd));
+
+    fs::write(
+        &ldd,
+        "#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list \"$@\"\n",
+    )
+    .unwrap();
+    assert!(discovery::ldd_mentions_musl(&ldd));
+
+    fs::write(
+        &ldd,
+        "#!/bin/bash\n# Copyright (C) Free Software Foundation, Inc.\n# This file is part of the GNU C Library.\n",
+    )
+    .unwrap();
+    assert!(!discovery::ldd_mentions_musl(&ldd));
+}
+
+#[test]
+fn cached_build_version_ranks_a_pre_release_below_its_release() {
+    let cache = tempfile::tempdir().unwrap();
+    cached_build(cache.path(), &cache_platform(), "1.1.0-beta.2", true);
+    cached_build(cache.path(), &cache_platform(), "1.0.114", true);
+    let roots = [cache.path().to_path_buf()];
+    assert_eq!(cached_version(&roots).as_deref(), Some("1.1.0-beta.2"));
+
+    // Pre-release numbers order numerically, not as text.
+    cached_build(cache.path(), &cache_platform(), "1.1.0-beta.10", true);
+    assert_eq!(cached_version(&roots).as_deref(), Some("1.1.0-beta.10"));
+
+    cached_build(cache.path(), &cache_platform(), "1.1.0+build.7", true);
+    assert_eq!(cached_version(&roots).as_deref(), Some("1.1.0+build.7"));
+}
+
+#[test]
+fn running_version_is_the_higher_of_the_cached_and_installed_builds() {
+    let version = |cached: Option<&str>, installed: Option<&str>| {
+        discovery::running_version(cached.map(str::to_owned), installed.map(str::to_owned))
+    };
+    // The CLI updated itself past the installed package.
+    assert_eq!(
+        version(Some("1.0.114"), Some("1.0.85")).as_deref(),
+        Some("1.0.114")
+    );
+    // The package was upgraded past the cache and has not run yet.
+    assert_eq!(
+        version(Some("1.0.114"), Some("1.0.120")).as_deref(),
+        Some("1.0.120")
+    );
+    assert_eq!(version(Some("1.0.114"), None).as_deref(), Some("1.0.114"));
+    assert_eq!(version(None, Some("1.0.85")).as_deref(), Some("1.0.85"));
+    assert_eq!(
+        version(Some("1.0.114"), Some("unknown")).as_deref(),
+        Some("1.0.114")
+    );
+    assert_eq!(version(None, None), None);
+}
+
+#[test]
+fn cached_build_version_is_none_without_a_cache() {
+    let cache = tempfile::tempdir().unwrap();
+    let roots = [cache.path().join("missing"), cache.path().to_path_buf()];
+    assert_eq!(cached_version(&roots), None);
+}
+
 #[test]
 fn npm_version_is_none_for_a_standalone_binary() {
     let dir = tempfile::tempdir().unwrap();
