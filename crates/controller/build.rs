@@ -17,8 +17,11 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
+    // rust-embed only embeds files without debug assertions; debug builds read
+    // dist/ from disk at runtime, so the UI may be built later.
+    let embeds_ui = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
     assert!(
-        ui_dir.join("dist/index.html").is_file(),
+        !embeds_ui || ui_dir.join("dist/index.html").is_file(),
         "controller UI is not built; run `make frontend` first"
     );
 }
