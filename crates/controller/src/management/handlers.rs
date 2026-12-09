@@ -253,42 +253,7 @@ pub(super) async fn update_daemon_config(
         resource: None,
     };
     let author = principal_as_config_author(auth.principal());
-    let save_state = state.clone();
-    let saved = auth
-        .mutate(access, move |mut transaction| async move {
-            let result = save_daemon_config(&save_state, request, &author, &mut transaction).await;
-            let outcome = if result.is_ok() {
-                Outcome::Succeeded
-            } else {
-                Outcome::Failed
-            };
-            Ok((transaction, result, outcome))
-        })
-        .await??;
-    let (revision, changed) = saved;
-    if changed {
-        let proto =
-            crate::daemon_config::from_database(revision.summary.revision, revision.yaml.clone())?;
-        state.daemon_config.publish(proto);
-        info!(
-            new_revision = revision.summary.revision,
-            sha256 = %revision.summary.sha256,
-            "daemon configuration saved"
-        );
-    }
-    Ok(Json(active_database_daemon_config(
-        &state,
-        revision,
-        Some(changed),
-    )))
-}
-
-async fn save_daemon_config(
-    state: &ManagementState,
-    request: Request,
-    author: &DaemonConfigAuthor,
-    transaction: &mut sqlx::AnyConnection,
-) -> Result<(DaemonConfigRevision, bool), HandlerError> {
+    let permit = auth.authorize_mutation(access).await?;
     if state.daemon_config_source != super::DaemonConfigSource::Database {
         return Err(HandlerError::ReadOnlySource);
     }
@@ -317,6 +282,40 @@ async fn save_daemon_config(
     agentdesktop_core::config::parse_daemon(&request.yaml)
         .map_err(|error| HandlerError::InvalidDaemonConfig(format!("{error:#}")))?;
 
+    let saved = permit
+        .mutate(move |mut transaction| async move {
+            let result = save_daemon_config(request, &author, &mut transaction).await;
+            let outcome = if result.is_ok() {
+                Outcome::Succeeded
+            } else {
+                Outcome::Failed
+            };
+            Ok((transaction, result, outcome))
+        })
+        .await??;
+    let (revision, changed) = saved;
+    if changed {
+        let proto =
+            crate::daemon_config::from_database(revision.summary.revision, revision.yaml.clone())?;
+        state.daemon_config.publish(proto);
+        info!(
+            new_revision = revision.summary.revision,
+            sha256 = %revision.summary.sha256,
+            "daemon configuration saved"
+        );
+    }
+    Ok(Json(active_database_daemon_config(
+        &state,
+        revision,
+        Some(changed),
+    )))
+}
+
+async fn save_daemon_config(
+    request: UpdateDaemonConfigRequest,
+    author: &DaemonConfigAuthor,
+    transaction: &mut sqlx::AnyConnection,
+) -> Result<(DaemonConfigRevision, bool), HandlerError> {
     let inserted = Database::insert_daemon_config_revision_in(
         transaction,
         request.base_revision,

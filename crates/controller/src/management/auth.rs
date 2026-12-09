@@ -122,8 +122,8 @@ pub struct Context {
 /// Per-request audit state shared by `Context` and the middleware.
 struct RequestAudit {
     info: RequestInfo,
-    /// Whether [`Context::mutate`] checked a mutation permission, whatever the
-    /// result.
+    /// Whether [`Context::authorize_mutation`] checked a mutation permission,
+    /// whatever the result.
     mutation_checked: AtomicBool,
 }
 
@@ -133,6 +133,42 @@ pub enum MutateError {
     Refused(Error),
     /// The change failed and was rolled back.
     Failed(anyhow::Error),
+}
+
+/// A mutation the caller is allowed to make, from [`Context::authorize_mutation`].
+/// Only that method creates one.
+#[must_use = "a permit does nothing until `mutate` runs the change"]
+pub struct MutationPermit<'a> {
+    context: &'a Context,
+    access: AccessRequest<'a>,
+}
+
+impl MutationPermit<'_> {
+    /// Runs the authorized change, as described for [`Context::mutate`].
+    pub async fn mutate<T, F, Fut>(self, change: F) -> Result<T, MutateError>
+    where
+        F: FnOnce(sqlx::Transaction<'static, sqlx::Any>) -> Fut + Send + 'static,
+        Fut: std::future::Future<
+                Output = anyhow::Result<(sqlx::Transaction<'static, sqlx::Any>, T, Outcome)>,
+            > + Send,
+        T: Send + 'static,
+    {
+        let Self { context, access } = self;
+        let attempt = context.event(EventKind::ActionAttempted, Outcome::Authorized, access);
+        match context.audit.mutate(attempt, change).await {
+            Ok(value) => Ok(value),
+            Err(ChangeError::AuditUnavailable(error)) => {
+                tracing::error!(error = format!("{error:#}"), subject = %context.principal.subject,
+                    permission = access.permission(),
+                    "refusing admin action that could not be audited");
+                Err(MutateError::Refused(Error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "audit_unavailable",
+                )))
+            }
+            Err(ChangeError::Failed(error)) => Err(MutateError::Failed(error)),
+        }
+    }
 }
 
 impl Context {
@@ -203,6 +239,10 @@ impl Context {
     ///
     /// `change` receives the open transaction and returns it with its result and
     /// the outcome to record (for example `NotFound` when nothing matched).
+    ///
+    /// To validate request input after the permission check but outside the
+    /// transaction, use [`Context::authorize_mutation`] and
+    /// [`MutationPermit::mutate`] instead.
     //
     // Every mutation so far is a change to the controller database. One that is
     // not (an extension's own storage, an external system) would need a sibling,
@@ -223,26 +263,32 @@ impl Context {
             > + Send,
         T: Send + 'static,
     {
+        self.authorize_mutation(access)
+            .await
+            .map_err(MutateError::Refused)?
+            .mutate(change)
+            .await
+    }
+
+    /// The permission check of [`Context::mutate`] on its own: a denial is
+    /// audited and returned. The returned permit runs the change later, so a
+    /// handler can read and validate the request between the two without
+    /// holding a transaction open and without doing that work for callers that
+    /// lack the permission.
+    pub async fn authorize_mutation<'a>(
+        &'a self,
+        access: AccessRequest<'a>,
+    ) -> Result<MutationPermit<'a>, Error> {
         debug_assert!(
             access.verb.is_mutation(),
-            "Context::mutate with a read verb"
+            "Context::authorize_mutation with a read verb"
         );
         self.request.mutation_checked.store(true, Ordering::Relaxed);
-        self.authorize(access).await.map_err(MutateError::Refused)?;
-        let attempt = self.event(EventKind::ActionAttempted, Outcome::Authorized, access);
-        match self.audit.mutate(attempt, change).await {
-            Ok(value) => Ok(value),
-            Err(ChangeError::AuditUnavailable(error)) => {
-                tracing::error!(error = format!("{error:#}"), subject = %self.principal.subject,
-                    permission = access.permission(),
-                    "refusing admin action that could not be audited");
-                Err(MutateError::Refused(Error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "audit_unavailable",
-                )))
-            }
-            Err(ChangeError::Failed(error)) => Err(MutateError::Failed(error)),
-        }
+        self.authorize(access).await?;
+        Ok(MutationPermit {
+            context: self,
+            access,
+        })
     }
 
     /// Asks the provider, and audits a denial.
