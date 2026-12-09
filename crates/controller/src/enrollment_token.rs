@@ -213,7 +213,7 @@ pub(crate) mod tests {
 
     impl Issuer {
         pub(crate) fn new() -> Self {
-            Self::with_key(rcgen::KeyPair::generate().unwrap(), Algorithm::ES256)
+            Self::with_key(rcgen::KeyPair::generate().unwrap(), Algorithm::ES384)
         }
 
         fn with_key(key: rcgen::KeyPair, algorithm: Algorithm) -> Self {
