@@ -130,6 +130,32 @@ export const EditsAndSaves: Story = {
   },
 };
 
+export const CountsRejectedDevicesInRollout: Story = {
+  args: {
+    devices: [1, 2, 3].map((config_state, index) => ({
+      ...macDevice,
+      id: `device-${index}`,
+      config_revision: 8,
+      config_state,
+    })),
+  },
+  play: async ({ canvas }) => {
+    fireEvent.change(draftEditor(canvas), {
+      target: { value: "programs:\n  claudeCode: {}\n" },
+    });
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Review changes" }),
+    );
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Save configuration" }),
+    );
+    await expect(canvas.getByText("1 applied")).toBeVisible();
+    await expect(canvas.getByText("1 failed")).toBeVisible();
+    await expect(canvas.getByText("1 rejected")).toBeVisible();
+    await expect(canvas.getByText("0 not reported")).toBeVisible();
+  },
+};
+
 export const WarnsAboutOlderDaemonsWithoutBlocking: Story = {
   args: {
     active: { ...active, controller_version: "0.10.0" },
@@ -273,6 +299,13 @@ export const InvalidBuilderInputKeepsYaml: Story = {
     );
     await userEvent.click(canvas.getByRole("tab", { name: "YAML" }));
     await expect(draftEditor(canvas)).toHaveValue(cyclic);
+    const shared =
+      "programs:\n  claudeCode: &shared\n    model: a\n  claudeDesktop: *shared\n";
+    fireEvent.change(draftEditor(canvas), { target: { value: shared } });
+    await userEvent.click(canvas.getByRole("tab", { name: "Builder" }));
+    await expect(canvas.getByRole("alert")).toHaveTextContent(
+      "Shared YAML anchors and aliases cannot be edited",
+    );
   },
 };
 

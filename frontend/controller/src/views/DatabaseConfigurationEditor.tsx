@@ -107,9 +107,13 @@ export function DatabaseConfigurationEditor({
     (device) =>
       device.config_revision === savedRevision && device.config_state === 2,
   ).length;
+  const rejected = devices?.filter(
+    (device) =>
+      device.config_revision === savedRevision && device.config_state === 3,
+  ).length;
   const waiting =
     devices && savedRevision !== null
-      ? devices.length - (applied ?? 0) - (failed ?? 0)
+      ? devices.length - (applied ?? 0) - (failed ?? 0) - (rejected ?? 0)
       : null;
 
   useEffect(
@@ -516,6 +520,7 @@ export function DatabaseConfigurationEditor({
                 <div>
                   <span>{applied ?? 0} applied</span>
                   <span>{failed ?? 0} failed</span>
+                  <span>{rejected ?? 0} rejected</span>
                   <span>{waiting ?? 0} not reported</span>
                 </div>
               )}
@@ -723,18 +728,24 @@ function parseDaemonConfig(yaml: string): DaemonConfigDocument {
   }
   const ancestors = new WeakSet<object>();
   const visited = new WeakSet<object>();
-  const checkCycles = (item: unknown) => {
+  // Builder edits go through the source document, where a change to an
+  // anchored node also changes every alias of it, so shared nodes are refused.
+  const checkAliases = (item: unknown) => {
     if (item === null || typeof item !== "object") return;
     if (ancestors.has(item)) {
       throw new Error("Cyclic YAML aliases cannot be edited in the builder.");
     }
-    if (visited.has(item)) return;
+    if (visited.has(item)) {
+      throw new Error(
+        "Shared YAML anchors and aliases cannot be edited in the builder.",
+      );
+    }
     ancestors.add(item);
-    for (const child of Object.values(item)) checkCycles(child);
+    for (const child of Object.values(item)) checkAliases(child);
     ancestors.delete(item);
     visited.add(item);
   };
-  checkCycles(value);
+  checkAliases(value);
   const root = value as Record<string, unknown>;
   const mapping = (value: unknown, path: string): Record<string, unknown> => {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {

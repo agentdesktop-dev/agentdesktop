@@ -394,7 +394,9 @@ function ConfigurationPage() {
     (devicesQuery.data?.some(
       (device) =>
         device.config_revision !== rollout.revision ||
-        (device.config_state !== 1 && device.config_state !== 2),
+        (device.config_state !== 1 &&
+          device.config_state !== 2 &&
+          device.config_state !== 3),
     ) ??
       true);
   useEffect(() => {
