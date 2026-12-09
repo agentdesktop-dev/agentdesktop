@@ -105,6 +105,66 @@ export const devices = [
   genericNameDevice,
 ];
 
+/** A deterministic fleet large enough to need filters. */
+export function largeFleet(size: number): Device[] {
+  const now = Math.floor(Date.now() / 1000);
+  let seed = 7;
+  const next = () => {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  const pick = <T>(weighted: Array<[T, number]>) => {
+    let roll = next();
+    for (const [value, weight] of weighted) {
+      roll -= weight;
+      if (roll <= 0) return value;
+    }
+    return weighted[weighted.length - 1][0];
+  };
+  const tools = [
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "codex",
+    "vscode",
+    "copilot-cli",
+  ];
+  return Array.from({ length: size }, (_, index) => {
+    const [os, architecture] = pick<[string, string]>([
+      [["macos", "arm64"], 0.82],
+      [["macos", "x86_64"], 0.1],
+      [["windows", "x86_64"], 0.06],
+      [["linux", "x86_64"], 0.02],
+    ]);
+    const name = `user${String(index + 1).padStart(3, "0")}`;
+    return {
+      ...macDevice,
+      id: `${(0x3c00a000 + index * 7919).toString(16)}-fleet-device`,
+      hostname: `${os === "macos" ? "MAC" : os === "windows" ? "WIN" : "LNX"}-${name.toUpperCase()}`,
+      os,
+      architecture,
+      agent_version: pick([
+        ["0.8.0", 0.55],
+        ["0.7.0", 0.3],
+        ["0.6.2", 0.1],
+        ["", 0.05],
+      ]),
+      last_seen_at:
+        next() < 0.62 ? now - 20 : now - Math.round(next() * 864000),
+      enrolled_by_name: `${name}@example.com`,
+      config_state: pick([
+        [1, 0.86],
+        [2, 0.04],
+        [3, 0.02],
+        [null, 0.08],
+      ]),
+      installed_tools: tools.filter(
+        (tool) => next() < (tool === "claude-code" ? 0.8 : 0.35),
+      ),
+    };
+  });
+}
+
 export const overview: Overview = {
   total_devices: 4,
   online_devices: 3,

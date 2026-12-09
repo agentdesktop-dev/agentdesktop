@@ -6,6 +6,7 @@ import { ApiError, AuthProvider, useAuth } from "./auth";
 import { ControllerShell } from "./components/ControllerShell";
 import { SessionScreen } from "./components/SessionScreen";
 import { ErrorState, NotFound, PageSkeleton } from "./components/ViewStates";
+import { readDeviceQuery, writeDeviceQuery } from "./deviceFilters";
 import type { ControllerExtension } from "./extensions";
 import { navigate, usePath } from "./router";
 import type {
@@ -128,11 +129,23 @@ function OverviewPage() {
 
 function DevicesPage() {
   const query = useApi<Device[]>("/api/v1/devices");
+  const [initialQuery] = useState(() =>
+    readDeviceQuery(window.location.search),
+  );
   return (
     <DevicesView
       devices={query.data ?? []}
       error={query.error}
       loading={query.loading}
+      initialQuery={initialQuery}
+      onQueryChange={(next) => {
+        const search = writeDeviceQuery(next);
+        window.history.replaceState(
+          null,
+          "",
+          search ? `/devices?${search}` : "/devices",
+        );
+      }}
     />
   );
 }
