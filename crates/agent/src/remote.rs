@@ -51,15 +51,24 @@ const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Retry a rejected access token once with refreshed credentials. Reset only
-/// after the controller authenticates a stream, so a revoked device does not
-/// enter an endless refresh loop.
-#[derive(Default, PartialEq, Eq)]
+/// after a stream stays up for [`STABLE_STREAM`] or ends without an error, so
+/// a revoked device does not enter an endless refresh loop, whether the
+/// controller rejects it when the stream opens or just after.
+#[derive(PartialEq, Eq)]
 enum ControllerAuthRecovery {
-    #[default]
     Ready,
     RefreshRequired,
     Refreshed,
 }
+
+/// How long a stream must stay up before a rejection on it counts as a new
+/// token expiry that gets its own silent refresh. Shorter than the
+/// controller's 5 minute revalidation, so a revalidation rejection on a
+/// long-lived stream is retried with a refreshed token.
+#[cfg(not(test))]
+const STABLE_STREAM: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const STABLE_STREAM: Duration = Duration::from_millis(200);
 /// Bound on the controller connection and call when fetching an LLM gateway
 /// credential, so a controller that accepts and then stalls cannot hold the
 /// caller (or a detached fetch) open indefinitely.
@@ -481,6 +490,8 @@ async fn run_session(
                 }
             }
             identity::save(&identity_path, &identity)?;
+            // When the controller accepted this attempt's stream, if it did.
+            let mut stream_opened_at = None;
             let connection = tokio::select! {
                 result = connect(
                     controller,
@@ -492,7 +503,7 @@ async fn run_session(
                     telemetry,
                     controller_status,
                     channels,
-                    &mut auth_recovery,
+                    &mut stream_opened_at,
                 ) => Some(result),
                 Some(request) = logout.recv() => {
                     if complete_logout(request, controller, &identity_path, &identity, enrollment, controller_status, &channels.current).await {
@@ -505,6 +516,14 @@ async fn run_session(
             let Some(connection) = connection else {
                 break;
             };
+            // The token worked for a stream that stayed up, or that ended
+            // without an error (a planned reconnect or a clean close), so a
+            // later rejection is a new expiry.
+            if connection.is_ok()
+                || stream_opened_at.is_some_and(|opened| opened.elapsed() >= STABLE_STREAM)
+            {
+                auth_recovery = ControllerAuthRecovery::Ready;
+            }
             match connection {
                 Ok(()) => {
                     controller_status.mark_disconnected(None).await;
@@ -904,7 +923,7 @@ async fn connect(
     telemetry: &mut mpsc::Receiver<ModelTelemetryEvent>,
     controller_status: &ControllerConnectionState,
     channels: &mut ConfigChannels,
-    auth_recovery: &mut ControllerAuthRecovery,
+    stream_opened_at: &mut Option<time::Instant>,
 ) -> anyhow::Result<()> {
     let mut client = client(controller, Some(identity)).await?;
     // Tick outcomes produced before this stream are not sent on it; the
@@ -923,8 +942,10 @@ async fn connect(
 
     let mut inbound = open_stream(&mut client, request, CONTROLLER_TIMEOUTS.stream_open).await?;
     // Opening the stream succeeded only after the controller authenticated it.
-    // A later token expiry gets its own silent-refresh attempt.
-    *auth_recovery = ControllerAuthRecovery::Ready;
+    // The session loop resets token recovery once the stream has stayed up,
+    // not here: a controller that rejects right after the stream opens would
+    // otherwise get a forced refresh on every retry.
+    *stream_opened_at = Some(time::Instant::now());
 
     send(
         &sender,
@@ -2497,5 +2518,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "remote/auth_recovery_tests.rs"]
 mod auth_recovery_tests;
