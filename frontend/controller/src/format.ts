@@ -8,6 +8,11 @@ export function friendlyOs(os: string) {
   return names[os.toLowerCase()] ?? (os || "Unknown");
 }
 
+/** A device that checked in within the last 90 seconds. */
+export function isOnline(lastSeenAt: number | null) {
+  return lastSeenAt !== null && Date.now() / 1000 - lastSeenAt <= 90;
+}
+
 export function formatTime(timestamp: number | null) {
   if (!timestamp) return "Never";
   const delta = Math.max(0, Math.round(Date.now() / 1000 - timestamp));

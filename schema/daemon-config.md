@@ -5,8 +5,8 @@
 |`controller`|object|Controller connection settings. Omit this field to run without fleet management.|
 |`controller.address`|string|HTTPS address of the controller's fleet API.|
 |`controller.caCertificatePath`|string|Path to the PEM-encoded CA certificate that signed the controller's fleet API<br>certificate. Required: the daemon trusts only this CA for the controller, not<br>the operating system's certificate roots.|
-|`controller.deviceAuthorization`|boolean|Enroll with the OAuth 2.0 Device Authorization Grant (RFC 8628) instead<br>of a browser redirect to a local callback.<br><br>Use this on hosts without a local browser, such as servers reached over<br>SSH. The daemon logs a verification URL and user code to approve from<br>any other device. The identity provider must support device<br>authorization for the controller's client. The daemon must be able to<br>reach the IdP's device-authorization and token endpoints directly.|
-|`controller.enrollmentTokenPath`|string|Path to a file holding an enrollment token signed by an issuer the<br>controller trusts (`enrollmentTokens`).<br><br>The daemon enrolls with this token instead of a user sign-in, so a<br>device management system can enroll devices unattended. Cannot be<br>combined with `deviceAuthorization`.|
+|`controller.deviceAuthorization`|boolean|Enroll with the OAuth 2.0 Device Authorization Grant (RFC 8628) instead<br>of a browser redirect to a local callback.<br><br>Use this on hosts without a local browser, such as servers reached over<br>SSH. The daemon logs a verification URL and user code to approve from<br>any other device. The identity provider must support device<br>authorization for the controller's client. The daemon must be able to<br>reach the IdP's device-authorization and token endpoints directly.<br><br>With `enrollmentTokenPath`, this is how a user signs in on the device<br>after it enrolled.|
+|`controller.enrollmentTokenPath`|string|Path to a file holding an enrollment token signed by an issuer the<br>controller trusts (`enrollmentTokens`).<br><br>The daemon enrolls with this token instead of a user sign-in, so a<br>device management system can enroll devices unattended. A user can<br>sign in on the device afterwards.|
 |`controller.heartbeatInterval`|string|Interval between device heartbeats. Defaults to `30s`.|
 |`daemon`|object|Local daemon startup settings. Not accepted in controller-delivered policy.|
 |`daemon.claudeCode`|object|Claude Code paths.|
@@ -20,6 +20,9 @@
 |`daemon.controllerLimits.allowedGatewayOrigins`|[]string|Origins (`https://host[:port]`) the controller may point the LLM gateway<br>at. The origins of `llmGateway.url`, `llmGateway.proxyUrl` and, with<br>`oidc` authentication, `llmGateway.authentication.issuer` must each be<br>in this list; their paths may change freely. Omit to allow any origin;<br>an empty list allows no gateway.<br><br>This does not cover URLs in programs' free-form settings, such as<br>Claude Code `env.ANTHROPIC_BASE_URL` or a base URL in a Codex<br>`managedConfig`.|
 |`daemon.copilot`|object|GitHub Copilot CLI paths (`config` = the `providers.json` to manage;<br>defaults to `COPILOT_PROVIDERS_CONFIG`, `$COPILOT_HOME/providers.json`,<br>then `~/.copilot/providers.json`).|
 |`daemon.copilot.config`|string|Configuration file.|
+|`daemon.cursor`|object|Cursor paths.|
+|`daemon.cursor.config`|string|Policy file. Defaults to Cursor's managed preferences property list<br>on macOS; Cursor reads no system policy file on other platforms.|
+|`daemon.cursor.hooks`|string|Enterprise `hooks.json` that reports telemetry.|
 |`daemon.goose`|object|Goose path.|
 |`daemon.goose.config`|string|Goose's `config.yaml` to manage. Defaults to the standard Goose user<br>configuration directory.|
 |`daemon.grok`|object|Grok Build paths.|
@@ -81,6 +84,7 @@
 |`programs.copilot.models.*.modelId`|string|The CLI's `modelId` for the entry. Defaults to the entry's ID. The<br>name sent to the gateway is `wireModel` when that pass-through key is<br>set, else this one.|
 |`programs.copilot.models.*.provider`|enum|Which managed provider entry serves the model.<br>Possible values: `agentdesktop`, `agentdesktop-anthropic`.|
 |`programs.copilot.useLlmGateway`|boolean|Whether this program uses the top-level LLM gateway.|
+|`programs.cursor`|object|Cursor system-managed policy and telemetry hooks. User daemons skip it.<br>Arbitrary keys are passed through directly as Cursor policies<br>(`AllowedTeamId`, `UpdateMode`, ...); the policy file is written on<br>macOS only.|
 |`programs.goose`|object|Goose coding-agent CLI managed configuration.<br><br>Managed in user mode (`--user`); system daemons skip it with an inactive reason.|
 |`programs.goose.dynamicModels`|boolean|Whether Goose should discover models dynamically from the gateway.<br>Defaults to false, which exposes only the configured model.|
 |`programs.goose.managedConfig`|object|Arbitrary Goose native configuration values, keyed by setting name.|
@@ -118,5 +122,5 @@
 |`sandbox.filesystem.writable`|[]string|Additional paths sandboxed commands may modify.|
 |`sandbox.network`|object|Network destinations available to sandboxed commands.|
 |`sandbox.network.allowedDomains`|[]string|Domains sandboxed commands may contact. An empty set disables network access.|
-|`telemetry`|object|Telemetry collected from managed developer tools.|
+|`telemetry`|object|Telemetry collected from managed developer tools. Events go to the<br>controller, so a local configuration file may set this only together<br>with `controller`.|
 |`telemetry.events`|[]enum|Event names to collect. `tool.use.input` implies `tool.use` and includes tool arguments.<br>Possible values: `session.new`, `tool.use`, `tool.use.input`.|

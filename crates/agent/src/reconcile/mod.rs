@@ -32,6 +32,7 @@ pub use crate::provider::{
     },
     codex::default_codex_managed_config_path,
     copilot::default_copilot_providers_path,
+    cursor::{default_cursor_hooks_path, default_cursor_policy_path},
     grok::default_grok_managed_config_path,
     opencode::{default_open_code_managed_config_path, default_open_code_plugin_path},
     vscode::{default_vscode_chat_models_path, default_vscode_settings_path},
@@ -63,6 +64,8 @@ impl Reconciler {
         open_code_managed_config_path: PathBuf,
         open_code_plugin_path: PathBuf,
         grok_managed_config_path: PathBuf,
+        cursor_policy_path: Option<PathBuf>,
+        cursor_hooks_path: PathBuf,
         copilot_providers_path: Option<PathBuf>,
         vscode_chat_models_path: Option<PathBuf>,
         vscode_settings_path: Option<PathBuf>,
@@ -101,7 +104,10 @@ impl Reconciler {
                     chat_models_path: vscode_chat_models_path,
                     settings_path: vscode_settings_path,
                 }),
-                Box::new(Cursor),
+                Box::new(Cursor {
+                    policy_path: cursor_policy_path,
+                    hooks_path: cursor_hooks_path,
+                }),
                 Box::new(Grok {
                     managed_config_path: grok_managed_config_path,
                 }),
@@ -696,6 +702,7 @@ pub const MANAGED_PROGRAMS: [&str; 9] = [
     Codex::ID,
     OpenCode::ID,
     Grok::ID,
+    Cursor::ID,
     Copilot::ID,
     VsCode::ID,
     Pi::ID,
@@ -732,6 +739,7 @@ pub fn apply_program_choice<'a>(
         codex,
         open_code,
         grok,
+        cursor,
         copilot,
         vscode,
         pi,
@@ -743,6 +751,7 @@ pub fn apply_program_choice<'a>(
     leave_out(codex, Codex::ID, choice, &mut opted_out);
     leave_out(open_code, OpenCode::ID, choice, &mut opted_out);
     leave_out(grok, Grok::ID, choice, &mut opted_out);
+    leave_out(cursor, Cursor::ID, choice, &mut opted_out);
     leave_out(copilot, Copilot::ID, choice, &mut opted_out);
     leave_out(vscode, VsCode::ID, choice, &mut opted_out);
     leave_out(pi, Pi::ID, choice, &mut opted_out);
@@ -760,6 +769,8 @@ pub fn programs_use_llm_gateway(programs: &ProgramsConfig) -> bool {
         codex,
         open_code,
         grok,
+        // Cursor sends model traffic through its own backend.
+        cursor: _,
         copilot,
         vscode,
         pi,
@@ -791,6 +802,7 @@ pub fn configured_programs(programs: &ProgramsConfig) -> Vec<&'static str> {
         codex,
         open_code,
         grok,
+        cursor,
         copilot,
         vscode,
         pi,
@@ -802,6 +814,7 @@ pub fn configured_programs(programs: &ProgramsConfig) -> Vec<&'static str> {
         (codex.is_some(), Codex::ID),
         (open_code.is_some(), OpenCode::ID),
         (grok.is_some(), Grok::ID),
+        (cursor.is_some(), Cursor::ID),
         (copilot.is_some(), Copilot::ID),
         (vscode.is_some(), VsCode::ID),
         (pi.is_some(), Pi::ID),
@@ -1161,6 +1174,8 @@ programs:
             root.join("opencode/config.json"),
             root.join("opencode/plugin.js"),
             root.join("grok/managed_config.toml"),
+            Some(root.join("cursor/policy")),
+            root.join("cursor/hooks.json"),
             Some(root.join("copilot/providers.json")),
             None,
             None,
@@ -1236,6 +1251,8 @@ programs:
             root.join("opencode/config.json"),
             root.join("opencode/plugin.js"),
             root.join("grok/managed_config.toml"),
+            Some(root.join("cursor/policy")),
+            root.join("cursor/hooks.json"),
             Some(providers.clone()),
             None,
             None,
@@ -1294,6 +1311,8 @@ programs:
             root.join("opencode/config.json"),
             root.join("opencode/plugin.js"),
             root.join("grok/managed_config.toml"),
+            Some(root.join("cursor/policy")),
+            root.join("cursor/hooks.json"),
             Some(root.join("copilot/providers.json")),
             Some(chat_models.clone()),
             Some(chat_models.with_file_name("settings.json")),
@@ -1369,6 +1388,8 @@ programs:
             root.join("opencode/config.json"),
             root.join("opencode/plugin.js"),
             root.join("grok/managed_config.toml"),
+            Some(root.join("cursor/policy")),
+            root.join("cursor/hooks.json"),
             Some(root.join("copilot/providers.json")),
             None,
             None,
@@ -1452,6 +1473,8 @@ programs:
                 root.join("opencode/config.json"),
                 root.join("opencode/plugin.js"),
                 root.join("grok/managed_config.toml"),
+                Some(root.join("cursor/policy")),
+                root.join("cursor/hooks.json"),
                 Some(root.join("copilot/providers.json")),
                 None,
                 None,
@@ -1870,6 +1893,8 @@ programs:
             root.join("opencode/config.json"),
             root.join("opencode/plugin.js"),
             root.join("grok/managed_config.toml"),
+            Some(root.join("cursor/policy")),
+            root.join("cursor/hooks.json"),
             Some(root.join("copilot/providers.json")),
             Some(root.join("vscode/User/chatLanguageModels.json")),
             Some(root.join("vscode/User/settings.json")),
@@ -2130,7 +2155,7 @@ programs:
     #[test]
     fn managed_programs_are_every_program_key() {
         let every = parse_daemon(
-            "programs: { claudeCode: {}, claudeDesktop: {}, codex: {}, openCode: {}, grok: {}, copilot: {}, vscode: {}, pi: {}, goose: {} }",
+            "programs: { claudeCode: {}, claudeDesktop: {}, codex: {}, openCode: {}, grok: {}, cursor: {}, copilot: {}, vscode: {}, pi: {}, goose: {} }",
         )
         .unwrap();
         assert_eq!(

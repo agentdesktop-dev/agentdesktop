@@ -1,8 +1,16 @@
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use agentdesktop_core::config::ControllerConnectionConfig;
+use agentdesktop_core::{config::ControllerConnectionConfig, model::EnrollmentStatus};
 use agentdesktop_proto::fleet::{
-    EnrollDeviceRequest, LoginConfiguration, LoginConfigurationRequest,
+    AttachUserRequest, EnrollDeviceRequest, LoginConfiguration, LoginConfigurationRequest,
     enroll_device_request::Credential, fleet_agent_client::FleetAgentClient,
 };
 use anyhow::{Context, bail};
@@ -26,10 +34,11 @@ use tonic::transport::Channel;
 use url::Url;
 
 use crate::{
-    enrollment::EnrollmentState,
+    enrollment::{EnrollmentState, LoginPrompt},
     gateway_oidc,
-    identity::{Identity, OAuthCredentials},
+    identity::{Enrollment, Identity},
     remote,
+    session::{OAuthCredentials, Session},
 };
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -44,6 +53,36 @@ const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_co
 /// forever.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const BRAND_MARK_SVG: &str = include_str!("../../../images/mark.svg");
+
+pub(crate) struct BrowserPrompt {
+    enabled: bool,
+    opened: AtomicBool,
+}
+
+impl BrowserPrompt {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            opened: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn open_with(&self, url: &str, open: impl FnOnce(&str) -> std::io::Result<()>) {
+        if self.enabled && !self.opened.swap(true, Ordering::AcqRel) {
+            tracing::info!(%url, "opening agentdesktop authorization page");
+            if let Err(error) = open(url) {
+                self.opened.store(false, Ordering::Release);
+                tracing::warn!(%error, "could not open the browser automatically");
+            }
+        } else {
+            tracing::info!(%url, "automatic browser launch suppressed; use the authorization URL to sign in");
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.opened.store(false, Ordering::Release);
+    }
+}
 
 pub(crate) fn page(title: &str, content: &str) -> String {
     format!(
@@ -287,29 +326,44 @@ pub(crate) struct TokenResponse {
     pub(crate) token_type: String,
 }
 
+/// Enrolls the device by signing a user in, which starts the session of the
+/// user the device then belongs to.
 pub async fn enroll(
     controller: &ControllerConnectionConfig,
     enrollment: &EnrollmentState,
     callback_listen: Option<SocketAddr>,
     open_browser: bool,
-) -> anyhow::Result<Identity> {
-    let mut client = remote::client(controller, None).await?;
+) -> anyhow::Result<(Identity, Session)> {
+    let prompt = BrowserPrompt::new(open_browser);
+    enroll_with_prompt(controller, enrollment, callback_listen, &prompt).await
+}
+
+pub(crate) async fn enroll_with_prompt(
+    controller: &ControllerConnectionConfig,
+    enrollment: &EnrollmentState,
+    callback_listen: Option<SocketAddr>,
+    prompt: &BrowserPrompt,
+) -> anyhow::Result<(Identity, Session)> {
+    let client = remote::client(controller, None).await?;
     let config = client
+        .clone()
         .get_login_configuration(LoginConfigurationRequest {})
         .await
         .context("get controller login configuration (controller and agent must support the same enrollment protocol)")?
         .into_inner();
-    // The key exists only locally until sign-in completes; its hash is the
-    // browser nonce, which ties the sign-in to this key for the controller.
+    // The key exists only locally until sign-in completes.
     let (device_key, csr) = device_csr()?;
-    let tokens = if controller.device_authorization {
-        device_authorization_login(&config, enrollment).await?
-    } else {
-        let nonce = agentdesktop_proto::enrollment_nonce(&device_key.subject_public_key_info());
-        browser_login(&config, enrollment, callback_listen, open_browser, &nonce).await?
-    };
-    enrollment.set("enrolling").await;
-    complete_enrollment(&mut client, config, &device_key, &csr, tokens).await
+    let sign_in = sign_in(
+        controller,
+        &config,
+        LoginPrompt::Enrollment(enrollment),
+        callback_listen,
+        prompt,
+        &device_key,
+    )
+    .await?;
+    enrollment.set(EnrollmentStatus::ENROLLING).await;
+    complete_enrollment(&client, &device_key, &csr, sign_in).await
 }
 
 /// Enrolls with the operator-signed token at `token_path`; no user signs in.
@@ -322,7 +376,7 @@ pub async fn enroll_with_token(
     warn_if_token_file_is_shared(token_path);
     let token = read_enrollment_token(token_path)?;
     let (device_key, csr) = device_csr()?;
-    enrollment.set("enrolling").await;
+    enrollment.set(EnrollmentStatus::ENROLLING).await;
     let mut request = tonic::Request::new(EnrollDeviceRequest {
         hostname: remote::hostname(),
         certificate_signing_request_der: csr.der().as_ref().to_vec(),
@@ -346,9 +400,7 @@ pub async fn enroll_with_token(
         client_private_key_pem: device_key.serialize_pem(),
         client_certificate_expires_at_unix_seconds: response
             .client_certificate_expires_at_unix_seconds,
-        oauth: None,
-        oauth_token_endpoint: String::new(),
-        oauth_client_id: String::new(),
+        enrollment: Enrollment::EnrollmentToken,
         enrollment_token_sha256: Some(enrollment_token_sha256(&token)),
     })
 }
@@ -392,11 +444,143 @@ fn token_file_is_shared(mode: u32) -> bool {
     mode & 0o077 != 0
 }
 
-async fn browser_login(
-    config: &LoginConfiguration,
+/// Signs a user in on `identity`'s device, which was enrolled with an
+/// enrollment token, and tells the controller (`AttachUser`). The device keeps
+/// its identity; the returned session is the user's.
+pub async fn attach_user(
+    controller: &ControllerConnectionConfig,
+    identity: &Identity,
     enrollment: &EnrollmentState,
     callback_listen: Option<SocketAddr>,
     open_browser: bool,
+) -> anyhow::Result<Session> {
+    let client = remote::client(controller, Some(identity)).await?;
+    let config = client
+        .clone()
+        .get_login_configuration(LoginConfigurationRequest {})
+        .await
+        .context("get controller login configuration")?
+        .into_inner();
+    let device_key = KeyPair::from_pem(&identity.client_private_key_pem)
+        .context("parse device TLS private key")?;
+    let browser_prompt = BrowserPrompt::new(open_browser);
+    let sign_in = sign_in(
+        controller,
+        &config,
+        LoginPrompt::User(enrollment),
+        callback_listen,
+        &browser_prompt,
+        &device_key,
+    )
+    .await?;
+    let body = AttachUserRequest {
+        id_token: sign_in.id_token.clone(),
+    };
+    sign_in
+        .call("user sign-in", body, |request| {
+            let mut client = client.clone();
+            async move { client.attach_user(request).await }
+        })
+        .await
+        .context("sign in user on device")?;
+    Ok(sign_in.session)
+}
+
+/// A sign-in the user completed, which the controller is told about next.
+struct SignIn {
+    /// The session the sign-in starts.
+    session: Session,
+    /// Tells the controller who signed in.
+    id_token: String,
+    authorization: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+
+/// Signs a user in with the controller's identity provider, either in the
+/// browser or with device authorization, depending on the controller
+/// configuration. For a browser sign-in the hash of `device_key` is the
+/// nonce, which ties the sign-in to this device's key for the controller.
+async fn sign_in(
+    controller: &ControllerConnectionConfig,
+    config: &LoginConfiguration,
+    prompt: LoginPrompt<'_>,
+    callback_listen: Option<SocketAddr>,
+    browser_prompt: &BrowserPrompt,
+    device_key: &KeyPair,
+) -> anyhow::Result<SignIn> {
+    let tokens = if controller.device_authorization {
+        device_authorization_login(config, prompt).await?
+    } else {
+        let nonce = agentdesktop_proto::enrollment_nonce(&device_key.subject_public_key_info());
+        browser_login(config, prompt, callback_listen, browser_prompt, &nonce).await?
+    };
+    let signed_in = unix_time_seconds();
+    let id_token = tokens
+        .id_token
+        .context("OIDC token response did not contain an ID token")?;
+    let refresh_token = tokens
+        .refresh_token
+        .context("OIDC token response did not contain a refresh token")?;
+    Ok(SignIn {
+        authorization: format!("Bearer {}", tokens.access_token)
+            .parse()
+            .context("encode OIDC access token")?,
+        id_token,
+        session: Session {
+            id: random_secret(),
+            oauth: OAuthCredentials {
+                access_token: tokens.access_token,
+                refresh_token,
+                expires_at_unix_seconds: signed_in.saturating_add(tokens.expires_in),
+            },
+            token_endpoint: config.token_endpoint.clone(),
+            client_id: config.client_id.clone(),
+        },
+    })
+}
+
+impl SignIn {
+    /// Calls the controller with this sign-in's access token. The call is
+    /// retried while the controller cannot answer and the access token is
+    /// still valid, so an interruption does not send the user back to
+    /// sign-in.
+    async fn call<B, T, F, Fut>(&self, what: &str, body: B, mut send: F) -> Result<T, tonic::Status>
+    where
+        B: Clone,
+        F: FnMut(tonic::Request<B>) -> Fut,
+        Fut: Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+    {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let mut request = tonic::Request::new(body.clone());
+            request
+                .metadata_mut()
+                .insert("authorization", self.authorization.clone());
+            request.set_timeout(Duration::from_secs(15));
+            match send(request).await {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::DeadlineExceeded
+                            | tonic::Code::ResourceExhausted
+                    ) && unix_time_seconds() < self.session.oauth.expires_at_unix_seconds =>
+                {
+                    tracing::warn!(%error, "{what} interrupted; retrying with the same sign-in");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+async fn browser_login(
+    config: &LoginConfiguration,
+    prompt: LoginPrompt<'_>,
+    callback_listen: Option<SocketAddr>,
+    browser_prompt: &BrowserPrompt,
     nonce: &str,
 ) -> anyhow::Result<TokenResponse> {
     let (verifier, challenge) = pkce();
@@ -413,15 +597,13 @@ async fn browser_login(
     authorization_url
         .query_pairs_mut()
         .append_pair("nonce", nonce);
-    enrollment
-        .awaiting_authentication(authorization_url.to_string())
-        .await;
+    prompt.show(authorization_url.to_string(), None).await;
     let authorization_code = wait_for_authorization_code(
         authorization_url.as_str(),
         &redirect_uri,
         state,
         callback_listen,
-        open_browser,
+        browser_prompt,
     )
     .await?;
     let tokens = exchange_authorization_code(
@@ -444,7 +626,7 @@ async fn browser_login(
 
 async fn device_authorization_login(
     config: &LoginConfiguration,
-    enrollment: &EnrollmentState,
+    prompt: LoginPrompt<'_>,
 ) -> anyhow::Result<TokenResponse> {
     let endpoint = Url::parse(&config.device_authorization_endpoint)
         .context("controller's OIDC provider does not support device authorization")?;
@@ -458,10 +640,10 @@ async fn device_authorization_login(
     tracing::info!(
         verification_uri = %device.verification_uri,
         user_code = %device.user_code,
-        "approve device enrollment: open the verification URL on any device and confirm the code"
+        "approve the sign-in: open the verification URL on any device and confirm the code"
     );
-    enrollment
-        .awaiting_device_authorization(verification_url, device.user_code.clone())
+    prompt
+        .show(verification_url, Some(device.user_code.clone()))
         .await;
 
     let interval = device
@@ -514,74 +696,41 @@ fn device_csr() -> anyhow::Result<(KeyPair, CertificateSigningRequest)> {
 }
 
 async fn complete_enrollment(
-    client: &mut FleetAgentClient<Channel>,
-    config: LoginConfiguration,
+    client: &FleetAgentClient<Channel>,
     device_key: &KeyPair,
     csr: &CertificateSigningRequest,
-    tokens: TokenResponse,
-) -> anyhow::Result<Identity> {
-    let login_started = unix_time_seconds();
-    let id_token = tokens
-        .id_token
-        .context("OIDC token response did not contain an ID token")?;
-    let refresh_token = tokens
-        .refresh_token
-        .context("OIDC token response did not contain a refresh token")?;
-
+    sign_in: SignIn,
+) -> anyhow::Result<(Identity, Session)> {
     let body = EnrollDeviceRequest {
         hostname: remote::hostname(),
         certificate_signing_request_der: csr.der().as_ref().to_vec(),
-        credential: Some(Credential::IdToken(id_token)),
+        credential: Some(Credential::IdToken(sign_in.id_token.clone())),
     };
-    let authorization: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
-        format!("Bearer {}", tokens.access_token)
-            .parse()
-            .context("encode OIDC access token")?;
-    let mut delay = Duration::from_secs(1);
-    let response = loop {
-        let mut request = tonic::Request::new(body.clone());
-        request
-            .metadata_mut()
-            .insert("authorization", authorization.clone());
-        request.set_timeout(Duration::from_secs(15));
-        match client.enroll_device(request).await {
-            Ok(response) => break response.into_inner(),
-            Err(error)
-                if matches!(
-                    error.code(),
-                    tonic::Code::Unavailable
-                        | tonic::Code::DeadlineExceeded
-                        | tonic::Code::ResourceExhausted
-                ) && unix_time_seconds() < tokens.expires_in.saturating_add(login_started) =>
-            {
-                tracing::warn!(%error, "device enrollment interrupted; retrying with the same device key");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(30));
-            }
-            Err(error) => return Err(error).context("enroll authenticated device"),
-        }
-    };
+    // A retry also sends the same CSR, so the controller answers it with the
+    // certificate it issued the first time.
+    let response = sign_in
+        .call("device enrollment", body, |request| {
+            let mut client = client.clone();
+            async move { client.enroll_device(request).await }
+        })
+        .await
+        .context("enroll authenticated device")?;
 
     let client_certificate_pem = String::from_utf8(response.client_certificate_pem)
         .context("controller returned a non-UTF-8 device certificate")?;
     if client_certificate_pem.is_empty() {
         anyhow::bail!("controller returned an empty device certificate");
     }
-    Ok(Identity {
+    let identity = Identity {
         device_id: response.device_id,
         client_certificate_pem,
         client_private_key_pem: device_key.serialize_pem(),
         client_certificate_expires_at_unix_seconds: response
             .client_certificate_expires_at_unix_seconds,
-        oauth: Some(OAuthCredentials {
-            access_token: tokens.access_token,
-            refresh_token,
-            expires_at_unix_seconds: login_started.saturating_add(tokens.expires_in),
-        }),
-        oauth_token_endpoint: config.token_endpoint,
-        oauth_client_id: config.client_id,
+        enrollment: Enrollment::UserSignIn,
         enrollment_token_sha256: None,
-    })
+    };
+    Ok((identity, sign_in.session))
 }
 
 pub(crate) async fn exchange_authorization_code(
@@ -704,17 +853,6 @@ pub(crate) async fn poll_device_token(
     }
 }
 
-pub async fn refresh(identity: &mut Identity) -> anyhow::Result<()> {
-    let endpoint = &identity.oauth_token_endpoint;
-    let client_id = &identity.oauth_client_id;
-    let current = identity
-        .oauth
-        .as_ref()
-        .context("device has no OIDC session to refresh")?;
-    let response = refresh_access_token(endpoint, client_id, &current.refresh_token).await?;
-    apply_refreshed_tokens(identity, response)
-}
-
 pub(crate) async fn refresh_access_token(
     endpoint: &str,
     client_id: &str,
@@ -742,22 +880,6 @@ pub(crate) async fn refresh_access_token(
     Ok(response)
 }
 
-fn apply_refreshed_tokens(identity: &mut Identity, response: TokenResponse) -> anyhow::Result<()> {
-    if !response.token_type.eq_ignore_ascii_case("Bearer") {
-        bail!("OIDC token endpoint returned unsupported token type");
-    }
-    let current = identity
-        .oauth
-        .take()
-        .context("device has no OIDC session to refresh")?;
-    identity.oauth = Some(OAuthCredentials {
-        access_token: response.access_token,
-        refresh_token: response.refresh_token.unwrap_or(current.refresh_token),
-        expires_at_unix_seconds: unix_time_seconds().saturating_add(response.expires_in),
-    });
-    Ok(())
-}
-
 fn unix_time_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -770,9 +892,9 @@ pub(crate) async fn wait_for_authorization_code(
     redirect_uri: &Url,
     expected_state: String,
     callback_listen: Option<SocketAddr>,
-    open_browser: bool,
+    prompt: &BrowserPrompt,
 ) -> anyhow::Result<String> {
-    wait_for_authorization_code_with_page(
+    wait_for_authorization_code_with_callback(
         authorization_url,
         redirect_uri,
         expected_state,
@@ -781,7 +903,9 @@ pub(crate) async fn wait_for_authorization_code(
             subscription_available: false,
             github_available: false,
         },
-        open_browser,
+        prompt,
+        None,
+        |url| open::that_detached(url),
     )
     .await?
     .context("required authorization was skipped")
@@ -795,14 +919,16 @@ pub(crate) async fn wait_for_authorization_code_with_page(
     page: AuthorizationPage,
     open_browser: bool,
 ) -> anyhow::Result<Option<String>> {
+    let prompt = BrowserPrompt::new(open_browser);
     wait_for_authorization_code_with_callback(
         authorization_url,
         redirect_uri,
         expected_state,
         callback_listen,
         page,
-        open_browser,
+        &prompt,
         None,
+        |url| open::that_detached(url),
     )
     .await
 }
@@ -816,26 +942,30 @@ pub(crate) async fn wait_for_subscription_authorization_code(
 ) -> anyhow::Result<Option<String>> {
     let prompt_uri =
         Url::parse("http://localhost:51327/callback").expect("valid subscription prompt URI");
+    let prompt = BrowserPrompt::new(open_browser);
     wait_for_authorization_code_with_callback(
         authorization_url,
         &prompt_uri,
         expected_state,
         callback_listen,
         AuthorizationPage::Subscription,
-        open_browser,
+        &prompt,
         Some(provider_callback),
+        |url| open::that_detached(url),
     )
     .await
 }
 
-async fn wait_for_authorization_code_with_callback(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wait_for_authorization_code_with_callback(
     authorization_url: &str,
     redirect_uri: &Url,
     expected_state: String,
     callback_listen: Option<SocketAddr>,
     page: AuthorizationPage,
-    open_browser: bool,
+    prompt: &BrowserPrompt,
     provider_callback: Option<&Url>,
+    open: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     let listener = bind_callback(redirect_uri, callback_listen).await?;
     let provider_listener = match provider_callback {
@@ -891,24 +1021,16 @@ async fn wait_for_authorization_code_with_callback(
     prompt_url.set_query(None);
     prompt_url.set_fragment(None);
     println!("Open this URL to connect Agentdesktop:\n{prompt_url}");
-    if open_browser {
-        tracing::info!(%authorization_url, %prompt_url, "opening Agentdesktop authorization page");
-        // Detached: `open::that` waits for the launcher to exit, and a stuck
-        // `xdg-open` (no display, portal call hanging) would block this runtime
-        // worker with the just-spawned callback server behind it, so the page
-        // the user is told to open never answers.
-        if let Err(error) = open::that_detached(prompt_url.as_str()) {
-            tracing::warn!(%error, "could not open the browser automatically");
-        }
-    } else {
-        tracing::info!(%prompt_url, "continuing in existing Agentdesktop authorization page");
-    }
+    // Detached: a stuck launcher must not block the callback server.
+    prompt.open_with(prompt_url.as_str(), open);
 
     let authorization_code = async {
-        tokio::time::timeout(CALLBACK_TIMEOUT, result_receiver)
+        let result = tokio::time::timeout(CALLBACK_TIMEOUT, result_receiver)
             .await
             .context("timed out waiting for OIDC callback")?
-            .context("OIDC callback server stopped")?
+            .context("OIDC callback server stopped")?;
+        prompt.reset();
+        result
     }
     .await;
     let _ = shutdown_sender.send(());
@@ -1095,10 +1217,133 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        AuthorizationPage, DevicePoll, TokenResponse, apply_refreshed_tokens,
-        classify_device_token_error, continue_subscription_page, poll_device_token,
+        AuthorizationPage, DevicePoll, classify_device_token_error, continue_subscription_page,
+        poll_device_token,
     };
-    use crate::identity::{Identity, OAuthCredentials};
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_browser_launch_can_be_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let redirect = url::Url::parse(&format!("http://{address}/callback")).unwrap();
+        let prompt = super::BrowserPrompt::new(true);
+        let opens = AtomicUsize::new(0);
+
+        for _ in 0..3 {
+            let result = super::wait_for_authorization_code_with_callback(
+                "https://idp.example/authorize",
+                &redirect,
+                "state".to_owned(),
+                None,
+                AuthorizationPage::Identity {
+                    subscription_available: false,
+                    github_available: false,
+                },
+                &prompt,
+                None,
+                |_| {
+                    if opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(std::io::Error::other("browser unavailable"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err());
+        }
+
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn existing_prompt_uses_current_authorization_after_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let redirect = url::Url::parse(&format!("http://{address}/callback")).unwrap();
+        let prompt = super::BrowserPrompt::new(true);
+        let opens = AtomicUsize::new(0);
+        let page = AuthorizationPage::Identity {
+            subscription_available: false,
+            github_available: false,
+        };
+        for authorization_url in ["https://idp.example/old", "https://idp.example/retry"] {
+            let result = super::wait_for_authorization_code_with_callback(
+                authorization_url,
+                &redirect,
+                "old-state".to_owned(),
+                None,
+                page,
+                &prompt,
+                None,
+                |_| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        }
+
+        tokio::time::resume();
+        let flow = super::wait_for_authorization_code_with_callback(
+            "https://idp.example/latest",
+            &redirect,
+            "new-state".to_owned(),
+            None,
+            page,
+            &prompt,
+            None,
+            |_| {
+                opens.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let browser = async {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let response = loop {
+                if let Ok(response) = client
+                    .get(format!("http://{address}/continue"))
+                    .send()
+                    .await
+                {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!(response.headers()["location"], "https://idp.example/latest");
+            let response = client
+                .get(format!(
+                    "http://{address}/callback?code=approved&state=new-state"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(flow, browser)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().as_deref(), Some("approved"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        prompt.open_with("http://localhost/", |_| {
+            opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
 
     #[derive(Clone)]
     struct EnrollmentController {
@@ -1193,6 +1438,20 @@ mod tests {
             &self,
             _: tonic::Request<agentdesktop_proto::fleet::DeviceUsageRequest>,
         ) -> Result<tonic::Response<agentdesktop_proto::fleet::DeviceUsageResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+        async fn attach_user(
+            &self,
+            _: tonic::Request<agentdesktop_proto::fleet::AttachUserRequest>,
+        ) -> Result<tonic::Response<agentdesktop_proto::fleet::AttachUserResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+        async fn detach_user(
+            &self,
+            _: tonic::Request<agentdesktop_proto::fleet::DetachUserRequest>,
+        ) -> Result<tonic::Response<agentdesktop_proto::fleet::DetachUserResponse>, tonic::Status>
         {
             Err(tonic::Status::unimplemented("not used"))
         }
@@ -1360,9 +1619,10 @@ mod tests {
                 .await
                 .unwrap();
             if approved {
-                let identity = result.unwrap();
+                let (identity, session) = result.unwrap();
                 assert_eq!(identity.device_id, "device-1");
-                assert_eq!(identity.oauth.unwrap().access_token, "access-token");
+                assert_eq!(identity.enrollment, super::Enrollment::UserSignIn);
+                assert_eq!(session.oauth.access_token, "access-token");
                 assert_eq!(requests.lock().await.len(), 2);
                 assert_eq!(enrollment.get().await.status, "enrolling");
                 let request = requests.lock().await[0].clone();
@@ -1432,7 +1692,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(identity.device_id, "token-device");
-        assert!(identity.oauth.is_none());
+        assert_eq!(identity.enrollment, super::Enrollment::EnrollmentToken);
         assert!(identity.client_private_key_pem.contains("PRIVATE KEY"));
         server.abort();
     }
@@ -1597,14 +1857,16 @@ mod tests {
                 url::Url::parse(&format!("http://{provider_address}/auth/callback")).unwrap();
             let callback = provider.clone();
             let task = tokio::spawn(async move {
+                let browser = super::BrowserPrompt::new(false);
                 super::wait_for_authorization_code_with_callback(
                     "https://provider.example/authorize",
                     &prompt,
                     "expected-state".to_owned(),
                     None,
                     super::AuthorizationPage::Subscription,
-                    false,
+                    &browser,
                     Some(&callback),
+                    |url| open::that_detached(url),
                 )
                 .await
             });
@@ -1767,39 +2029,5 @@ mod tests {
         assert_eq!(skipped.matches("class=\"check complete\"").count(), 1);
         assert!(skipped.contains("class=\"check skipped\""));
         assert!(skipped.contains("Skipped"));
-    }
-
-    #[test]
-    fn refresh_replaces_rotated_oauth_credentials() {
-        let mut identity = Identity {
-            device_id: "device".to_owned(),
-            client_certificate_pem: "certificate".to_owned(),
-            client_private_key_pem: "key".to_owned(),
-            client_certificate_expires_at_unix_seconds: u64::MAX,
-            oauth: Some(OAuthCredentials {
-                access_token: "old-access".to_owned(),
-                refresh_token: "old-refresh".to_owned(),
-                expires_at_unix_seconds: 0,
-            }),
-            oauth_token_endpoint: "https://idp.example/token".to_owned(),
-            oauth_client_id: "client".to_owned(),
-            enrollment_token_sha256: None,
-        };
-
-        apply_refreshed_tokens(
-            &mut identity,
-            TokenResponse {
-                access_token: "new-access".to_owned(),
-                id_token: None,
-                refresh_token: Some("new-refresh".to_owned()),
-                expires_in: 600,
-                token_type: "Bearer".to_owned(),
-            },
-        )
-        .unwrap();
-        let oauth = identity.oauth.unwrap();
-        assert_eq!(oauth.access_token, "new-access");
-        assert_eq!(oauth.refresh_token, "new-refresh");
-        assert!(oauth.expires_at_unix_seconds > 0);
     }
 }

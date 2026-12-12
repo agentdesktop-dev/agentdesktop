@@ -1,5 +1,9 @@
 use anyhow::Context;
-use sqlx::{AnyPool, any::AnyPoolOptions};
+use sqlx::{
+    AnyPool,
+    any::AnyPoolOptions,
+    migrate::{Migration, Migrator},
+};
 use std::{collections::BTreeMap, path::PathBuf};
 
 use agentdesktop_core::model::{LocalModel, McpServer, ModelRuntime, Skill};
@@ -13,6 +17,9 @@ use crate::{
     oidc::{CompletedEnrollment, EnrolledUser, EnrollmentCredential},
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+pub mod audit;
 
 #[derive(Clone)]
 pub struct Database {
@@ -22,6 +29,31 @@ pub struct Database {
 pub struct DevicePrincipal {
     pub user: Option<EnrolledUser>,
     pub enrollment_token: Option<EnrollmentToken>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DaemonConfigAuthor {
+    pub kind: String,
+    pub issuer: String,
+    pub subject: String,
+    pub client_id: Option<String>,
+    pub display: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DaemonConfigRevisionSummary {
+    pub revision: i64,
+    pub sha256: String,
+    pub created_at: i64,
+    pub author: DaemonConfigAuthor,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DaemonConfigRevision {
+    #[serde(flatten)]
+    pub summary: DaemonConfigRevisionSummary,
+    pub yaml: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -38,6 +70,8 @@ pub struct DeviceSummary {
     /// Readable name of the user who enrolled the device (their email, else
     /// their preferred username, else their name), when the identity provider
     /// supplied one. Only this derived value is returned, never the raw claims.
+    /// On a device enrolled with an enrollment token, the `enrolled_by_*`
+    /// fields name the user signed in on it, if any.
     pub enrolled_by_name: Option<String>,
     /// Issuer of the enrollment token the device enrolled with, if any.
     pub enrollment_token_issuer: Option<String>,
@@ -70,6 +104,72 @@ struct DeviceRow {
     config_error: Option<String>,
     config_updated_at: Option<i64>,
     discovery_count: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct DaemonConfigRevisionRow {
+    revision: i64,
+    yaml: String,
+    sha256: String,
+    created_at: i64,
+    author_kind: String,
+    author_issuer: String,
+    author_subject: String,
+    author_client_id: Option<String>,
+    author_display: Option<String>,
+    message: String,
+}
+
+impl From<DaemonConfigRevisionRow> for DaemonConfigRevision {
+    fn from(row: DaemonConfigRevisionRow) -> Self {
+        Self {
+            summary: DaemonConfigRevisionSummary {
+                revision: row.revision,
+                sha256: row.sha256,
+                created_at: row.created_at,
+                author: DaemonConfigAuthor {
+                    kind: row.author_kind,
+                    issuer: row.author_issuer,
+                    subject: row.author_subject,
+                    client_id: row.author_client_id,
+                    display: row.author_display,
+                },
+                message: row.message,
+            },
+            yaml: row.yaml,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct DaemonConfigRevisionSummaryRow {
+    revision: i64,
+    sha256: String,
+    created_at: i64,
+    author_kind: String,
+    author_issuer: String,
+    author_subject: String,
+    author_client_id: Option<String>,
+    author_display: Option<String>,
+    message: String,
+}
+
+impl From<DaemonConfigRevisionSummaryRow> for DaemonConfigRevisionSummary {
+    fn from(row: DaemonConfigRevisionSummaryRow) -> Self {
+        Self {
+            revision: row.revision,
+            sha256: row.sha256,
+            created_at: row.created_at,
+            author: DaemonConfigAuthor {
+                kind: row.author_kind,
+                issuer: row.author_issuer,
+                subject: row.author_subject,
+                client_id: row.author_client_id,
+                display: row.author_display,
+            },
+            message: row.message,
+        }
+    }
 }
 
 impl From<DeviceRow> for DeviceSummary {
@@ -279,15 +379,42 @@ pub(crate) fn readable_name(idp_claims: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Every file in `migrations/`. Most run on every database; see [`migrator`].
+static MIGRATIONS: Migrator = sqlx::migrate!();
+
+/// Database-specific migration files end in `_sqlite` or `_postgres` (e.g.
+/// `0007_admin_audit_sqlite.sql` and `0007_admin_audit_postgres.sql`, with the same
+/// version) and run only on that database. All other files run on both.
+fn migrator(url: &str) -> anyhow::Result<Migrator> {
+    let backend = if url.starts_with("postgres") {
+        "postgres"
+    } else if url.starts_with("sqlite") {
+        "sqlite"
+    } else {
+        anyhow::bail!("unsupported database URL; expected sqlite: or postgres:");
+    };
+    let applies = |migration: &&Migration| match ["sqlite", "postgres"]
+        .into_iter()
+        .find(|only| migration.description.ends_with(&format!(" {only}")))
+    {
+        Some(only) => only == backend,
+        None => true,
+    };
+    Ok(Migrator::with_migrations(
+        MIGRATIONS.iter().filter(applies).cloned().collect(),
+    ))
+}
+
 impl Database {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        let migrator = migrator(url)?;
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(10)
             .connect(url)
             .await
             .with_context(|| format!("connect to database {url}"))?;
-        sqlx::migrate!()
+        migrator
             .run(&pool)
             .await
             .context("run database migrations")?;
@@ -303,13 +430,154 @@ impl Database {
         UsageStore::new(self.pool.clone())
     }
 
+    pub async fn latest_daemon_config(&self) -> anyhow::Result<Option<DaemonConfigRevision>> {
+        let mut connection = self.pool.acquire().await?;
+        Self::latest_daemon_config_in(&mut connection).await
+    }
+
+    pub async fn latest_daemon_config_in(
+        connection: &mut sqlx::AnyConnection,
+    ) -> anyhow::Result<Option<DaemonConfigRevision>> {
+        let row: Option<DaemonConfigRevisionRow> = sqlx::query_as(
+            "SELECT revision, yaml, sha256, created_at, author_kind, author_issuer,
+                    author_subject, author_client_id, author_display, message
+             FROM daemon_config_revisions ORDER BY revision DESC LIMIT 1",
+        )
+        .fetch_optional(connection)
+        .await
+        .context("load latest daemon configuration revision")?;
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn latest_daemon_config_revision(&self) -> anyhow::Result<Option<i64>> {
+        sqlx::query_scalar("SELECT MAX(revision) FROM daemon_config_revisions")
+            .fetch_one(&self.pool)
+            .await
+            .context("load latest daemon configuration revision number")
+    }
+
+    pub async fn daemon_config_revision(
+        &self,
+        revision: i64,
+    ) -> anyhow::Result<Option<DaemonConfigRevision>> {
+        let row: Option<DaemonConfigRevisionRow> = sqlx::query_as(
+            "SELECT revision, yaml, sha256, created_at, author_kind, author_issuer,
+                    author_subject, author_client_id, author_display, message
+             FROM daemon_config_revisions WHERE revision = $1",
+        )
+        .bind(revision)
+        .fetch_optional(&self.pool)
+        .await
+        .context("load daemon configuration revision")?;
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn list_daemon_config_revisions(
+        &self,
+        before: Option<i64>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<DaemonConfigRevisionSummary>> {
+        let rows: Vec<DaemonConfigRevisionSummaryRow> = sqlx::query_as(
+            "SELECT revision, sha256, created_at, author_kind, author_issuer,
+                    author_subject, author_client_id, author_display, message
+             FROM daemon_config_revisions
+             WHERE $1 IS NULL OR revision < $1
+             ORDER BY revision DESC LIMIT $2",
+        )
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("list daemon configuration revisions")?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Inserts the next revision only if `base_revision` is still current.
+    /// Returns `None` when another writer changed the latest revision first.
+    pub async fn insert_daemon_config_revision(
+        &self,
+        base_revision: i64,
+        yaml: &str,
+        author: &DaemonConfigAuthor,
+        message: &str,
+    ) -> anyhow::Result<Option<DaemonConfigRevision>> {
+        let mut connection = self.pool.acquire().await?;
+        Self::insert_daemon_config_revision_in(
+            &mut connection,
+            base_revision,
+            yaml,
+            author,
+            message,
+            false,
+        )
+        .await
+    }
+
+    pub async fn insert_daemon_config_revision_in(
+        connection: &mut sqlx::AnyConnection,
+        base_revision: i64,
+        yaml: &str,
+        author: &DaemonConfigAuthor,
+        message: &str,
+        skip_unchanged: bool,
+    ) -> anyhow::Result<Option<DaemonConfigRevision>> {
+        let next_revision = base_revision
+            .checked_add(1)
+            .context("daemon configuration revision overflow")?;
+        let created_at = unix_time_seconds();
+        let sha256 = Sha256::digest(yaml.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let result = sqlx::query(
+            "INSERT INTO daemon_config_revisions (
+                 revision, yaml, sha256, created_at, author_kind, author_issuer,
+                 author_subject, author_client_id, author_display, message
+             )
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+             WHERE COALESCE((SELECT MAX(revision) FROM daemon_config_revisions), 0) = $11
+               AND ($12 = 0 OR NOT EXISTS (
+                   SELECT 1 FROM daemon_config_revisions WHERE revision = $11 AND yaml = $2
+               ))
+             ON CONFLICT(revision) DO NOTHING",
+        )
+        .bind(next_revision)
+        .bind(yaml)
+        .bind(&sha256)
+        .bind(created_at)
+        .bind(&author.kind)
+        .bind(&author.issuer)
+        .bind(&author.subject)
+        .bind(&author.client_id)
+        .bind(&author.display)
+        .bind(message)
+        .bind(base_revision)
+        .bind(i64::from(skip_unchanged))
+        .execute(connection)
+        .await
+        .context("insert daemon configuration revision")?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(DaemonConfigRevision {
+            summary: DaemonConfigRevisionSummary {
+                revision: next_revision,
+                sha256,
+                created_at,
+                author: author.clone(),
+                message: message.to_owned(),
+            },
+            yaml: yaml.to_owned(),
+        }))
+    }
+
     pub async fn enroll_device(
         &self,
         device_id: &str,
         hostname: &str,
         enrolled_by_issuer: &str,
         enrolled_by_subject: &str,
-        idp_claims: Option<&BTreeMap<String, serde_json::Value>>,
+        idp_claims: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> anyhow::Result<()> {
         let idp_claims_json = idp_claims
             .map(serde_json::to_string)
@@ -350,8 +618,10 @@ impl Database {
 
     /// Commits the device and its retry receipt together. Concurrent enrollments
     /// for the same principal/key return the first committed certificate.
+    /// Runs in the caller's transaction, which also records the enrollment's
+    /// audit completion (see `AuditLog::mutate`).
     pub async fn finish_enrollment(
-        &self,
+        transaction: &mut sqlx::AnyConnection,
         completed: &CompletedEnrollment,
         response: &agentdesktop_proto::fleet::EnrollResponse,
     ) -> anyhow::Result<agentdesktop_proto::fleet::EnrollResponse> {
@@ -369,7 +639,6 @@ impl Database {
             response.client_certificate_expires_at_unix_seconds,
         ))
         .context("encode device enrollment receipt")?;
-        let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO devices
                 (id, hostname, created_at, last_seen_at, enrolled_by_issuer,
@@ -401,9 +670,7 @@ impl Database {
                 .bind(&response.device_id)
                 .fetch_one(&mut *transaction)
                 .await?;
-        let response = decode_enrollment_receipt(&receipt)?;
-        transaction.commit().await?;
-        Ok(response)
+        decode_enrollment_receipt(&receipt)
     }
 
     pub async fn device_principal(&self, device_id: &str) -> anyhow::Result<DevicePrincipal> {
@@ -442,6 +709,35 @@ impl Database {
                 .zip(token_id)
                 .map(|(issuer, id)| EnrollmentToken { issuer, id }),
         })
+    }
+
+    /// Sets the user signed in on a device that was enrolled with an
+    /// enrollment token, or clears it with `None`.
+    pub async fn set_device_user(
+        &self,
+        device_id: &str,
+        user: Option<&EnrolledUser>,
+    ) -> anyhow::Result<()> {
+        let idp_claims = user
+            .map(|user| serde_json::to_string(&user.idp_claims))
+            .transpose()
+            .context("encode verified IdP claims")?;
+        let updated = sqlx::query(
+            "UPDATE devices
+             SET enrolled_by_issuer = $2, enrolled_by_subject = $3, idp_claims_json = $4
+             WHERE id = $1 AND enrollment_token_issuer IS NOT NULL",
+        )
+        .bind(device_id)
+        .bind(user.map_or("", |user| &user.issuer))
+        .bind(user.map_or("", |user| &user.subject))
+        .bind(idp_claims)
+        .execute(&self.pool)
+        .await
+        .context("update device user")?;
+        if updated.rows_affected() == 0 {
+            anyhow::bail!("device {device_id} was not enrolled with an enrollment token");
+        }
+        Ok(())
     }
 
     pub async fn list_devices(&self) -> anyhow::Result<Vec<DeviceSummary>> {
@@ -571,10 +867,42 @@ impl Database {
         }))
     }
 
-    pub async fn delete_device(&self, device_id: &str) -> anyhow::Result<bool> {
+    /// Closes the connection pool; later queries fail. Lets tests simulate the
+    /// database going away.
+    #[cfg(test)]
+    pub(crate) async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Counts the MCP servers and skills reported across all devices.
+    pub async fn inventory_totals(&self) -> anyhow::Result<(usize, usize)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT mcp_servers_json, skills_json FROM discoveries")
+                .fetch_all(&self.pool)
+                .await
+                .context("load inventory for metrics")?;
+        let count = |json: &str| {
+            serde_json::from_str::<Vec<serde::de::IgnoredAny>>(json)
+                .map(|items| items.len())
+                .context("count reported inventory")
+        };
+        let (mut mcp_servers, mut skills) = (0, 0);
+        for (mcp_servers_json, skills_json) in &rows {
+            mcp_servers += count(mcp_servers_json)?;
+            skills += count(skills_json)?;
+        }
+        Ok((mcp_servers, skills))
+    }
+
+    /// Runs in the caller's transaction, which also records the deletion's audit
+    /// completion (see `Context::mutate`).
+    pub async fn delete_device(
+        connection: &mut sqlx::AnyConnection,
+        device_id: &str,
+    ) -> anyhow::Result<bool> {
         let result = sqlx::query("DELETE FROM devices WHERE id = $1")
             .bind(device_id)
-            .execute(&self.pool)
+            .execute(connection)
             .await
             .context("delete device")?;
         Ok(result.rows_affected() > 0)
@@ -772,7 +1100,7 @@ impl Database {
         &self,
         device_id: &str,
         telemetry: &TelemetryEvent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<&'static str> {
         let (event_type, payload) =
             match telemetry.event.as_ref().context("telemetry has no event")? {
                 telemetry_event::Event::SessionNew(event) => {
@@ -833,7 +1161,7 @@ impl Database {
         .execute(&self.pool)
         .await
         .context("store telemetry event")?;
-        Ok(())
+        Ok(event_type)
     }
 
     async fn recent_telemetry(
@@ -890,7 +1218,38 @@ mod tests {
         ProgramState, ProgramStatus, Skill, TelemetryEvent, ToolUseEvent, telemetry_event,
     };
 
-    use super::{Database, readable_name};
+    use super::{DaemonConfigAuthor, Database, readable_name};
+
+    #[test]
+    fn each_database_runs_shared_and_its_own_migrations_once_per_version() {
+        for (url, own, other) in [
+            (
+                "sqlite://controller.db",
+                "admin audit sqlite",
+                "admin audit postgres",
+            ),
+            (
+                "postgres://localhost/controller",
+                "admin audit postgres",
+                "admin audit sqlite",
+            ),
+        ] {
+            let migrator = super::migrator(url).unwrap();
+            let descriptions: Vec<_> = migrator.iter().map(|m| m.description.as_ref()).collect();
+            assert!(descriptions.contains(&"controller"), "{url}");
+            assert!(descriptions.contains(&own), "{url}");
+            assert!(!descriptions.contains(&other), "{url}");
+            let mut versions: Vec<_> = migrator.iter().map(|m| m.version).collect();
+            let count = versions.len();
+            versions.dedup();
+            assert_eq!(
+                versions.len(),
+                count,
+                "{url} has two migrations with one version"
+            );
+        }
+        assert!(super::migrator("mysql://localhost/controller").is_err());
+    }
 
     #[tokio::test]
     async fn persists_device_inventory_and_telemetry() {
@@ -901,7 +1260,7 @@ mod tests {
         let database = Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
             .await
             .expect("connect test database");
-        let idp_claims = BTreeMap::from([
+        let idp_claims = serde_json::Map::from_iter([
             ("sub".to_owned(), serde_json::json!("subject")),
             ("email".to_owned(), serde_json::json!("john@example.com")),
         ]);
@@ -1013,6 +1372,112 @@ mod tests {
         (database, path)
     }
 
+    #[tokio::test]
+    async fn daemon_config_revisions_are_conditional_and_append_only() {
+        let (database, path) = test_database("daemon-config-revisions").await;
+        let author = DaemonConfigAuthor {
+            kind: "human".to_owned(),
+            issuer: "https://idp.example".to_owned(),
+            subject: "admin-1".to_owned(),
+            client_id: None,
+            display: Some("admin@example.com".to_owned()),
+        };
+        let first = database
+            .insert_daemon_config_revision(0, "programs: {}\n", &author, "Initial configuration")
+            .await
+            .expect("insert initial revision")
+            .expect("initial revision inserted");
+        assert_eq!(first.summary.revision, 1);
+        assert_eq!(
+            first.summary.sha256,
+            "1293e6277fd6f4b0db8d0b1630d758cb93e23df817c9fd3f2877b5f2639e18b1"
+        );
+        assert_eq!(
+            first.summary.author.display.as_deref(),
+            Some("admin@example.com")
+        );
+
+        assert!(
+            database
+                .insert_daemon_config_revision(0, "programs: {}\n", &author, "")
+                .await
+                .expect("stale revision check")
+                .is_none()
+        );
+        let second = database
+            .insert_daemon_config_revision(1, "programs:\n  claudeCode: {}\n", &author, "Enable")
+            .await
+            .expect("insert second revision")
+            .expect("second revision inserted");
+        assert_eq!(second.summary.revision, 2);
+
+        let history = database
+            .list_daemon_config_revisions(None, 10)
+            .await
+            .expect("list history");
+        assert_eq!(
+            history
+                .iter()
+                .map(|revision| revision.revision)
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert!(
+            database
+                .daemon_config_revision(1)
+                .await
+                .expect("read old revision")
+                .is_some()
+        );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn concurrent_daemon_config_saves_from_one_base_have_one_winner() {
+        let (database, path) = test_database("daemon-config-concurrent").await;
+        let author = DaemonConfigAuthor {
+            kind: "human".to_owned(),
+            issuer: "https://idp.example".to_owned(),
+            subject: "admin-1".to_owned(),
+            client_id: None,
+            display: None,
+        };
+        database
+            .insert_daemon_config_revision(0, "programs: {}\n", &author, "")
+            .await
+            .expect("seed first revision")
+            .expect("first revision inserted");
+
+        let (left, right) = tokio::join!(
+            database.insert_daemon_config_revision(
+                1,
+                "programs:\n  claudeCode: {}\n",
+                &author,
+                "left"
+            ),
+            database.insert_daemon_config_revision(1, "programs:\n  codex: {}\n", &author, "right")
+        );
+        let left = left.expect("left save");
+        let right = right.expect("right save");
+        assert_eq!(
+            usize::from(left.is_some()) + usize::from(right.is_some()),
+            1
+        );
+        assert_eq!(
+            database
+                .list_daemon_config_revisions(None, 10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn readable_name_prefers_email_then_username_then_name() {
         let all = r#"{"email":"a@x.io","preferred_username":"alex","name":"Alex A"}"#;
@@ -1044,7 +1509,7 @@ mod tests {
     #[tokio::test]
     async fn the_device_list_and_detail_name_who_enrolled_the_device() {
         let (database, path) = test_database("owner-name").await;
-        let claims = BTreeMap::from([
+        let claims = serde_json::Map::from_iter([
             ("sub".to_owned(), serde_json::json!("subject-2")),
             ("email".to_owned(), serde_json::json!("alex@example.com")),
             ("groups".to_owned(), serde_json::json!(["admins"])),
@@ -1098,23 +1563,23 @@ mod tests {
         };
 
         let (database, path) = test_database("enrollment-token").await;
-        database
-            .finish_enrollment(
-                &CompletedEnrollment {
-                    hostname: "kiosk".to_owned(),
-                    credential: EnrollmentCredential::Token(EnrollmentToken {
-                        issuer: "jamf".to_owned(),
-                        id: "batch-1".to_owned(),
-                    }),
-                },
-                &agentdesktop_proto::fleet::EnrollResponse {
-                    device_id: "token-device".to_owned(),
-                    client_certificate_pem: b"certificate".to_vec(),
-                    client_certificate_expires_at_unix_seconds: 1,
-                },
-            )
-            .await
-            .expect("enroll a device with a token");
+        Database::finish_enrollment(
+            &mut database.pool().acquire().await.unwrap(),
+            &CompletedEnrollment {
+                hostname: "kiosk".to_owned(),
+                credential: EnrollmentCredential::Token(EnrollmentToken {
+                    issuer: "jamf".to_owned(),
+                    id: "batch-1".to_owned(),
+                }),
+            },
+            &agentdesktop_proto::fleet::EnrollResponse {
+                device_id: "token-device".to_owned(),
+                client_certificate_pem: b"certificate".to_vec(),
+                client_certificate_expires_at_unix_seconds: 1,
+            },
+        )
+        .await
+        .expect("enroll a device with a token");
 
         let devices = database.list_devices().await.expect("list devices");
         let token_device = devices
@@ -1146,6 +1611,55 @@ mod tests {
             detail.device.enrollment_token_id.as_deref(),
             Some("batch-1")
         );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_device_list_tells_a_signed_in_user_from_who_enrolled_the_device() {
+        let (database, path) = test_database("token-user").await;
+        sqlx::query("UPDATE devices SET enrollment_token_issuer = 'operator' WHERE id = 'device'")
+            .execute(database.pool())
+            .await
+            .expect("mark the device as enrolled with a token");
+        let user = crate::oidc::EnrolledUser {
+            issuer: "issuer".to_owned(),
+            subject: "subject-3".to_owned(),
+            idp_claims: serde_json::Map::from_iter([(
+                "email".to_owned(),
+                serde_json::json!("sam@example.com"),
+            )]),
+        };
+        database
+            .set_device_user("device", Some(&user))
+            .await
+            .expect("sign in a user");
+
+        let devices = database.list_devices().await.expect("list devices");
+        assert_eq!(
+            devices[0].enrollment_token_issuer.as_deref(),
+            Some("operator")
+        );
+        assert_eq!(
+            devices[0].enrolled_by_name.as_deref(),
+            Some("sam@example.com")
+        );
+
+        database
+            .set_device_user("device", None)
+            .await
+            .expect("sign the user out");
+        let detail = database
+            .get_device("device")
+            .await
+            .expect("load device")
+            .expect("device exists");
+        assert_eq!(
+            detail.device.enrollment_token_issuer.as_deref(),
+            Some("operator")
+        );
+        assert_eq!(detail.device.enrolled_by_name, None);
 
         drop(database);
         let _ = std::fs::remove_file(path);
@@ -1421,8 +1935,7 @@ mod tests {
         assert_eq!(count_rows().await, 1);
 
         assert!(
-            database
-                .delete_device("device")
+            Database::delete_device(&mut database.pool().acquire().await.unwrap(), "device")
                 .await
                 .expect("delete device")
         );

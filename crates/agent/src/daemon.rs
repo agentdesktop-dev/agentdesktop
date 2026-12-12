@@ -38,7 +38,7 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use crate::windows_security::SecurityDescriptor;
 use crate::{
     api, enrollment::EnrollmentState, gateway_oidc, inventory_watch::InventoryWatch, llm_proxy,
-    reconcile, remote, secure_fs,
+    reconcile, remote, secure_fs, session::SignIn,
 };
 
 #[cfg(unix)]
@@ -86,6 +86,7 @@ struct ResolvedDaemonArgs {
     codex: ResolvedToolConfigPath,
     open_code: ResolvedOpenCodeStartupConfig,
     grok: ResolvedToolConfigPath,
+    cursor: ResolvedCursorStartupConfig,
     /// The Copilot CLI providers file; `None` in system mode (user-only program).
     copilot_providers: Option<PathBuf>,
     /// VS Code's `chatLanguageModels.json`; `None` in system mode (user-only program).
@@ -108,6 +109,11 @@ struct ResolvedToolConfigPath {
 struct ResolvedClaudeDesktopStartupConfig {
     config: PathBuf,
     credential_helper: PathBuf,
+}
+
+struct ResolvedCursorStartupConfig {
+    policy: Option<PathBuf>,
+    hooks: PathBuf,
 }
 
 struct ResolvedOpenCodeStartupConfig {
@@ -179,7 +185,7 @@ impl DaemonArgs {
                 state_dir: startup
                     .state_dir
                     .unwrap_or_else(|| PathBuf::from(agentdesktop_core::DEFAULT_STATE_DIR)),
-                socket,
+                socket: absolute_socket(socket)?,
                 oidc_callback_listen: startup.oidc_callback_listen,
                 llm_proxy_listen: None,
                 llm_proxy_client_id: llm_proxy_client_id.clone(),
@@ -222,6 +228,7 @@ impl DaemonArgs {
                         .config
                         .unwrap_or_else(reconcile::default_grok_managed_config_path),
                 },
+                cursor: resolve_cursor(startup.cursor),
                 copilot_providers: {
                     if startup.copilot.config.is_some() {
                         bail!("daemon.copilot.config requires --user (or daemon.user: true)");
@@ -256,11 +263,13 @@ impl DaemonArgs {
         let state_dir = startup
             .state_dir
             .unwrap_or_else(|| state_home.join("agentdesktop"));
-        let socket = if startup.socket.is_none() && socket == Path::new(DEFAULT_SOCKET_PATH) {
-            user_socket_path(&state_dir)
-        } else {
-            socket
-        };
+        let socket = absolute_socket(
+            if startup.socket.is_none() && socket == Path::new(DEFAULT_SOCKET_PATH) {
+                user_socket_path(&state_dir)
+            } else {
+                socket
+            },
+        )?;
         let claude_desktop_settings = user_claude_desktop_settings(&home, &config_home);
         Ok(ResolvedDaemonArgs {
             user: true,
@@ -312,6 +321,8 @@ impl DaemonArgs {
                         .join("managed_config.toml")
                 }),
             },
+            // Cursor is managed in system mode only; a user daemon skips it.
+            cursor: resolve_cursor(startup.cursor),
             copilot_providers: Some(match startup.copilot.config {
                 Some(path) => path,
                 None => reconcile::default_copilot_providers_path()?,
@@ -421,6 +432,14 @@ fn home_directory() -> anyhow::Result<PathBuf> {
         .context("--user requires HOME or USERPROFILE")
 }
 
+/// The socket path is written into the credential helper commands of managed
+/// tools, and each tool runs its helper from its own working directory. A path
+/// relative to the daemon's directory would point those helpers somewhere else.
+fn absolute_socket(socket: PathBuf) -> anyhow::Result<PathBuf> {
+    std::path::absolute(&socket)
+        .with_context(|| format!("resolve daemon.socket {}", socket.display()))
+}
+
 #[cfg(unix)]
 fn user_socket_path(state_dir: &Path) -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -432,6 +451,17 @@ fn user_socket_path(state_dir: &Path) -> PathBuf {
 #[cfg(windows)]
 fn user_socket_path(_state_dir: &std::path::Path) -> PathBuf {
     PathBuf::from(DEFAULT_SOCKET_PATH)
+}
+
+fn resolve_cursor(startup: config::CursorStartupConfig) -> ResolvedCursorStartupConfig {
+    ResolvedCursorStartupConfig {
+        policy: startup
+            .config
+            .or_else(reconcile::default_cursor_policy_path),
+        hooks: startup
+            .hooks
+            .unwrap_or_else(reconcile::default_cursor_hooks_path),
+    }
 }
 
 fn user_claude_desktop_settings(_home: &Path, _config_home: &Path) -> PathBuf {
@@ -529,6 +559,8 @@ where
         args.open_code.config.clone(),
         args.open_code.plugin.clone(),
         args.grok.config.clone(),
+        args.cursor.policy.clone(),
+        args.cursor.hooks.clone(),
         args.copilot_providers.clone(),
         args.vscode_chat_models.clone(),
         args.vscode_settings.clone(),
@@ -683,6 +715,16 @@ where
         ));
     }
     let has_controller = config.controller.is_some();
+    let sign_in = config.controller.clone().map(|controller| {
+        SignIn::new(
+            controller,
+            args.state_dir.clone(),
+            enrollment.clone(),
+            args.oidc_callback_listen,
+            // As for enrollment: a system-mode daemon's browser is not the user's.
+            args.user,
+        )
+    });
     let state = api::AppState {
         config,
         daemon_info,
@@ -693,6 +735,7 @@ where
         oidc_callback_listen: args.oidc_callback_listen,
         telemetry,
         logout,
+        sign_in,
         usage: usage_store,
         programs: Some(program_control),
     };
@@ -1747,6 +1790,7 @@ programs:
             oidc_callback_listen: None,
             telemetry: None,
             logout: None,
+            sign_in: None,
             usage: None,
             programs: None,
         });
@@ -1886,6 +1930,7 @@ programs:
             oidc_callback_listen: None,
             telemetry: None,
             logout: None,
+            sign_in: None,
             usage: store,
             programs: None,
         });
@@ -1972,6 +2017,7 @@ programs:
             oidc_callback_listen: None,
             telemetry: None,
             logout: None,
+            sign_in: None,
             usage: None,
             programs: None,
         });
@@ -2328,6 +2374,38 @@ programs:
             Ok(_) => panic!("resolve succeeded unexpectedly"),
             Err(error) => error,
         }
+    }
+
+    fn resolved_socket(user: bool, socket: Option<&str>) -> PathBuf {
+        let startup = config::DaemonStartupConfig {
+            socket: socket.map(PathBuf::from),
+            ..Default::default()
+        };
+        match daemon_args(user).resolve(
+            startup,
+            PathBuf::from("config.yaml"),
+            PathBuf::from(DEFAULT_SOCKET_PATH),
+        ) {
+            Ok(resolved) => resolved.socket,
+            Err(error) => panic!("resolve failed: {error:#}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_socket_is_resolved_against_the_daemon_directory() {
+        let expected = std::env::current_dir().unwrap().join("ad.sock");
+        assert_eq!(resolved_socket(false, Some("ad.sock")), expected);
+        assert_eq!(resolved_socket(true, Some("ad.sock")), expected);
+    }
+
+    #[test]
+    fn an_absolute_or_default_socket_is_kept() {
+        let absolute = std::env::temp_dir().join("ad.sock");
+        assert_eq!(resolved_socket(false, absolute.to_str()), absolute,);
+        assert_eq!(
+            resolved_socket(false, None),
+            PathBuf::from(DEFAULT_SOCKET_PATH)
+        );
     }
 
     fn startup_with_llm_proxy(listen: &str) -> config::DaemonStartupConfig {

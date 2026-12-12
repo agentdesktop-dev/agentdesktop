@@ -6,11 +6,16 @@ import { ApiError, AuthProvider, useAuth } from "./auth";
 import { ControllerShell } from "./components/ControllerShell";
 import { SessionScreen } from "./components/SessionScreen";
 import { ErrorState, NotFound, PageSkeleton } from "./components/ViewStates";
+import { readDeviceQuery, writeDeviceQuery } from "./deviceFilters";
 import type { ControllerExtension } from "./extensions";
 import { navigate, usePath } from "./router";
 import type {
   ActiveDaemonConfig,
+  AuditPage as AuditPageData,
   ControllerSettings,
+  DaemonConfigRevision,
+  DaemonConfigRevisionList,
+  DaemonConfigRevisionSummary,
   Device,
   DeviceDetail,
   Overview,
@@ -18,7 +23,9 @@ import type {
   UsageReport,
 } from "./types";
 import { type UsageFilters, usageDimensions } from "./usage";
+import { AuditView } from "./views/AuditView";
 import { ConfigurationView } from "./views/ConfigurationView";
+import { DatabaseConfigurationEditor } from "./views/DatabaseConfigurationEditor";
 import { DevicesView } from "./views/DevicesView";
 import { DeviceView } from "./views/DeviceView";
 import { OverviewView } from "./views/OverviewView";
@@ -108,6 +115,7 @@ function ControllerRoute({
   }
   if (path === "/configuration") return <ConfigurationPage />;
   if (path === "/usage") return <UsagePage />;
+  if (path === "/audit") return <AuditPage />;
   if (path === "/settings") return <SettingsPage />;
   return <NotFound />;
 }
@@ -121,11 +129,23 @@ function OverviewPage() {
 
 function DevicesPage() {
   const query = useApi<Device[]>("/api/v1/devices");
+  const [initialQuery] = useState(() =>
+    readDeviceQuery(window.location.search),
+  );
   return (
     <DevicesView
       devices={query.data ?? []}
       error={query.error}
       loading={query.loading}
+      initialQuery={initialQuery}
+      onQueryChange={(next) => {
+        const search = writeDeviceQuery(next);
+        window.history.replaceState(
+          null,
+          "",
+          search ? `/devices?${search}` : "/devices",
+        );
+      }}
     />
   );
 }
@@ -266,7 +286,11 @@ function UsagePage() {
   );
 
   useEffect(() => {
-    window.history.replaceState(null, "", `/usage?${pageSearch}`);
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `/usage?${pageSearch}`,
+    );
   }, [pageSearch]);
 
   return (
@@ -290,9 +314,209 @@ function UsagePage() {
   );
 }
 
+function AuditPage() {
+  const { request } = useAuth();
+  const first = useApi<AuditPageData>("/api/v1/audit");
+  const [older, setOlder] = useState<AuditPageData | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const nextBefore = older ? older.next_before : first.data?.next_before;
+
+  async function loadMore() {
+    if (nextBefore == null || loadingMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const response = await request(`/api/v1/audit?before=${nextBefore}`);
+      const page = (await response.json()) as AuditPageData;
+      setOlder((current) => ({
+        events: [...(current?.events ?? []), ...page.events],
+        next_before: page.next_before,
+      }));
+    } catch (error) {
+      setLoadMoreError(
+        error instanceof Error ? error.message : "Could not load older events",
+      );
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  return (
+    <AuditView
+      events={[...(first.data?.events ?? []), ...(older?.events ?? [])]}
+      error={first.error}
+      loading={first.loading}
+      hasMore={nextBefore != null}
+      loadingMore={loadingMore}
+      loadMoreError={loadMoreError}
+      onLoadMore={loadMore}
+    />
+  );
+}
+
+const ROLLOUT_POLL_LIMIT_MS = 5 * 60_000;
+
 function ConfigurationPage() {
+  const { request, session } = useAuth();
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [devicesRefreshKey, setDevicesRefreshKey] = useState(0);
+  const [selectedRevision, setSelectedRevision] = useState<number | null>(null);
+  const [historyBefore, setHistoryBefore] = useState<number | null>(null);
+  const [historyRows, setHistoryRows] = useState<DaemonConfigRevisionSummary[]>(
+    [],
+  );
+  const [lastHistoryPageSize, setLastHistoryPageSize] = useState(0);
+  const [rollout, setRollout] = useState<{
+    revision: number;
+    startedAt: number;
+  } | null>(null);
   const query = useApi<ActiveDaemonConfig>("/api/v1/daemon-config");
-  return <ConfigurationView initialConfig={query.data?.config} />;
+  const devicesQuery = useApi<Device[]>("/api/v1/devices", devicesRefreshKey);
+  const historyPath =
+    query.data?.source === "database"
+      ? `/api/v1/daemon-config/revisions?limit=50${
+          historyBefore === null ? "" : `&before=${historyBefore}`
+        }`
+      : null;
+  const historyQuery = useApi<DaemonConfigRevisionList>(
+    historyPath,
+    refreshKey,
+  );
+  const detailPath =
+    selectedRevision === null
+      ? null
+      : `/api/v1/daemon-config/revisions/${selectedRevision}`;
+  const revisionQuery = useApi<DaemonConfigRevision>(detailPath);
+  const previousRevision =
+    selectedRevision !== null && selectedRevision > 1
+      ? selectedRevision - 1
+      : undefined;
+  const previousQuery = useApi<DaemonConfigRevision>(
+    previousRevision === undefined
+      ? null
+      : `/api/v1/daemon-config/revisions/${previousRevision}`,
+  );
+  const historyPage = historyQuery.data?.revisions;
+
+  // Polls the full device list only while a saved revision is rolling out,
+  // and gives up after a while so devices that stay offline don't keep it
+  // going. A per-revision summary endpoint would avoid fetching every device.
+  const rolloutPending =
+    rollout !== null &&
+    (devicesQuery.data?.some(
+      (device) =>
+        device.config_revision !== rollout.revision ||
+        (device.config_state !== 1 &&
+          device.config_state !== 2 &&
+          device.config_state !== 3),
+    ) ??
+      true);
+  useEffect(() => {
+    if (!rollout || !rolloutPending) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() - rollout.startedAt > ROLLOUT_POLL_LIMIT_MS) {
+        setRollout(null);
+        return;
+      }
+      setDevicesRefreshKey((current) => current + 1);
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [rollout, rolloutPending]);
+
+  useEffect(() => {
+    if (!historyPage) return;
+    setHistoryRows((current) =>
+      historyBefore === null ? historyPage : [...current, ...historyPage],
+    );
+    setLastHistoryPageSize(historyPage.length);
+  }, [historyPage, historyBefore]);
+
+  function refreshConfiguration(savedRevision: number | null) {
+    setRollout(
+      savedRevision === null
+        ? null
+        : { revision: savedRevision, startedAt: Date.now() },
+    );
+    setHistoryBefore(null);
+    setHistoryRows([]);
+    setLastHistoryPageSize(0);
+    setSelectedRevision(null);
+    setRefreshKey((current) => current + 1);
+    setDevicesRefreshKey((current) => current + 1);
+  }
+
+  async function saveConfiguration(input: {
+    base_revision: number;
+    yaml: string;
+    message?: string;
+  }) {
+    const response = await request("/api/v1/daemon-config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    return (await response.json()) as ActiveDaemonConfig;
+  }
+
+  async function loadLatestConfiguration() {
+    const response = await request("/api/v1/daemon-config");
+    return (await response.json()) as ActiveDaemonConfig;
+  }
+
+  if (query.loading) return <PageSkeleton />;
+  if (query.error || !query.data) return <ErrorState message={query.error} />;
+  if (query.data.source === "database") {
+    return (
+      <DatabaseConfigurationEditor
+        active={query.data}
+        devices={devicesQuery.data}
+        devicesLoading={devicesQuery.loading}
+        devicesError={devicesQuery.error}
+        canUpdate={
+          query.data.writable &&
+          (session?.permissions?.includes("daemon-config.update") ??
+            session?.role === "operator")
+        }
+        history={historyRows}
+        historyError={historyQuery.error}
+        historyLoading={historyQuery.loading}
+        historyHasMore={lastHistoryPageSize === 50}
+        selectedRevision={selectedRevision}
+        selectedRevisionData={revisionQuery.data}
+        selectedRevisionError={revisionQuery.error}
+        selectedRevisionLoading={revisionQuery.loading}
+        previousRevisionData={previousQuery.data}
+        previousRevisionError={previousQuery.error}
+        previousRevisionLoading={previousQuery.loading}
+        onLoadMore={() => {
+          if (historyRows.length > 0) {
+            setHistoryBefore(historyRows[historyRows.length - 1].revision);
+          }
+        }}
+        onSelectRevision={setSelectedRevision}
+        onSave={saveConfiguration}
+        onLoadLatest={loadLatestConfiguration}
+        onSaved={refreshConfiguration}
+      />
+    );
+  }
+  if (query.data.source === "file") {
+    return (
+      <div className="stack">
+        <p className="config-file-banner">
+          File-managed. Edit the source file or copy YAML from the builder.
+        </p>
+        {query.data.reload_error && (
+          <p className="config-notice config-error" role="alert">
+            <span>{query.data.reload_error}</span>
+          </p>
+        )}
+        <ConfigurationView initialConfig={query.data.config} />
+      </div>
+    );
+  }
+  return <ConfigurationView initialConfig={query.data.config} />;
 }
 
 function SettingsPage() {

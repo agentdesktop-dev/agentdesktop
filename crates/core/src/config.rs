@@ -28,7 +28,9 @@ pub struct DaemonConfig {
     /// Local execution sandbox required for managed developer tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfig>,
-    /// Telemetry collected from managed developer tools.
+    /// Telemetry collected from managed developer tools. Events go to the
+    /// controller, so a local configuration file may set this only together
+    /// with `controller`.
     #[serde(default, skip_serializing_if = "TelemetryConfig::is_empty")]
     pub telemetry: TelemetryConfig,
     /// Per-program settings reconciled on this device.
@@ -86,6 +88,9 @@ pub struct DaemonStartupConfig {
     /// Grok Build paths.
     #[serde(default)]
     pub grok: ToolConfigPath,
+    /// Cursor paths.
+    #[serde(default)]
+    pub cursor: CursorStartupConfig,
     /// GitHub Copilot CLI paths (`config` = the `providers.json` to manage;
     /// defaults to `COPILOT_PROVIDERS_CONFIG`, `$COPILOT_HOME/providers.json`,
     /// then `~/.copilot/providers.json`).
@@ -255,6 +260,20 @@ pub struct ClaudeDesktopStartupConfig {
     /// Credential helper path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_helper: Option<PathBuf>,
+}
+
+/// Local Cursor paths.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CursorStartupConfig {
+    /// Policy file. Defaults to Cursor's managed preferences property list
+    /// on macOS; Cursor reads no system policy file on other platforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
+    /// Enterprise `hooks.json` that reports telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<PathBuf>,
 }
 
 /// Local tool configuration path.
@@ -588,14 +607,17 @@ pub struct ControllerConnectionConfig {
     /// any other device. The identity provider must support device
     /// authorization for the controller's client. The daemon must be able to
     /// reach the IdP's device-authorization and token endpoints directly.
+    ///
+    /// With `enrollmentTokenPath`, this is how a user signs in on the device
+    /// after it enrolled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_authorization: bool,
     /// Path to a file holding an enrollment token signed by an issuer the
     /// controller trusts (`enrollmentTokens`).
     ///
     /// The daemon enrolls with this token instead of a user sign-in, so a
-    /// device management system can enroll devices unattended. Cannot be
-    /// combined with `deviceAuthorization`.
+    /// device management system can enroll devices unattended. A user can
+    /// sign in on the device afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_token_path: Option<PathBuf>,
 }
@@ -616,6 +638,11 @@ pub struct ControllerConfig {
     /// No other listener serves the keys, so a NetworkPolicy or firewall can allow gateways this port and block the management API, which can read the device inventory and delete devices. Gateways that export usage also need the fleet port.
     #[serde(default)]
     pub gateway_listener: ControllerGatewayListener,
+    /// Listener that serves the controller's metrics in the Prometheus text format at `GET /metrics`, over plain HTTP. Not started unless set.
+    ///
+    /// The metrics count each time a listener's limits refuse, close or slow something (`agentdesktop_limit_hits_total`), and the connections open on each listener (`agentdesktop_connections`). They name no client address or device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_listener: Option<ControllerMetricsListener>,
     /// SQLite or PostgreSQL URL used for controller state.
     #[serde(default = "default_controller_database_url")]
     pub database_url: String,
@@ -633,6 +660,9 @@ pub struct ControllerConfig {
     /// Token and cost collection from agentgateway access logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ControllerUsageConfig>,
+    /// Audit log of management actions, permission denials, device enrollment and certificate renewal.
+    #[serde(default)]
+    pub audit: ControllerAuditConfig,
     /// TLS identities used by the device-facing fleet API.
     ///
     /// A string selects a directory containing `controller.pem`,
@@ -972,7 +1002,7 @@ pub struct ControllerEnrollmentTokenKey {
     pub id: Option<String>,
 }
 
-/// Controller-owned daemon configuration file and its revision.
+/// Controller-owned daemon configuration source and revision.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -981,10 +1011,34 @@ pub struct ControllerDaemonConfig {
     ///
     /// Relative paths are resolved from the controller configuration directory.
     /// Valid file changes are published to connected devices automatically.
-    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Store the fleet configuration in the controller database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<ControllerDaemonDatabaseConfig>,
     /// Monotonically increasing revision assigned to the daemon configuration.
-    #[serde(default = "default_daemon_config_revision")]
-    pub revision: u64,
+    ///
+    /// Applies to file mode only. Older configurations that omit it start at 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+/// Database-backed daemon configuration settings.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerDaemonDatabaseConfig {
+    /// YAML file imported once when the revision table is empty.
+    ///
+    /// Relative paths are resolved from the controller configuration directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_path: Option<PathBuf>,
+}
+
+impl ControllerDaemonConfig {
+    pub fn file_revision(&self) -> u64 {
+        self.revision.unwrap_or(1)
+    }
 }
 
 /// Settings for issuing short-lived LLM gateway JWTs.
@@ -1028,6 +1082,43 @@ pub struct ControllerGatewayListener {
     pub limits: ControllerGatewayLimitsConfig,
 }
 
+/// Listener for metrics scrapes, separate from the fleet API and the management UI.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerMetricsListener {
+    /// Address on which the metrics listener accepts connections, such as `0.0.0.0:9464` for a scraper in another pod. The metrics are served over plain HTTP, so bind an address that only the scraper can reach.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub listen: SocketAddr,
+    /// Connection limits on the metrics listener.
+    #[serde(default)]
+    pub limits: ControllerMetricsLimitsConfig,
+}
+
+/// Connection limits on the metrics listener. Any connection can be closed to
+/// make room at a limit, including one with a request in progress. Unset fields
+/// keep their defaults.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ControllerMetricsLimitsConfig {
+    /// Open metrics connections allowed in total. At the limit, the connection idle the longest is closed to admit a new one. Defaults to `64`.
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub max_connections: usize,
+    /// Open metrics connections allowed from one client address: an IPv4 address, or an IPv6 /64. At the limit, that address's connection idle the longest is closed to admit a new one. Defaults to `64`, the same as `maxConnections`, because behind a proxy every connection has the same address.
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub connections_per_address: usize,
+}
+
+impl Default for ControllerMetricsLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 64,
+            connections_per_address: 64,
+        }
+    }
+}
+
 /// Collection of LLM token and cost records that agentgateway exports to the
 /// fleet API as OTLP access logs over gRPC.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1038,6 +1129,30 @@ pub struct ControllerUsageConfig {
     ///
     /// Relative paths are resolved from the controller configuration directory.
     pub token_file: PathBuf,
+}
+
+/// Audit log settings. Records are always stored in the controller database.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerAuditConfig {
+    /// Where audit records are also written for a SIEM. Defaults to `stdout`.
+    ///
+    /// `stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so neither the stream nor its limits can refuse a request (a change still rolls back if its completion cannot be stored); a SIEM then gets nothing, and `action.attempted` is not recorded.
+    #[serde(default)]
+    pub stream: ControllerAuditStream,
+}
+
+/// The `audit.stream` output.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerAuditStream {
+    /// One JSON line per record on stdout, for a log shipper to forward. A mutation is refused with `audit_unavailable` when its line cannot be written.
+    #[default]
+    Stdout,
+    /// No stream. Only the database keeps records, so a SIEM gets nothing and `action.attempted` is not recorded.
+    None,
 }
 
 /// TLS configuration for the fleet API and device certificate issuer.
@@ -1108,10 +1223,6 @@ fn default_oidc_redirect_uri() -> String {
 
 fn default_gateway_oidc_scopes() -> Vec<String> {
     vec!["openid".to_owned(), "offline_access".to_owned()]
-}
-
-fn default_daemon_config_revision() -> u64 {
-    1
 }
 
 impl Default for ControllerGatewayListener {
@@ -1197,6 +1308,12 @@ pub struct ProgramsConfig {
     /// Grok Build managed configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok: Option<GrokConfig>,
+    /// Cursor system-managed policy and telemetry hooks. User daemons skip it.
+    /// Arbitrary keys are passed through directly as Cursor policies
+    /// (`AllowedTeamId`, `UpdateMode`, ...); the policy file is written on
+    /// macOS only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<CursorConfig>,
     /// GitHub Copilot CLI managed configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copilot: Option<CopilotConfig>,
@@ -1242,6 +1359,7 @@ impl ProgramsConfig {
             && self.codex.is_none()
             && self.open_code.is_none()
             && self.grok.is_none()
+            && self.cursor.is_none()
             && self.copilot.is_none()
             && self.vscode.is_none()
             && self.pi.is_none()
@@ -1360,6 +1478,21 @@ pub enum OpenCodeApi {
     /// `@ai-sdk/openai-compatible`, for OpenAI-compatible backends such as
     /// vLLM that do not accept replayed Responses input items.
     OpenaiCompletions,
+}
+
+/// Policy reconciled into Cursor's managed configuration.
+///
+/// Arbitrary keys are written directly to Cursor's policy source, using
+/// Cursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...). Only system
+/// mode on macOS applies them, as a managed preferences property list. With
+/// `telemetry.events`, the daemon also writes Cursor's enterprise `hooks.json`
+/// on every platform.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CursorConfig {
+    /// Arbitrary Cursor policy values, flattened into this object.
+    #[serde(default, flatten)]
+    pub policy: BTreeMap<String, serde_json::Value>,
 }
 
 /// Settings reconciled into Grok Build's organization-managed configuration.
@@ -1791,8 +1924,21 @@ pub enum ProgramAuthentication {
 pub fn load_daemon(path: &Path) -> anyhow::Result<DaemonConfig> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("read configuration from {}", path.display()))?;
-    parse_local_daemon(&contents)
+    parse_daemon_file(&contents)
         .with_context(|| format!("parse configuration from {}", path.display()))
+}
+
+/// The daemon's own configuration file. A document the controller sends has no
+/// `controller` section, so the rule that ties telemetry to one applies only
+/// here.
+fn parse_daemon_file(contents: &str) -> anyhow::Result<DaemonConfig> {
+    let config = parse_local_daemon(contents)?;
+    if config.controller.is_none() && !config.telemetry.is_empty() {
+        anyhow::bail!(
+            "telemetry requires a controller; a daemon without one has nowhere to send the events"
+        );
+    }
+    Ok(config)
 }
 
 /// Loads and validates a controller YAML configuration file from `path`.
@@ -1803,7 +1949,16 @@ pub fn load_controller(path: &Path) -> anyhow::Result<ControllerConfig> {
         .with_context(|| format!("parse controller configuration from {}", path.display()))?;
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     if let Some(daemon) = &mut config.daemon_config {
-        resolve_relative(&mut daemon.path, directory);
+        if let Some(path) = &mut daemon.path {
+            resolve_relative(path, directory);
+        }
+        if let Some(seed) = daemon
+            .database
+            .as_mut()
+            .and_then(|database| database.seed_path.as_mut())
+        {
+            resolve_relative(seed, directory);
+        }
     }
     if let Some(tokens) = &mut config.enrollment_tokens {
         for issuer in &mut tokens.issuers {
@@ -1867,10 +2022,25 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
         scheme => anyhow::bail!("oidc.issuer must use HTTPS, got {scheme}"),
     }
     Url::parse(&oidc.redirect_uri).context("parse oidc.redirectUri URL")?;
-    if let Some(daemon) = &config.daemon_config
-        && daemon.revision == 0
-    {
-        anyhow::bail!("daemonConfig.revision must be greater than zero");
+    if let Some(daemon) = &config.daemon_config {
+        match (&daemon.path, &daemon.database) {
+            (Some(_), None) => {
+                if daemon.revision == Some(0) {
+                    anyhow::bail!("daemonConfig.revision must be greater than zero");
+                }
+            }
+            (None, Some(_)) => {
+                if daemon.revision.is_some() {
+                    anyhow::bail!("daemonConfig.revision is only valid with daemonConfig.path");
+                }
+            }
+            (Some(_), Some(_)) => {
+                anyhow::bail!("daemonConfig.path and daemonConfig.database are mutually exclusive");
+            }
+            (None, None) => {
+                anyhow::bail!("daemonConfig must contain either path or database");
+            }
+        }
     }
     if let Some(tokens) = &config.enrollment_tokens {
         if tokens.audience.trim().is_empty() {
@@ -1901,31 +2071,42 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
             anyhow::bail!("gatewayJwt.lifetime must be greater than zero");
         }
     }
-    // Each listener needs its own port. The gateway listener starts only with gatewayJwt.
+    // Each listener needs its own port. The gateway listener starts only with
+    // gatewayJwt, and the metrics listener only when it is set.
     let mut listeners = vec![
         (
             "fleetListener.listen",
             config.fleet_listener.listen,
-            default_fleet_listen(),
+            Some(default_fleet_listen()),
         ),
         (
             "adminListener.listen",
             config.admin_listener.listen,
-            default_admin_listen(),
+            Some(default_admin_listen()),
         ),
     ];
     if config.gateway_jwt.is_some() {
         listeners.push((
             "gatewayListener.listen",
             config.gateway_listener.listen,
-            default_gateway_listen(),
+            Some(default_gateway_listen()),
         ));
     }
+    if let Some(metrics) = &config.metrics_listener {
+        listeners.push(("metricsListener.listen", metrics.listen, None));
+    }
+    let described = |field: &str, address: &SocketAddr, default: &Option<SocketAddr>| match default
+    {
+        Some(default) => format!("{field} ({address}, default {default})"),
+        None => format!("{field} ({address})"),
+    };
     for (index, (field, address, default)) in listeners.iter().enumerate() {
         for (other_field, other, other_default) in &listeners[index + 1..] {
             if address.port() == other.port() {
                 anyhow::bail!(
-                    "{field} ({address}, default {default}) and {other_field} ({other}, default {other_default}) use the same port; each listener needs its own port"
+                    "{} and {} use the same port; each listener needs its own port",
+                    described(field, address, default),
+                    described(other_field, other, other_default)
                 );
             }
         }
@@ -1933,6 +2114,10 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
     config.fleet_listener.limits.validate()?;
     let admin = &config.admin_listener.limits;
     let gateway = &config.gateway_listener.limits;
+    let metrics = config
+        .metrics_listener
+        .as_ref()
+        .map(|listener| listener.limits);
     for (field, zero) in [
         (
             "adminListener.limits.maxConnections",
@@ -1949,6 +2134,14 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
         (
             "gatewayListener.limits.connectionsPerAddress",
             gateway.connections_per_address == 0,
+        ),
+        (
+            "metricsListener.limits.maxConnections",
+            metrics.is_some_and(|limits| limits.max_connections == 0),
+        ),
+        (
+            "metricsListener.limits.connectionsPerAddress",
+            metrics.is_some_and(|limits| limits.connections_per_address == 0),
         ),
     ] {
         if zero {
@@ -2071,11 +2264,6 @@ fn parse_local_daemon(contents: &str) -> anyhow::Result<DaemonConfig> {
         if controller.ca_certificate_path.as_os_str().is_empty() {
             anyhow::bail!("controller.caCertificatePath cannot be empty");
         }
-        if controller.enrollment_token_path.is_some() && controller.device_authorization {
-            anyhow::bail!(
-                "controller.enrollmentTokenPath cannot be combined with deviceAuthorization"
-            );
-        }
     }
     if config.inventory_interval.is_zero() {
         anyhow::bail!("inventoryInterval must be greater than zero");
@@ -2151,6 +2339,9 @@ fn validate_daemon(
         }
         if programs.grok.is_some() {
             anyhow::bail!("sandbox is not supported for Grok Build");
+        }
+        if programs.cursor.is_some() {
+            anyhow::bail!("sandbox is not supported for Cursor");
         }
         if programs.copilot.is_some() {
             anyhow::bail!("sandbox is not supported for GitHub Copilot CLI");
@@ -2477,6 +2668,83 @@ mod tests {
     }
 
     #[test]
+    fn daemon_config_file_mode_keeps_the_legacy_revision_default() {
+        let mut document = admin_document();
+        document["daemonConfig"] = serde_json::json!({"path": "daemon.yaml"});
+        let config = parse_controller(&document.to_string()).expect("file mode config");
+        let daemon = config.daemon_config.expect("daemon config");
+        assert_eq!(
+            daemon.path.as_deref(),
+            Some(std::path::Path::new("daemon.yaml"))
+        );
+        assert_eq!(daemon.file_revision(), 1);
+    }
+
+    #[test]
+    fn daemon_config_database_mode_and_source_validation() {
+        let mut document = admin_document();
+        document["daemonConfig"] = serde_json::json!({"database": {"seedPath": "seed.yaml"}});
+        let config = parse_controller(&document.to_string()).expect("database mode config");
+        let daemon = config.daemon_config.expect("daemon config");
+        assert!(daemon.path.is_none());
+        assert_eq!(
+            daemon.database.and_then(|database| database.seed_path),
+            Some(std::path::PathBuf::from("seed.yaml"))
+        );
+
+        for daemon in [
+            serde_json::json!({}),
+            serde_json::json!({"path": "daemon.yaml", "database": {}}),
+            serde_json::json!({"database": {}, "revision": 2}),
+        ] {
+            let mut document = admin_document();
+            document["daemonConfig"] = daemon;
+            assert!(
+                parse_controller(&document.to_string()).is_err(),
+                "accepted invalid source: {}",
+                document["daemonConfig"]
+            );
+        }
+
+        let mut document = admin_document();
+        document["daemonConfig"] = serde_json::json!({"path": "daemon.yaml", "revision": 0});
+        assert!(
+            parse_controller(&document.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("revision must be greater than zero")
+        );
+    }
+
+    #[test]
+    fn daemon_config_seed_path_is_resolved_relative_to_controller_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "agentdesktop-controller-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("create config directory");
+        let path = directory.join("controller.yaml");
+        let mut document = admin_document();
+        document["daemonConfig"] =
+            serde_json::json!({"database": {"seedPath": "seed/daemon.yaml"}});
+        std::fs::write(&path, document.to_string()).expect("write controller config");
+
+        let config = load_controller(&path).expect("load controller config");
+        assert_eq!(
+            config
+                .daemon_config
+                .and_then(|daemon| daemon.database)
+                .and_then(|database| database.seed_path),
+            Some(directory.join("seed/daemon.yaml"))
+        );
+        std::fs::remove_dir_all(directory).expect("remove config directory");
+    }
+
+    #[test]
     fn admin_local_default_is_loopback_only_including_ipv6() {
         let mut document = admin_document();
         document.as_object_mut().unwrap().remove("adminListener");
@@ -2502,6 +2770,21 @@ mod tests {
             document["adminListener"] = serde_json::json!({ "listen": listen });
             assert!(parse_controller(&document.to_string()).is_err(), "{listen}");
         }
+    }
+
+    #[test]
+    fn audit_stream_defaults_to_stdout_and_can_be_turned_off() {
+        let mut document = admin_document();
+        let config = parse_controller(&document.to_string()).unwrap();
+        assert_eq!(config.audit.stream, super::ControllerAuditStream::Stdout);
+        // YAML, not JSON: `none` must be the variant, not a null.
+        document.as_object_mut().unwrap().remove("adminListener");
+        let yaml = format!(
+            "{}\naudit:\n  stream: none\n",
+            crate::serdes::yamlviajson::to_string(&document).unwrap()
+        );
+        let config = parse_controller(&yaml).unwrap();
+        assert_eq!(config.audit.stream, super::ControllerAuditStream::None);
     }
 
     #[test]
@@ -2920,6 +3203,26 @@ programs: { claudeCode: { useLlmGateway: false } }
     }
 
     #[test]
+    fn telemetry_in_the_daemon_file_requires_a_controller() {
+        let telemetry = "telemetry:\n  events: [tool.use]\n";
+        let error = super::parse_daemon_file(telemetry).expect_err("no controller");
+        assert!(
+            error
+                .to_string()
+                .contains("telemetry requires a controller"),
+            "{error}"
+        );
+
+        let with_controller = format!(
+            "controller:\n  address: https://controller.example.com\n  caCertificatePath: controller-ca.pem\n{telemetry}"
+        );
+        super::parse_daemon_file(&with_controller).expect("telemetry with a controller");
+        // A document pushed by the controller carries no controller section.
+        super::parse_daemon(telemetry).expect("telemetry from the controller");
+        super::parse_daemon_file("programs: {}").expect("no telemetry");
+    }
+
+    #[test]
     fn daemon_usage_listens_on_loopback_without_a_controller() {
         let config = super::parse_local_daemon(
             "daemon:\n  usage:\n    listen: 127.0.0.1:4319\n    tokenFile: /etc/agentdesktop/usage-token\n",
@@ -3001,9 +3304,10 @@ controller:
             ))
         );
 
-        let error = parse_daemon(&format!("{token}  deviceAuthorization: true\n"))
-            .expect_err("enrollment token combined with device authorization");
-        assert!(error.to_string().contains("enrollmentTokenPath"), "{error}");
+        // Device authorization then selects how a user signs in afterwards.
+        let daemon = parse_daemon(&format!("{token}  deviceAuthorization: true\n"))
+            .expect("enrollment token with device authorization");
+        assert!(daemon.controller.unwrap().device_authorization);
     }
 
     #[test]
@@ -3175,6 +3479,50 @@ gatewayJwt:
             "{error}"
         );
         assert!(parse_controller(&format!("{base}gatewayListener:\n  path: /jwks\n")).is_err());
+    }
+
+    #[test]
+    fn controller_metrics_listener_is_off_unless_set_and_needs_its_own_port() {
+        let base = r#"
+tls: /etc/agentdesktop/tls
+oidc:
+  issuer: https://idp.example.com
+  clientId: agentdesktop
+"#;
+        assert!(
+            parse_controller(base)
+                .expect("no metrics listener")
+                .metrics_listener
+                .is_none()
+        );
+
+        let listener =
+            parse_controller(&format!("{base}metricsListener:\n  listen: 0.0.0.0:9464\n"))
+                .expect("metrics listener")
+                .metrics_listener
+                .expect("set");
+        assert_eq!(listener.listen, "0.0.0.0:9464".parse().unwrap());
+        assert_eq!(listener.limits.max_connections, 64);
+        assert_eq!(listener.limits.connections_per_address, 64);
+
+        // The address has no default: setting the block means choosing one.
+        assert!(parse_controller(&format!("{base}metricsListener: {{}}\n")).is_err());
+        assert!(
+            parse_controller(&format!(
+                "{base}metricsListener:\n  listen: 0.0.0.0:9464\n  tls: true\n"
+            ))
+            .is_err(),
+            "the metrics listener serves plain HTTP only"
+        );
+
+        let error = parse_controller(&format!("{base}metricsListener:\n  listen: 0.0.0.0:8443\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("fleetListener.listen (127.0.0.1:8443, default 127.0.0.1:8443)")
+                && error.contains("metricsListener.listen (0.0.0.0:8443) use"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3556,6 +3904,10 @@ oidc:
                 "gatewayListener:\n  limits:\n    connectionsPerAddress: 0\n",
                 "gatewayListener.limits.connectionsPerAddress",
             ),
+            (
+                "metricsListener:\n  listen: 0.0.0.0:9464\n  limits:\n    maxConnections: 0\n",
+                "metricsListener.limits.maxConnections",
+            ),
         ] {
             let error = parse_controller(&format!("{base}{document}")).unwrap_err();
             assert!(error.to_string().contains(field), "{error}");
@@ -3821,7 +4173,7 @@ programs:
     #[test]
     fn accepts_mixed_user_and_system_programs() {
         parse_daemon(
-            "programs:\n  pi: {}\n  claudeDesktop: {}\n  grok: {}\n  copilot: {}\n  vscode: {}",
+            "programs:\n  pi: {}\n  claudeDesktop: {}\n  grok: {}\n  cursor: {}\n  copilot: {}\n  vscode: {}",
         )
         .expect("each daemon manages the programs supported in its mode");
     }

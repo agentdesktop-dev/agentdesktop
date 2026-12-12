@@ -6,6 +6,7 @@ import {
 } from "@agentdesktop/ui";
 
 import type {
+  AuditEvent,
   ControllerSettings,
   DaemonConfigDocument,
   Device,
@@ -27,6 +28,7 @@ export const macDevice: Device = {
   enrolled_by_issuer: "https://issuer.example",
   enrolled_by_subject: "developer@example.com",
   enrolled_by_name: "developer@example.com",
+  enrollment_token_issuer: null,
   config_revision: 4,
   config_state: 1,
   config_error: null,
@@ -102,6 +104,66 @@ export const devices = [
   rejectedDevice,
   genericNameDevice,
 ];
+
+/** A deterministic fleet large enough to need filters. */
+export function largeFleet(size: number): Device[] {
+  const now = Math.floor(Date.now() / 1000);
+  let seed = 7;
+  const next = () => {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  const pick = <T>(weighted: Array<[T, number]>) => {
+    let roll = next();
+    for (const [value, weight] of weighted) {
+      roll -= weight;
+      if (roll <= 0) return value;
+    }
+    return weighted[weighted.length - 1][0];
+  };
+  const tools = [
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "codex",
+    "vscode",
+    "copilot-cli",
+  ];
+  return Array.from({ length: size }, (_, index) => {
+    const [os, architecture] = pick<[string, string]>([
+      [["macos", "arm64"], 0.82],
+      [["macos", "x86_64"], 0.1],
+      [["windows", "x86_64"], 0.06],
+      [["linux", "x86_64"], 0.02],
+    ]);
+    const name = `user${String(index + 1).padStart(3, "0")}`;
+    return {
+      ...macDevice,
+      id: `${(0x3c00a000 + index * 7919).toString(16)}-fleet-device`,
+      hostname: `${os === "macos" ? "MAC" : os === "windows" ? "WIN" : "LNX"}-${name.toUpperCase()}`,
+      os,
+      architecture,
+      agent_version: pick([
+        ["0.8.0", 0.55],
+        ["0.7.0", 0.3],
+        ["0.6.2", 0.1],
+        ["", 0.05],
+      ]),
+      last_seen_at:
+        next() < 0.62 ? now - 20 : now - Math.round(next() * 864000),
+      enrolled_by_name: `${name}@example.com`,
+      config_state: pick([
+        [1, 0.86],
+        [2, 0.04],
+        [3, 0.02],
+        [null, 0.08],
+      ]),
+      installed_tools: tools.filter(
+        (tool) => next() < (tool === "claude-code" ? 0.8 : 0.35),
+      ),
+    };
+  });
+}
 
 export const overview: Overview = {
   total_devices: 4,
@@ -752,3 +814,107 @@ export const sandboxDaemonConfig: DaemonConfigDocument = {
     codex: {},
   },
 };
+
+const auditRequest = {
+  id: "5b0f3c1e-7a2d-4f53-9a1e-0c6c2f1b9d01",
+  method: "DELETE",
+  path: `/api/v1/devices/${linuxDevice.id}`,
+  peer: "10.0.4.17:51822",
+  user_agent: "Mozilla/5.0",
+};
+
+const operator = {
+  kind: "human" as const,
+  issuer: "https://login.example.com",
+  subject: "00u1operator",
+  claims_verified_at: now - 300,
+  email: "ops.lead@example.com",
+};
+
+export const auditEvents: AuditEvent[] = [
+  {
+    schema: "agentdesktop.audit.v1",
+    id: "e6",
+    seq: 6,
+    time: new Date((now - 10) * 1000).toISOString(),
+    event: "action.completed",
+    actor: { kind: "device", issuer: "device-ca", subject: linuxDevice.id },
+    action: "devices.renew_certificate",
+    target: { class: "devices", id: linuxDevice.id },
+    outcome: "succeeded",
+    request: {
+      id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+      method: "POST",
+      path: "/agentdesktop.fleet.v1.FleetAgent/RenewDeviceCertificate",
+      peer: "198.51.100.7:40122",
+    },
+  },
+  {
+    schema: "agentdesktop.audit.v1",
+    id: "e5",
+    seq: 5,
+    time: new Date((now - 30) * 1000).toISOString(),
+    event: "action.completed",
+    actor: {
+      kind: "human",
+      issuer: "https://login.example.com",
+      subject: "00u1developer",
+      email: "developer@example.com",
+    },
+    action: "devices.enroll",
+    target: { class: "devices", id: macDevice.id, name: macDevice.hostname },
+    outcome: "succeeded",
+    request: {
+      id: "2f6c1d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f",
+      method: "POST",
+      path: "/agentdesktop.fleet.v1.FleetAgent/EnrollDevice",
+      peer: "203.0.113.24:50412",
+    },
+  },
+  {
+    schema: "agentdesktop.audit.v1",
+    id: "e4",
+    seq: 4,
+    time: new Date((now - 60) * 1000).toISOString(),
+    event: "authorization.denied",
+    actor: {
+      kind: "human",
+      issuer: "https://login.example.com",
+      subject: "00u1viewer",
+      claims_verified_at: now - 900,
+      email: "sam.okafor@example.com",
+    },
+    action: "devices.delete",
+    target: { class: "devices", id: macDevice.id },
+    outcome: "denied",
+    reason: "forbidden",
+    request: {
+      ...auditRequest,
+      id: "8c7d2b4a-1f0e-4d6b-a3c5-9e8f7a6b5c4d",
+      path: `/api/v1/devices/${macDevice.id}`,
+    },
+  },
+  {
+    schema: "agentdesktop.audit.v1",
+    id: "e3",
+    seq: 3,
+    time: new Date((now - 3600) * 1000).toISOString(),
+    event: "action.completed",
+    actor: operator,
+    action: "devices.delete",
+    target: { class: "devices", id: linuxDevice.id },
+    outcome: "succeeded",
+    request: auditRequest,
+  },
+  {
+    schema: "agentdesktop.audit.v1",
+    id: "e1",
+    seq: 1,
+    time: new Date((now - 7200) * 1000).toISOString(),
+    event: "auth.login",
+    actor: operator,
+    action: null,
+    target: null,
+    outcome: "succeeded",
+  },
+];

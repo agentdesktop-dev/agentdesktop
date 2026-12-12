@@ -2,16 +2,27 @@ import { CircleAlert, Laptop } from "lucide-react";
 
 import { Link } from "../router";
 
-export function EmptyDevices({ searching = false }: { searching?: boolean }) {
+export function EmptyDevices({
+  searching = false,
+  onClear,
+}: {
+  searching?: boolean;
+  onClear?: () => void;
+}) {
   return (
     <div className="empty-state">
       <Laptop size={28} />
       <h3>{searching ? "No matching devices" : "No devices enrolled"}</h3>
       <p>
         {searching
-          ? "Try a different hostname, platform, or version."
+          ? "Try a different search, or remove some filters."
           : "Devices will appear here after their first enrollment."}
       </p>
+      {onClear && (
+        <button type="button" className="button secondary" onClick={onClear}>
+          Clear search and filters
+        </button>
+      )}
     </div>
   );
 }

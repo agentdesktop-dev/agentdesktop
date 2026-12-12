@@ -25,7 +25,10 @@ export type Device = {
   last_seen_at: number | null;
   enrolled_by_issuer: string;
   enrolled_by_subject: string;
-  /** Readable name of the user who enrolled the device, when the IdP gave one. */
+  /**
+   * Readable name of the user who enrolled the device, when the IdP gave one.
+   * On a device enrolled with an enrollment token, the user signed in on it.
+   */
   enrolled_by_name?: string | null;
   /** Issuer of the enrollment token the device enrolled with, if any. */
   enrollment_token_issuer?: string | null;
@@ -140,6 +143,7 @@ export type AgentKind =
   | "codex"
   | "openCode"
   | "grok"
+  | "cursor"
   | "copilot"
   | "vscode"
   | "pi";
@@ -181,5 +185,84 @@ export type DaemonConfigDocument = {
 };
 
 export type ActiveDaemonConfig = {
+  controller_version?: string;
   config: DaemonConfigDocument | null;
+  yaml: string | null;
+  revision: number | null;
+  sha256: string | null;
+  source: "file" | "database" | null;
+  writable: boolean;
+  created_at: number | null;
+  author: DaemonConfigAuthor | null;
+  message: string | null;
+  served_revision?: number | null;
+  reload_error: string | null;
+  changed?: boolean;
+};
+
+export type DaemonConfigAuthor = {
+  kind: "local" | "human" | "service" | "seed" | "file";
+  issuer: string;
+  subject: string;
+  client_id: string | null;
+  display: string | null;
+};
+
+export type DaemonConfigRevisionSummary = {
+  revision: number;
+  sha256: string;
+  created_at: number;
+  author: DaemonConfigAuthor;
+  message: string;
+};
+
+export type DaemonConfigRevision = DaemonConfigRevisionSummary & {
+  yaml: string;
+};
+
+export type DaemonConfigRevisionList = {
+  revisions: DaemonConfigRevisionSummary[];
+};
+
+export type AuditOutcome =
+  | "denied"
+  | "succeeded"
+  | "failed"
+  | "not_found"
+  | "unaudited";
+
+/** One stored `agentdesktop.audit.v1` event, as the audit API serves it. */
+export type AuditEvent = {
+  schema: string;
+  id: string;
+  seq: number;
+  time: string;
+  event: string;
+  actor: {
+    kind: "local" | "human" | "service" | "device" | "enrollment_token";
+    issuer: string;
+    subject: string;
+    client_id?: string;
+    claims_verified_at?: number;
+    email?: string;
+    name?: string;
+  };
+  action: string | null;
+  target: { class: string; id: string | null; name?: string } | null;
+  outcome: AuditOutcome;
+  reason?: string;
+  status?: number;
+  request?: {
+    id: string;
+    method: string;
+    path: string;
+    peer?: string;
+    forwarded_for?: string;
+    user_agent?: string;
+  };
+};
+
+export type AuditPage = {
+  events: AuditEvent[];
+  next_before: number | null;
 };

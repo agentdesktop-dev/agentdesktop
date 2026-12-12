@@ -18,9 +18,13 @@
 |`adminListener.limits.maxConnections`|integer|Open management connections allowed in total. At the limit, the connection idle the longest is closed to admit a new one. Defaults to `256`.|
 |`adminListener.listen`|string|Address on which the management listener accepts connections. Defaults to `127.0.0.1:8080`. Local access requires a loopback address.|
 |`allowInsecureDev`|boolean|Permit a non-HTTPS OIDC issuer for isolated local development.<br><br>This escape hatch is only appropriate for isolated local development.|
+|`audit`|object|Audit log of management actions, permission denials, device enrollment and certificate renewal.|
+|`audit.stream`|enum|Where audit records are also written for a SIEM. Defaults to `stdout`.<br><br>`stdout` writes one JSON line per record for a log shipper to forward, and refuses a mutation with `audit_unavailable` when its line cannot be written. `none` writes no stream, so neither the stream nor its limits can refuse a request (a change still rolls back if its completion cannot be stored); a SIEM then gets nothing, and `action.attempted` is not recorded.<br>Possible values: `stdout`, `none`.|
 |`daemonConfig`|object|Daemon configuration distributed to enrolled devices.|
+|`daemonConfig.database`|object|Store the fleet configuration in the controller database.|
+|`daemonConfig.database.seedPath`|string|YAML file imported once when the revision table is empty.<br><br>Relative paths are resolved from the controller configuration directory.|
 |`daemonConfig.path`|string|Path to the watched YAML configuration distributed to enrolled devices.<br><br>Relative paths are resolved from the controller configuration directory.<br>Valid file changes are published to connected devices automatically.|
-|`daemonConfig.revision`|integer|Monotonically increasing revision assigned to the daemon configuration.|
+|`daemonConfig.revision`|integer|Monotonically increasing revision assigned to the daemon configuration.<br><br>Applies to file mode only. Older configurations that omit it start at 1.|
 |`databaseUrl`|string|SQLite or PostgreSQL URL used for controller state.|
 |`enrollmentTokens`|object|Unattended device enrollment with operator-signed tokens. Disabled when unset.|
 |`enrollmentTokens.audience`|string|Audience (`aud`) every enrollment token must carry.|
@@ -53,6 +57,11 @@
 |`gatewayListener.limits.maxConnections`|integer|Open gateway connections allowed in total. At the limit, the connection idle the longest is closed to admit a new one. Defaults to `1024`.|
 |`gatewayListener.listen`|string|Address on which the gateway listener accepts connections. Defaults to `127.0.0.1:8444`.|
 |`gatewayListener.tls`|boolean|Serve HTTPS with the controller certificate from `tls` instead of plain HTTP. Use HTTPS unless gateways reach the listener over loopback or a trusted network: whoever can change the keys a gateway fetches can forge credentials it accepts.|
+|`metricsListener`|object|Listener that serves the controller's metrics in the Prometheus text format at `GET /metrics`, over plain HTTP. Not started unless set.<br><br>The metrics count each time a listener's limits refuse, close or slow something (`agentdesktop_limit_hits_total`), and the connections open on each listener (`agentdesktop_connections`). They name no client address or device.|
+|`metricsListener.limits`|object|Connection limits on the metrics listener.|
+|`metricsListener.limits.connectionsPerAddress`|integer|Open metrics connections allowed from one client address: an IPv4 address, or an IPv6 /64. At the limit, that address's connection idle the longest is closed to admit a new one. Defaults to `64`, the same as `maxConnections`, because behind a proxy every connection has the same address.|
+|`metricsListener.limits.maxConnections`|integer|Open metrics connections allowed in total. At the limit, the connection idle the longest is closed to admit a new one. Defaults to `64`.|
+|`metricsListener.listen`|string|Address on which the metrics listener accepts connections, such as `0.0.0.0:9464` for a scraper in another pod. The metrics are served over plain HTTP, so bind an address that only the scraper can reach.|
 |`oidc`|object|OpenID Connect settings used for device enrollment and authorization.|
 |`oidc.clientId`|string|Public OpenID Connect client identifier.|
 |`oidc.issuer`|string|Exact OpenID Connect issuer URL.|

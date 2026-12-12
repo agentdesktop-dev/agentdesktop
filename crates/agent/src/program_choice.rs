@@ -113,14 +113,14 @@ mod tests {
             programs: ["claude-code".to_owned(), "vscode".to_owned()].into(),
         };
         assert!(validate(&known).is_ok());
-        let cursor = ProgramChoice::Selected {
-            programs: ["cursor".to_owned()].into(),
+        let ollama = ProgramChoice::Selected {
+            programs: ["ollama".to_owned()].into(),
         };
         assert!(
-            validate(&cursor)
+            validate(&ollama)
                 .unwrap_err()
                 .to_string()
-                .contains("unknown program \"cursor\"")
+                .contains("unknown program \"ollama\"")
         );
     }
 }

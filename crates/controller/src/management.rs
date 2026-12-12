@@ -24,18 +24,21 @@ use crate::{
     daemon_config::DaemonConfigStore,
     database::Database,
     http_listener::{HttpListener, HttpListenerLimits, HttpListenerTls},
+    metrics::LimitMetrics,
 };
 
 pub mod auth;
 mod handlers;
 pub mod http;
 
+use crate::audit::AuditLog;
 use auth::{
     Auth,
     authorization::{self, AccessRequest, Verb},
 };
 use handlers::{
-    api_not_found, daemon_config, delete_device, device, devices, overview, settings, usage_report,
+    api_not_found, audit_events, daemon_config, daemon_config_revision, daemon_config_revisions,
+    delete_device, device, devices, overview, settings, update_daemon_config, usage_report,
 };
 
 /// Embedded UI file lookup by path, e.g. `|path| Assets::get(path).map(|file| file.data)`.
@@ -64,7 +67,16 @@ pub struct ProtectedRoutes {
 pub struct State {
     database: Database,
     daemon_config: DaemonConfigStore,
+    daemon_config_source: DaemonConfigSource,
     settings: Settings,
+    audit: AuditLog,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonConfigSource {
+    None,
+    File,
+    Database,
 }
 
 #[derive(Clone, Serialize)]
@@ -78,12 +90,25 @@ pub struct Settings {
 }
 
 impl State {
-    pub fn new(database: Database, daemon_config: DaemonConfigStore, settings: Settings) -> Self {
+    pub fn new(
+        database: Database,
+        daemon_config: DaemonConfigStore,
+        daemon_config_source: DaemonConfigSource,
+        settings: Settings,
+    ) -> Self {
         Self {
+            audit: AuditLog::new(database.clone()),
             database,
             daemon_config,
+            daemon_config_source,
             settings,
         }
+    }
+
+    /// Replaces the default stdout-streaming audit log.
+    pub fn with_audit(mut self, audit: AuditLog) -> Self {
+        self.audit = audit;
+        self
     }
 }
 
@@ -95,13 +120,18 @@ struct Assets;
 /// Local access always uses the built-in loopback provider; remote (authenticated)
 /// access requires a compiled-in provider. Mismatches fail at startup rather than
 /// running a provider under the other mode's HTTP policy.
-pub fn auth(access: &ControllerAdminAccess, extensions: &Extensions) -> anyhow::Result<Auth> {
+pub fn auth(
+    access: &ControllerAdminAccess,
+    extensions: &Extensions,
+    audit: AuditLog,
+) -> anyhow::Result<Auth> {
     match (access, &extensions.authentication) {
-        (ControllerAdminAccess::Local, None) => {
-            Ok(Auth::new(Arc::new(auth::providers::local::LocalAccess)))
-        }
+        (ControllerAdminAccess::Local, None) => Ok(Auth::new(
+            Arc::new(auth::providers::local::LocalAccess),
+            audit,
+        )),
         (ControllerAdminAccess::Authenticated(_), Some(provider)) => {
-            Ok(Auth::new(provider.clone()))
+            Ok(Auth::new(provider.clone(), audit))
         }
         (ControllerAdminAccess::Authenticated(_), None) => anyhow::bail!(
             "adminListener.access.mode authenticated requires a compiled-in authentication provider; this controller supports only local admin access"
@@ -112,17 +142,19 @@ pub fn auth(access: &ControllerAdminAccess, extensions: &Extensions) -> anyhow::
     }
 }
 
-/// Serves the management UI and API on the configured listener.
+/// Serves the management UI and API on the configured listener, counting the
+/// connection limits that act in `metrics`.
 pub async fn serve(
     state: State,
     listener: ControllerAdminListener,
     extensions: Extensions,
+    metrics: &LimitMetrics,
 ) -> anyhow::Result<()> {
     let app = router(state, &listener.access, extensions)?;
     let address = listener.listen;
     let bound = std::net::TcpListener::bind(address)
         .with_context(|| format!("bind admin listener on {address}"))?;
-    serve_router(bound, app, &listener.access, listener.limits).await
+    serve_router(bound, app, &listener.access, listener.limits, metrics).await
 }
 
 /// Serves `app` on `listener` with the connection limits, over HTTPS when the
@@ -132,6 +164,7 @@ pub async fn serve_router(
     app: Router,
     access: &ControllerAdminAccess,
     limits: ControllerAdminLimitsConfig,
+    metrics: &LimitMetrics,
 ) -> anyhow::Result<()> {
     let tls = match access {
         ControllerAdminAccess::Authenticated(config) => match &config.transport {
@@ -148,7 +181,7 @@ pub async fn serve_router(
     };
     info!(mode, "admin listener access mode");
     let limits = HttpListenerLimits::new(limits.max_connections, limits.connections_per_address);
-    HttpListener::from_std("admin", listener, tls, limits)?
+    HttpListener::from_std("admin", listener, tls, limits, metrics)?
         .serve(app)
         .await
 }
@@ -161,7 +194,7 @@ pub fn router(
     access: &ControllerAdminAccess,
     extensions: Extensions,
 ) -> anyhow::Result<Router> {
-    let auth = auth(access, &extensions)?;
+    let auth = auth(access, &extensions, state.audit.clone())?;
     let policy = match access {
         ControllerAdminAccess::Local => http::Policy::Local,
         ControllerAdminAccess::Authenticated(admin) => http::Policy::Authenticated {
@@ -180,13 +213,25 @@ pub fn router(
     let mut app = Router::new()
         .route("/api/v1/overview", api(get(overview)))
         .route("/api/v1/devices", api(get(devices)))
-        .route("/api/v1/daemon-config", api(get(daemon_config)))
+        .route(
+            "/api/v1/daemon-config",
+            api(get(daemon_config).put(update_daemon_config)),
+        )
+        .route(
+            "/api/v1/daemon-config/revisions",
+            api(get(daemon_config_revisions)),
+        )
+        .route(
+            "/api/v1/daemon-config/revisions/{revision}",
+            api(get(daemon_config_revision)),
+        )
         .route(
             "/api/v1/devices/{device_id}",
             api(get(device).delete(delete_device)),
         )
         .route("/api/v1/settings", api(get(settings)))
         .route("/api/v1/usage", api(get(usage_report)))
+        .route("/api/v1/audit", api(get(audit_events)))
         .route("/api", auth.authenticate_api(get(api_not_found)))
         .route("/api/{*path}", auth.authenticate_api(get(api_not_found)))
         .fallback(auth.authenticate_browser(get(

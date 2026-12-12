@@ -1,6 +1,7 @@
 import type { ColorMode } from "@agentdesktop/ui";
 import {
   startTransition,
+  useCallback,
   useEffect,
   useOptimistic,
   useRef,
@@ -19,6 +20,7 @@ import {
   saveSettings,
   setProgramChoice as sendProgramChoice,
   setupManagedDevice,
+  signInManagedDevice,
 } from "./backend";
 import type {
   Bootstrap,
@@ -118,35 +120,38 @@ export function useDesktopModel() {
   }, [view, hasLoadedStatus, showUsage]);
 
   /** `programChange` is `programChanges` from before `update` was read. */
-  function applyStatusUpdate(update: StatusUpdate, programChange: number) {
-    const nextErrors: StatusErrors = {};
-    startTransition(() => {
-      if (update.connector.status === "fulfilled") {
-        setConnector(update.connector.value);
-      } else {
-        nextErrors.connector = errorMessage(update.connector.reason);
-      }
-      if (update.managedDevice.status === "fulfilled") {
-        setManagedDevice(update.managedDevice.value);
-      } else {
-        nextErrors.managedDevice = errorMessage(update.managedDevice.reason);
-      }
-      if (update.discovery.status === "fulfilled") {
-        setDiscovery(update.discovery.value);
-      } else {
-        nextErrors.discovery = errorMessage(update.discovery.reason);
-      }
-      if (programChange === programChanges.current) {
-        if (update.programs.status === "fulfilled") {
-          setProgramManagement(update.programs.value);
+  const applyStatusUpdate = useCallback(
+    (update: StatusUpdate, programChange: number) => {
+      const nextErrors: StatusErrors = {};
+      startTransition(() => {
+        if (update.connector.status === "fulfilled") {
+          setConnector(update.connector.value);
         } else {
-          nextErrors.programs = errorMessage(update.programs.reason);
+          nextErrors.connector = errorMessage(update.connector.reason);
         }
-      }
-      setStatusErrors(nextErrors);
-      setHasLoadedStatus(true);
-    });
-  }
+        if (update.managedDevice.status === "fulfilled") {
+          setManagedDevice(update.managedDevice.value);
+        } else {
+          nextErrors.managedDevice = errorMessage(update.managedDevice.reason);
+        }
+        if (update.discovery.status === "fulfilled") {
+          setDiscovery(update.discovery.value);
+        } else {
+          nextErrors.discovery = errorMessage(update.discovery.reason);
+        }
+        if (programChange === programChanges.current) {
+          if (update.programs.status === "fulfilled") {
+            setProgramManagement(update.programs.value);
+          } else {
+            nextErrors.programs = errorMessage(update.programs.reason);
+          }
+        }
+        setStatusErrors(nextErrors);
+        setHasLoadedStatus(true);
+      });
+    },
+    [],
+  );
 
   useEffect(() => {
     let active = true;
@@ -175,12 +180,16 @@ export function useDesktopModel() {
     });
   }, [hasLoadedBootstrap]);
 
+  const managedEnrollment = managedDevice?.enrollment;
+  const managedUser = managedDevice?.user;
   useEffect(() => {
     if (
-      !managedDevice ||
-      !["pending", "issuing"].includes(managedDevice.enrollment)
+      managedEnrollment === undefined ||
+      (!["pending", "issuing"].includes(managedEnrollment) &&
+        managedUser !== "awaitingAuthentication")
     )
       return;
+    const wasSigningIn = managedUser === "awaitingAuthentication";
     let active = true;
     let timeout: number | undefined;
     let polling = false;
@@ -210,7 +219,11 @@ export function useDesktopModel() {
           startTransition(() => {
             setManagedDevice(nextManagedDevice);
           });
-          if (nextManagedDevice.enrollment === "approved") {
+          if (wasSigningIn) {
+            if (nextManagedDevice.user === "signedIn") {
+              setNotice({ tone: "success", message: "Signed in" });
+            }
+          } else if (nextManagedDevice.enrollment === "approved") {
             setNotice({
               tone: "success",
               message: "Organization access is ready",
@@ -243,7 +256,7 @@ export function useDesktopModel() {
       stopPolling();
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [managedDevice?.enrollment]);
+  }, [managedEnrollment, managedUser]);
 
   useEffect(() => {
     let active = true;
@@ -279,7 +292,7 @@ export function useDesktopModel() {
       stopPolling();
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, []);
+  }, [applyStatusUpdate]);
 
   function refresh() {
     setNotice(null);
@@ -309,8 +322,32 @@ export function useDesktopModel() {
     });
   }
 
+  function signIn() {
+    setNotice(null);
+    startManaging(async () => {
+      try {
+        const nextManagedDevice = await signInManagedDevice();
+        setManagedDevice(nextManagedDevice);
+        setNotice({
+          tone: "success",
+          message:
+            nextManagedDevice.user === "signedIn"
+              ? "Signed in"
+              : nextManagedDevice.userCode
+                ? `Confirm the code ${nextManagedDevice.userCode} in your browser`
+                : "Continue signing in in your browser",
+        });
+      } catch (error: unknown) {
+        setNotice({ tone: "error", message: errorMessage(error) });
+      }
+    });
+  }
+
   function logout() {
     setNotice(null);
+    // On a device enrolled with an enrollment token, this signs the user out
+    // and the device stays enrolled.
+    const signingOutUser = managedDevice?.user != null;
     startLoggingOut(async () => {
       try {
         await logoutManagedDevice();
@@ -323,7 +360,9 @@ export function useDesktopModel() {
         setView("home");
         setNotice({
           tone: "success",
-          message: "Signed out of the organization on this device",
+          message: signingOutUser
+            ? "Signed out"
+            : "Signed out of the organization on this device",
         });
       } catch (error: unknown) {
         setNotice({ tone: "error", message: errorMessage(error) });
@@ -436,6 +475,7 @@ export function useDesktopModel() {
     setProgramChoice,
     settings,
     showUsage,
+    signIn,
     view,
   };
 }

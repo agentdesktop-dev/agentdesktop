@@ -1,12 +1,14 @@
 use std::path::Path;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, test))]
 use std::path::PathBuf;
 
 use anyhow::Context;
+#[cfg(all(target_os = "macos", not(test)))]
+use apple_native_keyring_store::keychain::Cred;
 #[cfg(target_os = "macos")]
-use apple_native_keyring_store::keychain::{Cred, MacKeychainDomain};
+use apple_native_keyring_store::keychain::MacKeychainDomain;
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, test))]
 use crate::secure_fs;
 
 /// Platform-native durable storage for daemon secrets.
@@ -15,23 +17,27 @@ use crate::secure_fs;
 /// state directory, and only its small random key goes into Credential
 /// Manager, which limits a credential to 2560 bytes. OAuth credentials with
 /// refresh tokens exceed that.
+///
+/// Tests keep secrets in private files on every platform, as Linux does, so
+/// they run the same everywhere and never touch the user's Keychain or
+/// Credential Manager.
 pub struct SecretStore {
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, test))]
     directory: PathBuf,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     keychain: MacKeychainDomain,
 }
 
 impl SecretStore {
     pub fn new(state_dir: &Path) -> anyhow::Result<Self> {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, test))]
         {
             let directory = state_dir.join("secrets");
             secure_fs::ensure_private_dir(&directory)?;
             Ok(Self { directory })
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         {
             let _ = state_dir;
             // SAFETY: geteuid has no preconditions.
@@ -48,7 +54,7 @@ impl SecretStore {
     }
 
     pub fn get_optional(&self, service: &str, account: &str) -> anyhow::Result<Option<String>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         {
             let path = self.entry_path(service, account);
             match std::fs::read(&path) {
@@ -62,7 +68,7 @@ impl SecretStore {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         {
             let entry = Cred::build(self.keychain.clone(), service, account)
                 .context("open operating system credential store")?;
@@ -75,7 +81,7 @@ impl SecretStore {
             }
         }
 
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         {
             envelope::get(
                 &self.entry_path(service, account),
@@ -87,14 +93,14 @@ impl SecretStore {
     }
 
     pub fn set(&self, service: &str, account: &str, secret: &str) -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         {
             let path = self.entry_path(service, account);
             secure_fs::atomic_write(&path, secret.as_bytes(), 0o600)
                 .with_context(|| format!("store secret in {}", path.display()))
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         {
             Cred::build(self.keychain.clone(), service, account)
                 .context("open operating system credential store")?
@@ -102,7 +108,7 @@ impl SecretStore {
                 .context("store secret in operating system credential store")
         }
 
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         {
             envelope::set(
                 &self.entry_path(service, account),
@@ -115,7 +121,7 @@ impl SecretStore {
     }
 
     pub fn delete(&self, service: &str, account: &str) -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         {
             let path = self.entry_path(service, account);
             match std::fs::remove_file(&path) {
@@ -127,7 +133,7 @@ impl SecretStore {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(test)))]
         {
             let entry = Cred::build(self.keychain.clone(), service, account)
                 .context("open operating system credential store")?;
@@ -139,7 +145,7 @@ impl SecretStore {
             }
         }
 
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         {
             envelope::delete(
                 &self.entry_path(service, account),
@@ -150,7 +156,7 @@ impl SecretStore {
         }
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, test))]
     fn entry_path(&self, service: &str, account: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
 
@@ -989,29 +995,30 @@ mod macos_tests {
     }
 }
 
+/// Tests keep [`SecretStore`] in plain files, so this exercises the store
+/// Windows uses directly.
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::SecretStore;
+    use super::{CredentialManager, envelope};
 
     #[test]
     fn a_secret_larger_than_a_credential_round_trips_through_credential_manager() {
+        const SERVICE: &str = "dev.agentdesktop.test";
         let directory = tempfile::tempdir().unwrap();
-        let store = SecretStore::new(directory.path()).unwrap();
+        let path = directory.path().join("entry");
         let account = format!("test-{}", rand::random::<u64>());
         let secret = "x".repeat(10_000);
 
-        store
-            .set("dev.agentdesktop.test", &account, &secret)
-            .unwrap();
+        envelope::set(&path, &CredentialManager, SERVICE, &account, &secret).unwrap();
         assert_eq!(
-            store.get("dev.agentdesktop.test", &account).unwrap(),
-            secret
+            envelope::get(&path, &CredentialManager, SERVICE, &account)
+                .unwrap()
+                .as_deref(),
+            Some(secret.as_str())
         );
-        store.delete("dev.agentdesktop.test", &account).unwrap();
+        envelope::delete(&path, &CredentialManager, SERVICE, &account).unwrap();
         assert_eq!(
-            store
-                .get_optional("dev.agentdesktop.test", &account)
-                .unwrap(),
+            envelope::get(&path, &CredentialManager, SERVICE, &account).unwrap(),
             None
         );
     }

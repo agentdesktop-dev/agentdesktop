@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: frontend/.nvmrc
 
@@ -124,24 +124,47 @@ jobs:
           APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
         run: |
           bash .github/scripts/notarize-macos.sh "release/${OUTPUT_NAME}"
-          # Ticket lookup via CloudKit fails transiently; retry stapling without resubmitting.
-          for attempt in 1 2 3 4 5; do
-            if xcrun stapler staple "release/${OUTPUT_NAME}"; then
-              break
-            fi
-            if (( attempt == 5 )); then
-              echo "Stapling failed after ${attempt} attempts" >&2
-              exit 1
-            fi
-            sleep $((attempt * 15))
-          done
-          xcrun stapler validate "release/${OUTPUT_NAME}"
+          bash .github/scripts/staple-macos.sh "release/${OUTPUT_NAME}"
 
       - name: Checksum PKG
         shell: bash
         env:
           OUTPUT_NAME: agentdesktop-macos-${{ matrix.arch }}.pkg
         run: |
+          (cd release && shasum -a 256 "${OUTPUT_NAME}" > "${OUTPUT_NAME}.sha256")
+
+      - name: Build, sign, notarize and staple DMG
+        shell: bash
+        env:
+          PKG_NAME: agentdesktop-macos-${{ matrix.arch }}.pkg
+          OUTPUT_NAME: agentdesktop-macos-${{ matrix.arch }}.dmg
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+        run: |
+          # The DMG wraps the stapled PKG so it performs the same system install (daemon, group, config).
+          staging="${RUNNER_TEMP}/agentdesktop-dmg"
+          rm -rf "${staging}"
+          mkdir -p "${staging}"
+          cp "release/${PKG_NAME}" "${staging}/Install Agent Desktop.pkg"
+          dmg="release/${OUTPUT_NAME}"
+          # hdiutil intermittently reports "Resource busy" on hosted runners.
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "Agent Desktop" -srcfolder "${staging}" \
+              -fs HFS+ -format UDZO -ov "${dmg}"; then
+              break
+            fi
+            if (( attempt == 5 )); then
+              echo "hdiutil create failed after ${attempt} attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "${dmg}"
+          codesign --verify --strict --verbose=2 "${dmg}"
+          bash .github/scripts/notarize-macos.sh "${dmg}"
+          bash .github/scripts/staple-macos.sh "${dmg}"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "${dmg}"
           (cd release && shasum -a 256 "${OUTPUT_NAME}" > "${OUTPUT_NAME}.sha256")
 
       - name: Smoke test PKG install and replacement
@@ -216,7 +239,7 @@ jobs:
           path: release/binary/agentdesktop-darwin-*
           if-no-files-found: error
 
-      - name: Upload PKG
+      - name: Upload PKG and DMG
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-installer-${{ matrix.arch }}

@@ -1,7 +1,7 @@
 import { friendlyTool, ToolIcon } from "@agentdesktop/ui";
 import { Check, ChevronRight, CircleAlert, ShieldAlert } from "lucide-react";
 
-import { friendlyOs } from "../format";
+import { friendlyOs, isOnline } from "../format";
 import { navigate } from "../router";
 import type { Device } from "../types";
 import { EmptyDevices } from "./ViewStates";
@@ -47,7 +47,15 @@ export function DeviceTable({
                   <div>
                     <strong>{device.hostname || "Unnamed device"}</strong>
                     {device.enrolled_by_name ? (
-                      <span title="Enrolled by">{device.enrolled_by_name}</span>
+                      <span
+                        title={
+                          device.enrollment_token_issuer
+                            ? "Signed-in user"
+                            : "Enrolled by"
+                        }
+                      >
+                        {device.enrolled_by_name}
+                      </span>
                     ) : (
                       device.enrollment_token_id && (
                         <span
@@ -117,7 +125,7 @@ export function DefinitionList({
 }
 
 export function OnlineBadge({ timestamp }: { timestamp: number | null }) {
-  const online = timestamp !== null && Date.now() / 1000 - timestamp <= 90;
+  const online = isOnline(timestamp);
   return (
     <span className={`badge ${online ? "success" : "neutral"}`}>
       <span className="mini-dot" />

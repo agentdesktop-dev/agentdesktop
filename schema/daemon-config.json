@@ -62,7 +62,7 @@
       ]
     },
     "telemetry": {
-      "description": "Telemetry collected from managed developer tools.",
+      "description": "Telemetry collected from managed developer tools. Events go to the\ncontroller, so a local configuration file may set this only together\nwith `controller`.",
       "$ref": "#/$defs/TelemetryConfig"
     }
   },
@@ -173,11 +173,11 @@
           "type": "string"
         },
         "deviceAuthorization": {
-          "description": "Enroll with the OAuth 2.0 Device Authorization Grant (RFC 8628) instead\nof a browser redirect to a local callback.\n\nUse this on hosts without a local browser, such as servers reached over\nSSH. The daemon logs a verification URL and user code to approve from\nany other device. The identity provider must support device\nauthorization for the controller's client. The daemon must be able to\nreach the IdP's device-authorization and token endpoints directly.",
+          "description": "Enroll with the OAuth 2.0 Device Authorization Grant (RFC 8628) instead\nof a browser redirect to a local callback.\n\nUse this on hosts without a local browser, such as servers reached over\nSSH. The daemon logs a verification URL and user code to approve from\nany other device. The identity provider must support device\nauthorization for the controller's client. The daemon must be able to\nreach the IdP's device-authorization and token endpoints directly.\n\nWith `enrollmentTokenPath`, this is how a user signs in on the device\nafter it enrolled.",
           "type": "boolean"
         },
         "enrollmentTokenPath": {
-          "description": "Path to a file holding an enrollment token signed by an issuer the\ncontroller trusts (`enrollmentTokens`).\n\nThe daemon enrolls with this token instead of a user sign-in, so a\ndevice management system can enroll devices unattended. Cannot be\ncombined with `deviceAuthorization`.",
+          "description": "Path to a file holding an enrollment token signed by an issuer the\ncontroller trusts (`enrollmentTokens`).\n\nThe daemon enrolls with this token instead of a user sign-in, so a\ndevice management system can enroll devices unattended. A user can\nsign in on the device afterwards.",
           "type": [
             "string",
             "null"
@@ -264,6 +264,32 @@
         }
       ]
     },
+    "CursorConfig": {
+      "description": "Policy reconciled into Cursor's managed configuration.\n\nArbitrary keys are written directly to Cursor's policy source, using\nCursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...). Only system\nmode on macOS applies them, as a managed preferences property list. With\n`telemetry.events`, the daemon also writes Cursor's enterprise `hooks.json`\non every platform.",
+      "type": "object",
+      "additionalProperties": true
+    },
+    "CursorStartupConfig": {
+      "description": "Local Cursor paths.",
+      "type": "object",
+      "properties": {
+        "config": {
+          "description": "Policy file. Defaults to Cursor's managed preferences property list\non macOS; Cursor reads no system policy file on other platforms.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hooks": {
+          "description": "Enterprise `hooks.json` that reports telemetry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "DaemonStartupConfig": {
       "description": "Settings read only at local daemon startup. Paths use the process working directory.",
       "type": "object",
@@ -299,11 +325,17 @@
           "$ref": "#/$defs/ToolConfigPath",
           "default": {}
         },
+        "cursor": {
+          "description": "Cursor paths.",
+          "$ref": "#/$defs/CursorStartupConfig",
+          "default": {}
+        },
         "goose": {
           "description": "Goose path.",
           "$ref": "#/$defs/GooseStartupConfig",
           "default": {}
         },
+
         "grok": {
           "description": "Grok Build paths.",
           "$ref": "#/$defs/ToolConfigPath",
@@ -833,6 +865,17 @@
             }
           ]
         },
+        "cursor": {
+          "description": "Cursor system-managed policy and telemetry hooks. User daemons skip it.\nArbitrary keys are passed through directly as Cursor policies\n(`AllowedTeamId`, `UpdateMode`, ...); the policy file is written on\nmacOS only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CursorConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "goose": {
           "description": "Goose coding-agent CLI managed configuration.\n\nManaged in user mode (`--user`); system daemons skip it with an inactive reason.",
           "anyOf": [
@@ -844,6 +887,7 @@
             }
           ]
         },
+
         "grok": {
           "description": "Grok Build managed configuration.",
           "anyOf": [

@@ -49,6 +49,18 @@ signs the PKG with a Developer ID Installer certificate, and notarizes both.
 The PKG is stapled; standalone binaries cannot be, so Gatekeeper checks their
 notarization online.
 
+Each release also publishes `agentdesktop-macos-<arch>.dmg`, a disk image
+containing the stapled PKG as `Install Agent Desktop.pkg`. It performs the same
+system installation as the PKG. The DMG is signed with the Developer ID
+Application certificate, notarized, and stapled. To build one locally from a
+notarized package:
+
+```sh
+mkdir dmg && cp "Agent Desktop.pkg" "dmg/Install Agent Desktop.pkg"
+hdiutil create -volname "Agent Desktop" -srcfolder dmg -fs HFS+ -format UDZO \
+  "Agent Desktop.dmg"
+```
+
 The macOS jobs run in the protected `production-signing` GitHub environment.
 Configure these there:
 
