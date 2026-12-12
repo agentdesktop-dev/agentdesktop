@@ -335,7 +335,6 @@
           "$ref": "#/$defs/GooseStartupConfig",
           "default": {}
         },
-
         "grok": {
           "description": "Grok Build paths.",
           "$ref": "#/$defs/ToolConfigPath",
@@ -887,7 +886,6 @@
             }
           ]
         },
-
         "grok": {
           "description": "Grok Build managed configuration.",
           "anyOf": [
