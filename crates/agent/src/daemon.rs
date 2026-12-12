@@ -380,7 +380,7 @@ fn goose_config_dir(home: &Path) -> PathBuf {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("AppData/Roaming"))
-            .join("Block/goose")
+            .join("Block/goose/config")
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
