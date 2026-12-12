@@ -696,7 +696,7 @@ fn outcome(program: &'static str, state: ProgramState, detail: String) -> Progra
 
 /// The provider IDs of every program a configuration can manage, in provider
 /// order: the programs a device user can choose.
-pub const MANAGED_PROGRAMS: [&str; 9] = [
+pub const MANAGED_PROGRAMS: [&str; 10] = [
     ClaudeCode::ID,
     ClaudeDesktop::ID,
     Codex::ID,
