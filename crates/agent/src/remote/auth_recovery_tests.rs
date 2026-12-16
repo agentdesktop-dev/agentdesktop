@@ -29,11 +29,26 @@ enum Event {
     UserDetached,
 }
 
+/// How the controller treats a user's access tokens. The session starts with
+/// `stale`; refreshes return `fresh-1`, `fresh-2`, ...
+#[derive(Clone, Copy)]
+enum UserTokens {
+    /// Rejects `stale` when the stream opens, as the real controller rejects
+    /// an expired or revoked token, and accepts refreshed tokens.
+    Refreshable,
+    /// Also rejects refreshed tokens when the stream opens: a revoked device.
+    Revoked,
+    /// Accepts `fresh-1`, then rejects its stream `after` Hello: a token
+    /// that a mid-stream revalidation finds expired.
+    FirstRefreshedExpires { after: Duration },
+    /// Accepts every stream, then rejects it right after Hello.
+    RejectedAfterOpen,
+}
+
 #[derive(Clone)]
 struct Controller {
     events: mpsc::UnboundedSender<Event>,
-    reject_fresh: bool,
-    expire_first_fresh: bool,
+    user_tokens: UserTokens,
     /// How `connect` rejects a token-enrolled device, which sends no access
     /// token; `None` accepts it.
     token_rejection: Option<tonic::Code>,
@@ -135,15 +150,24 @@ impl FleetAgent for Controller {
                 "device enrollment token is no longer accepted",
             ));
         }
-        if self.reject_fresh
-            && token
-                .as_deref()
-                .is_some_and(|token| token.starts_with("Bearer fresh-"))
-        {
-            return Err(tonic::Status::unauthenticated("device was revoked"));
-        }
-        let rejected = token.as_deref() == Some("Bearer stale")
-            || (self.expire_first_fresh && token.as_deref() == Some("Bearer fresh-1"));
+        let refreshed = token
+            .as_deref()
+            .is_some_and(|token| token.starts_with("Bearer fresh-"));
+        let rejected_after = match self.user_tokens {
+            UserTokens::RejectedAfterOpen if token.is_some() => Some(Duration::ZERO),
+            UserTokens::Revoked if refreshed => {
+                return Err(tonic::Status::unauthenticated("device was revoked"));
+            }
+            UserTokens::FirstRefreshedExpires { after }
+                if token.as_deref() == Some("Bearer fresh-1") =>
+            {
+                Some(after)
+            }
+            _ if token.as_deref() == Some("Bearer stale") => {
+                return Err(tonic::Status::unauthenticated("OIDC access token rejected"));
+            }
+            _ => None,
+        };
         let mut inbound = request.into_inner();
         let (sender, receiver) = mpsc::channel(4);
         let events = self.events.clone();
@@ -152,7 +176,8 @@ impl FleetAgent for Controller {
             let Some(agent_message::Message::Hello(hello)) = hello.message else {
                 panic!("expected hello")
             };
-            if rejected {
+            if let Some(after) = rejected_after {
+                time::sleep(after).await;
                 sender
                     .send(Err(tonic::Status::unauthenticated(
                         "OIDC access token rejected",
@@ -196,22 +221,17 @@ impl Drop for Fixture {
     }
 }
 impl Fixture {
-    async fn start(
-        statuses: Vec<StatusCode>,
-        reject_fresh: bool,
-        expire_first_fresh: bool,
-    ) -> Self {
-        Self::launch(statuses, reject_fresh, expire_first_fresh, None).await
+    async fn start(statuses: Vec<StatusCode>, user_tokens: UserTokens) -> Self {
+        Self::launch(statuses, user_tokens, None).await
     }
 
     async fn start_token_enrolled(token_device: TokenDevice, statuses: Vec<StatusCode>) -> Self {
-        Self::launch(statuses, false, false, Some(token_device)).await
+        Self::launch(statuses, UserTokens::Refreshable, Some(token_device)).await
     }
 
     async fn launch(
         statuses: Vec<StatusCode>,
-        reject_fresh: bool,
-        expire_first_fresh: bool,
+        user_tokens: UserTokens,
         token_device: Option<TokenDevice>,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -308,8 +328,7 @@ impl Fixture {
         let (events_sender, events) = mpsc::unbounded_channel();
         let controller = Controller {
             events: events_sender,
-            reject_fresh,
-            expire_first_fresh,
+            user_tokens,
             token_rejection: match token_device {
                 Some(token_device) => token_device.rejection,
                 None => Some(tonic::Code::Unauthenticated),
@@ -430,7 +449,7 @@ fn token_device(user: SignedIn) -> TokenDevice {
 
 #[tokio::test]
 async fn rejected_access_token_refreshes_without_discarding_enrollment() {
-    let mut fixture = Fixture::start(vec![], false, false).await;
+    let mut fixture = Fixture::start(vec![], UserTokens::Refreshable).await;
     let event = fixture.next_event().await;
     assert!(
         matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-1") && device_id == "existing-device"),
@@ -446,7 +465,11 @@ async fn rejected_access_token_refreshes_without_discarding_enrollment() {
 
 #[tokio::test]
 async fn transient_refresh_failure_preserves_enrollment_until_recovery() {
-    let mut fixture = Fixture::start(vec![StatusCode::SERVICE_UNAVAILABLE], false, false).await;
+    let mut fixture = Fixture::start(
+        vec![StatusCode::SERVICE_UNAVAILABLE],
+        UserTokens::Refreshable,
+    )
+    .await;
     let event = fixture.next_event().await;
     assert!(
         matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
@@ -461,7 +484,7 @@ async fn transient_refresh_failure_preserves_enrollment_until_recovery() {
 
 #[tokio::test]
 async fn rejected_refresh_token_still_requires_enrollment() {
-    let mut fixture = Fixture::start(vec![StatusCode::BAD_REQUEST], false, false).await;
+    let mut fixture = Fixture::start(vec![StatusCode::BAD_REQUEST], UserTokens::Refreshable).await;
     assert!(matches!(
         fixture.next_event().await,
         Event::EnrollmentRequested
@@ -473,7 +496,7 @@ async fn rejected_refresh_token_still_requires_enrollment() {
 
 #[tokio::test]
 async fn rejection_after_refresh_still_requires_enrollment() {
-    let mut fixture = Fixture::start(vec![], true, false).await;
+    let mut fixture = Fixture::start(vec![], UserTokens::Revoked).await;
     assert!(matches!(
         fixture.next_event().await,
         Event::EnrollmentRequested
@@ -487,8 +510,42 @@ async fn rejection_after_refresh_still_requires_enrollment() {
 }
 
 #[tokio::test]
-async fn accepted_stream_resets_recovery_for_the_next_token_expiry() {
-    let mut fixture = Fixture::start(vec![], false, true).await;
+async fn rejection_right_after_a_refreshed_stream_opens_requires_enrollment() {
+    let mut fixture = Fixture::start(
+        vec![],
+        UserTokens::FirstRefreshedExpires {
+            after: Duration::ZERO,
+        },
+    )
+    .await;
+    let event = fixture.next_event().await;
+    assert!(matches!(event, Event::EnrollmentRequested), "{event:?}");
+    assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 1);
+    assert!(!fixture.directory.path().join("identity.json").exists());
+}
+
+#[tokio::test]
+async fn controller_that_rejects_every_stream_after_open_does_not_cause_a_refresh_loop() {
+    let mut fixture = Fixture::start(vec![], UserTokens::RejectedAfterOpen).await;
+    let event = fixture.next_event().await;
+    assert!(matches!(event, Event::EnrollmentRequested), "{event:?}");
+    assert_eq!(
+        fixture.refreshes.load(Ordering::SeqCst),
+        1,
+        "a rejection right after the stream opens must not reset token recovery"
+    );
+    assert!(!fixture.directory.path().join("identity.json").exists());
+}
+
+#[tokio::test]
+async fn stable_stream_resets_recovery_for_the_next_token_expiry() {
+    let mut fixture = Fixture::start(
+        vec![],
+        UserTokens::FirstRefreshedExpires {
+            after: STABLE_STREAM * 2,
+        },
+    )
+    .await;
     let event = fixture.next_event().await;
     assert!(
         matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
