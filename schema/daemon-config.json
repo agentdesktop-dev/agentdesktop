@@ -265,8 +265,21 @@
       ]
     },
     "CursorConfig": {
-      "description": "Policy reconciled into Cursor's managed configuration.\n\nArbitrary keys are written directly to Cursor's policy source, using\nCursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...). Only system\nmode on macOS applies them, as a managed preferences property list. With\n`telemetry.events`, the daemon also writes Cursor's enterprise `hooks.json`\non every platform.",
+      "description": "Policy reconciled into Cursor's managed configuration.\n\nArbitrary keys are written directly to Cursor's policy source, using\nCursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...). Only system\nmode on macOS applies them, as a managed preferences property list. With\n`hooks` or `telemetry.events`, the daemon also writes Cursor's enterprise\n`hooks.json` on every platform.",
       "type": "object",
+      "properties": {
+        "hooks": {
+          "description": "Hooks for Cursor's enterprise `hooks.json`, keyed by hook event\n(`beforeMCPExecution`, `beforeShellExecution`, ...). Each entry is a\nCursor hook object (`command`, `timeout`, `failClosed`, ...) written as\ngiven; the telemetry hooks are appended after them.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        }
+      },
       "additionalProperties": true
     },
     "CursorStartupConfig": {
@@ -281,7 +294,7 @@
           ]
         },
         "hooks": {
-          "description": "Enterprise `hooks.json` that reports telemetry.",
+          "description": "Enterprise `hooks.json` with the configured and telemetry hooks.",
           "type": [
             "string",
             "null"

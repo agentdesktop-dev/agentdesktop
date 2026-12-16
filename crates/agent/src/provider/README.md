@@ -26,7 +26,10 @@ With `telemetry.events`, the daemon also writes Cursor's enterprise
 `/etc/cursor/hooks.json`, or `%ProgramData%\Cursor\hooks.json`) with
 `sessionStart` and `preToolUse` hooks that report `session.new` and `tool.use`
 events as `cursor`. The hooks print nothing and always succeed, so they never
-decide whether a tool runs. Cursor reads hooks when a session starts. A policy
+decide whether a tool runs. Hooks under `programs.cursor.hooks` (for example
+a `beforeMCPExecution` hook that denies an MCP server) are written to the same
+file on every platform, also without telemetry, ahead of the telemetry hooks
+of the same event. Cursor reads hooks when a session starts. A policy
 or hooks file that agentdesktop did not write, such as one installed by an MDM
 profile, is reported as a conflict and left as it is.
 

@@ -22,7 +22,7 @@
 |`daemon.copilot.config`|string|Configuration file.|
 |`daemon.cursor`|object|Cursor paths.|
 |`daemon.cursor.config`|string|Policy file. Defaults to Cursor's managed preferences property list<br>on macOS; Cursor reads no system policy file on other platforms.|
-|`daemon.cursor.hooks`|string|Enterprise `hooks.json` that reports telemetry.|
+|`daemon.cursor.hooks`|string|Enterprise `hooks.json` with the configured and telemetry hooks.|
 |`daemon.grok`|object|Grok Build paths.|
 |`daemon.grok.config`|string|Configuration file.|
 |`daemon.llmProxy`|object|Local loopback LLM proxy.|
@@ -83,6 +83,7 @@
 |`programs.copilot.models.*.provider`|enum|Which managed provider entry serves the model.<br>Possible values: `agentdesktop`, `agentdesktop-anthropic`.|
 |`programs.copilot.useLlmGateway`|boolean|Whether this program uses the top-level LLM gateway.|
 |`programs.cursor`|object|Cursor system-managed policy and telemetry hooks. User daemons skip it.<br>Arbitrary keys are passed through directly as Cursor policies<br>(`AllowedTeamId`, `UpdateMode`, ...); the policy file is written on<br>macOS only.|
+|`programs.cursor.hooks`|object|Hooks for Cursor's enterprise `hooks.json`, keyed by hook event<br>(`beforeMCPExecution`, `beforeShellExecution`, ...). Each entry is a<br>Cursor hook object (`command`, `timeout`, `failClosed`, ...) written as<br>given; the telemetry hooks are appended after them.|
 |`programs.grok`|object|Grok Build managed configuration.|
 |`programs.grok.managedConfig`|object|Arbitrary values written to Grok's organization-managed TOML configuration.<br><br>Use Grok's native snake_case configuration keys. TOML has no null value,<br>so null values cannot be reconciled.|
 |`programs.grok.model`|string|Catalog ID and API model used when pointing Grok at the LLM gateway.<br><br>This is required when a top-level `llmGateway` is configured. If `models`<br>is empty, agentdesktop creates a catalog entry with this ID.|

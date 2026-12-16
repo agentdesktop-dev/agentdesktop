@@ -268,7 +268,7 @@ pub struct CursorStartupConfig {
     /// on macOS; Cursor reads no system policy file on other platforms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<PathBuf>,
-    /// Enterprise `hooks.json` that reports telemetry.
+    /// Enterprise `hooks.json` with the configured and telemetry hooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<PathBuf>,
 }
@@ -1465,11 +1465,17 @@ pub enum OpenCodeApi {
 /// Arbitrary keys are written directly to Cursor's policy source, using
 /// Cursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...). Only system
 /// mode on macOS applies them, as a managed preferences property list. With
-/// `telemetry.events`, the daemon also writes Cursor's enterprise `hooks.json`
-/// on every platform.
+/// `hooks` or `telemetry.events`, the daemon also writes Cursor's enterprise
+/// `hooks.json` on every platform.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CursorConfig {
+    /// Hooks for Cursor's enterprise `hooks.json`, keyed by hook event
+    /// (`beforeMCPExecution`, `beforeShellExecution`, ...). Each entry is a
+    /// Cursor hook object (`command`, `timeout`, `failClosed`, ...) written as
+    /// given; the telemetry hooks are appended after them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hooks: BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>>,
     /// Arbitrary Cursor policy values, flattened into this object.
     #[serde(default, flatten)]
     pub policy: BTreeMap<String, serde_json::Value>,
