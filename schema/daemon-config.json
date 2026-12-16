@@ -187,6 +187,13 @@
           "description": "Interval between device heartbeats. Defaults to `30s`.",
           "type": "string",
           "default": "30s"
+        },
+        "labels": {
+          "description": "Labels the daemon reports to the controller, such as\n`department: Engineering` or `ring: pilot`. The daemon reads them at\nstartup and sends them each time it connects; the controller stores\nthem with the device and shows them in the device view.\n\nLabels are only as trustworthy as this file: rely on them only if\nusers cannot change it, for example when a device management system\nowns it and users have no administrator rights. See \"What the\ncontroller knows about a device\" in `docs/device-identity.md`.\n\nA key is 1 to 63 letters, digits, `.`, `_` or `-`, starting and ending\nwith a letter or digit; a value is at most 256 characters without\ncontrol characters; at most 32 labels.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,

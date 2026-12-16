@@ -588,6 +588,7 @@ mod tests {
                         os: os.to_owned(),
                         architecture: "aarch64".to_owned(),
                         agent_version: version.to_owned(),
+                        labels: [("department".to_owned(), "secret-label".to_owned())].into(),
                     },
                 )
                 .await
@@ -661,6 +662,7 @@ mod tests {
         );
         for private in [
             "secret-hostname",
+            "secret-label",
             "private-mcp-name",
             "user-1",
             "device-1",

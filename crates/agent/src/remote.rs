@@ -955,6 +955,11 @@ async fn connect(
             os: std::env::consts::OS.to_string(),
             architecture: std::env::consts::ARCH.to_string(),
             agent_version: agentdesktop_core::VERSION.to_string(),
+            labels: controller
+                .labels
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
         }),
     )
     .await?;
@@ -2380,6 +2385,7 @@ mod tests {
             heartbeat_interval: Duration::from_secs(30),
             device_authorization: false,
             enrollment_token_path: None,
+            labels: Default::default(),
         };
         (directory, controller)
     }

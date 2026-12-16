@@ -1570,6 +1570,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(30),
                 device_authorization: headless,
                 enrollment_token_path: None,
+                labels: Default::default(),
             };
             let enrollment = crate::enrollment::EnrollmentState::new(true);
             let mut pending = Box::pin(super::enroll(&controller, &enrollment, None, false));
@@ -1685,6 +1686,7 @@ mod tests {
             heartbeat_interval: Duration::from_secs(30),
             device_authorization: false,
             enrollment_token_path: Some(token_path.clone()),
+            labels: Default::default(),
         };
         let enrollment = crate::enrollment::EnrollmentState::new(true);
 

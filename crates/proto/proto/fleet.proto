@@ -183,6 +183,9 @@ message Hello {
   string os = 3;
   string architecture = 4;
   string agent_version = 5;
+  // Labels from `controller.labels` in the daemon's local configuration file.
+  // As trustworthy as that file; empty from daemons that predate the field.
+  map<string, string> labels = 6;
 }
 
 message Heartbeat {

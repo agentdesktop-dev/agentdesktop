@@ -786,6 +786,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(30),
                 device_authorization: true,
                 enrollment_token_path: Some(state_dir.join("enrollment-token")),
+                labels: Default::default(),
             };
             let sign_in = SignIn::new(controller.clone(), state_dir, enrollment, None, false);
             Self {
