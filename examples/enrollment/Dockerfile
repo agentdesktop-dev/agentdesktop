@@ -21,7 +21,7 @@ RUN --mount=type=cache,id=agentdesktop-pnpm,target=/pnpm/store \
 
 # The headless daemon needs neither the UI nor WebKit, so the `headless`
 # target, which the e2e test uses, builds it on its own.
-FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS headless-builder
+FROM docker.io/library/rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS headless-builder
 ARG TARGETARCH
 ARG BUILD_PROFILE=release
 WORKDIR /app
@@ -39,7 +39,7 @@ RUN --mount=type=cache,id=agentdesktop-lab-headless-target-${TARGETARCH},target=
     cargo build --locked ${flags} --package agentdesktop-agent --bin agentdesktop-headless && \
     cp "target/${BUILD_PROFILE}/agentdesktop-headless" /usr/local/bin/
 
-FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
+FROM docker.io/library/rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 ARG TARGETARCH
 ARG BUILD_PROFILE=release
 RUN apt-get update \
