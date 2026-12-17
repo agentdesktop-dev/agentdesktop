@@ -529,6 +529,38 @@ Every other authenticated RPC (`RenewDeviceCertificate`,
 `GetLlmGatewayCredential`, `GetDeviceUsage`) performs the same certificate
 plus UserInfo check, so the IdP sees one UserInfo call per protected request.
 
+### What the controller knows about a device
+
+Some of what the controller stores about a device it checks itself, and some
+the device reports:
+
+| Attribute | Source | As trustworthy as |
+| --- | --- | --- |
+| Device ID | The device certificate, signed by the controller's device CA | The device key, which stays on the device |
+| Enrolled user (user-enrolled device) | The IdP, checked at enrollment and on every authenticated call | The IdP |
+| Signed-in user (token-enrolled device) | The IdP at `AttachUser`; rechecked for `GetLlmGatewayCredential`, not for `Connect`, certificate renewal or usage | The IdP at sign-in; the stored association does not prove a currently valid session |
+| Enrollment token issuer and ID | The token, checked against `enrollmentTokens` | Whoever can sign tokens for that issuer |
+| Hostname | `Hello` | The device's hostname: anyone who can rename the device can change it |
+| Labels | `Hello`, from `controller.labels` in the local configuration file | The local configuration file |
+| OS, architecture, agent version | `Hello` | The daemon binary |
+
+The daemon reads `controller.labels` at startup and sends them in every
+`Hello`, so a change takes effect when the daemon restarts. The controller
+checks only that they are within the limits documented in the
+[daemon configuration reference](../schema/daemon-config.md); a device that
+sends labels outside them has its stream closed with `InvalidArgument`. A
+daemon that predates labels sends none.
+
+Labels and hostnames are only as trustworthy as the people who can change
+them. With a system-mode daemon whose configuration file is owned by a device
+management system, and users without administrator rights, labels are as
+trustworthy as the device management system. If users have administrator
+rights, or the daemon runs in user mode with a configuration file the user
+owns, the user can set any label and hostname. On such devices, do not rely
+on labels or hostnames for anything that relaxes policy or grants access; use
+what the controller checks itself: the device ID, the user, or the enrollment
+token.
+
 ## Gateway credentials
 
 When the gateway is configured with `authentication.type: controllerJwt`,

@@ -34,6 +34,11 @@ export type Device = {
   enrollment_token_issuer?: string | null;
   /** ID (`jti`) of the enrollment token the device enrolled with, if any. */
   enrollment_token_id?: string | null;
+  /**
+   * Labels the device reported when it last connected (`controller.labels` in
+   * its local configuration file). As trustworthy as that file.
+   */
+  labels?: Record<string, string>;
   config_revision: number | null;
   config_state: number | null;
   config_error: string | null;

@@ -3,7 +3,7 @@ use std::{ops::ControlFlow, pin::Pin, time::Duration};
 use agentdesktop_proto::fleet::{
     AgentMessage, AttachUserRequest, AttachUserResponse, ConfigStatus, ControllerMessage,
     DaemonConfig, DetachUserRequest, DetachUserResponse, DeviceCertificateResponse,
-    DeviceUsageRequest, DeviceUsageResponse, EnrollDeviceRequest, EnrollResponse,
+    DeviceUsageRequest, DeviceUsageResponse, EnrollDeviceRequest, EnrollResponse, Hello,
     LlmGatewayCredentialRequest, LlmGatewayCredentialResponse, LoginConfiguration,
     LoginConfigurationRequest, RenewDeviceCertificateRequest, agent_message, controller_message,
     enroll_device_request::Credential, fleet_agent_server::FleetAgent,
@@ -498,20 +498,12 @@ impl ConnectSession {
         }
     }
 
-    /// Stores a message from the device. A hello must name the device that
-    /// the certificate identifies.
+    /// Stores a message from the device. A hello must pass [`check_hello`].
     async fn store(&self, message: AgentMessage) -> ControlFlow<()> {
         if let Some(agent_message::Message::Hello(hello)) = &message.message
-            && hello.device_id != self.device_id
+            && let Err(status) = check_hello(&self.device_id, hello)
         {
-            warn!(
-                authenticated_device_id = self.device_id.as_str(),
-                claimed_device_id = %hello.device_id,
-                "device certificate and hello identity do not match"
-            );
-            return self.close(Status::permission_denied(
-                "hello does not match the device certificate",
-            ));
+            return self.close(status);
         }
         let message_type = message_type(&message);
         let stored = handle_agent_message(
@@ -1017,6 +1009,28 @@ fn device_id_from_certificate(certificate_der: &[u8]) -> Result<String, Status> 
     Ok(device_id.to_owned())
 }
 
+/// A hello must name the device that the certificate identifies, and its
+/// labels must be within the limits the daemon checks its local file against.
+fn check_hello(device_id: &str, hello: &Hello) -> Result<(), Status> {
+    if hello.device_id != device_id {
+        warn!(
+            authenticated_device_id = device_id,
+            claimed_device_id = %hello.device_id,
+            "device certificate and hello identity do not match"
+        );
+        return Err(Status::permission_denied(
+            "hello does not match the device certificate",
+        ));
+    }
+    if let Err(error) = agentdesktop_core::config::validate_device_labels(&hello.labels) {
+        warn!(%error, device_id, "device sent invalid labels");
+        return Err(Status::invalid_argument(format!(
+            "invalid hello labels: {error}"
+        )));
+    }
+    Ok(())
+}
+
 /// The `agentdesktop.device.message.type` attribute for a device message: a
 /// constant, never anything the device sent.
 fn message_type(message: &AgentMessage) -> &'static str {
@@ -1211,8 +1225,9 @@ mod tests {
 
     use super::{
         ENROLL_DEVICE_RPC, FleetAgentService, RENEW_DEVICE_CERTIFICATE_RPC,
-        authenticate_enrolled_user, device_id_from_certificate, device_key_nonce_from_certificate,
-        grpc_request_info, queue_response, subscription_is_configured_for_client,
+        authenticate_enrolled_user, check_hello, device_id_from_certificate,
+        device_key_nonce_from_certificate, grpc_request_info, queue_response,
+        subscription_is_configured_for_client,
     };
     use crate::{
         audit::AuditLog,
@@ -2340,5 +2355,48 @@ mod tests {
         assert_eq!(device.programs_reported, Some(true));
         drop(database);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_hello_must_name_the_certificate_device_and_carry_valid_labels() {
+        let hello = |device_id: &str, labels: &[(&str, &str)]| super::Hello {
+            device_id: device_id.to_owned(),
+            hostname: "host".to_owned(),
+            labels: labels
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        check_hello("device", &hello("device", &[])).expect("no labels");
+        check_hello("device", &hello("device", &[("ring", "pilot")])).expect("valid labels");
+        assert_eq!(
+            check_hello("device", &hello("other", &[]))
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        for labels in [&[("ring/pilot", "yes")][..], &[("ring", "pilot\nbeta")][..]] {
+            assert_eq!(
+                check_hello("device", &hello("device", labels))
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument,
+                "{labels:?}"
+            );
+        }
+        let too_many = (0..=agentdesktop_core::config::MAX_DEVICE_LABELS)
+            .map(|index| (format!("key{index}"), "value".to_owned()))
+            .collect::<Vec<_>>();
+        let too_many = too_many
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            check_hello("device", &hello("device", &too_many))
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
     }
 }

@@ -16,6 +16,7 @@ import {
   CircleAlert,
   Code2,
   Cpu,
+  Tag,
   Trash2,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
@@ -76,6 +77,7 @@ export function DeviceView({
         ],
       ]
     : [];
+  const labels = Object.entries(device.labels ?? {});
   // A rejected configuration was not applied: the programs are those of the
   // configuration still in effect.
   const rejected = device.config_state === 3;
@@ -260,6 +262,20 @@ export function DeviceView({
           <div className="empty-inline">
             <Cpu size={20} />
             <span>No local models have been reported by this device.</span>
+          </div>
+        )}
+      </section>
+      <section className="card detail-card">
+        <CardHeader
+          title="Labels"
+          description="From the device's local configuration file, sent when it connects"
+        />
+        {labels.length ? (
+          <DefinitionList entries={labels} />
+        ) : (
+          <div className="empty-inline">
+            <Tag size={20} />
+            <span>This device reports no labels.</span>
           </div>
         )}
       </section>

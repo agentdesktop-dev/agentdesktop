@@ -77,6 +77,9 @@ pub struct DeviceSummary {
     pub enrollment_token_issuer: Option<String>,
     /// ID (`jti`) of the enrollment token the device enrolled with, if any.
     pub enrollment_token_id: Option<String>,
+    /// Labels the device reported in its last hello (`controller.labels` in
+    /// its local configuration file). As trustworthy as that file.
+    pub labels: BTreeMap<String, String>,
     pub config_revision: Option<i64>,
     pub config_state: Option<i64>,
     pub config_error: Option<String>,
@@ -99,6 +102,7 @@ struct DeviceRow {
     idp_claims_json: Option<String>,
     enrollment_token_issuer: Option<String>,
     enrollment_token_id: Option<String>,
+    labels_json: Option<String>,
     config_revision: Option<i64>,
     config_state: Option<i64>,
     config_error: Option<String>,
@@ -187,6 +191,11 @@ impl From<DeviceRow> for DeviceSummary {
             enrolled_by_name: row.idp_claims_json.as_deref().and_then(readable_name),
             enrollment_token_issuer: row.enrollment_token_issuer,
             enrollment_token_id: row.enrollment_token_id,
+            labels: row
+                .labels_json
+                .as_deref()
+                .and_then(|labels| serde_json::from_str(labels).ok())
+                .unwrap_or_default(),
             config_revision: row.config_revision,
             config_state: row.config_state,
             config_error: row.config_error,
@@ -745,7 +754,7 @@ impl Database {
             "SELECT d.id, d.hostname, d.os, d.architecture, d.agent_version,
                     d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                     d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                    d.enrollment_token_id, cs.revision AS config_revision,
+                    d.enrollment_token_id, d.labels_json, cs.revision AS config_revision,
                     cs.state AS config_state, cs.error AS config_error,
                     cs.updated_at AS config_updated_at, COUNT(x.kind) AS discovery_count
              FROM devices d
@@ -754,7 +763,7 @@ impl Database {
              GROUP BY d.id, d.hostname, d.os, d.architecture, d.agent_version,
                       d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                       d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                      d.enrollment_token_id, cs.revision, cs.state,
+                      d.enrollment_token_id, d.labels_json, cs.revision, cs.state,
                       cs.error, cs.updated_at
              ORDER BY d.last_seen_at DESC, d.hostname ASC",
         )
@@ -782,7 +791,7 @@ impl Database {
             "SELECT d.id, d.hostname, d.os, d.architecture, d.agent_version,
                     d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                     d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                    d.enrollment_token_id, cs.revision AS config_revision,
+                    d.enrollment_token_id, d.labels_json, cs.revision AS config_revision,
                     cs.state AS config_state, cs.error AS config_error,
                     cs.updated_at AS config_updated_at, COUNT(x.kind) AS discovery_count
              FROM devices d
@@ -792,7 +801,7 @@ impl Database {
              GROUP BY d.id, d.hostname, d.os, d.architecture, d.agent_version,
                       d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                       d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                      d.enrollment_token_id, cs.revision, cs.state,
+                      d.enrollment_token_id, d.labels_json, cs.revision, cs.state,
                       cs.error, cs.updated_at",
         )
         .bind(device_id)
@@ -909,10 +918,14 @@ impl Database {
     }
 
     pub async fn update_hello(&self, device_id: &str, hello: &Hello) -> anyhow::Result<()> {
+        // Sorted, so the same labels are always stored the same way.
+        let labels = (!hello.labels.is_empty())
+            .then(|| serde_json::to_string(&hello.labels.iter().collect::<BTreeMap<_, _>>()))
+            .transpose()?;
         sqlx::query(
             "UPDATE devices
              SET hostname = $2, os = $3, architecture = $4, agent_version = $5,
-                 last_seen_at = $6
+                 last_seen_at = $6, labels_json = $7
              WHERE id = $1",
         )
         .bind(device_id)
@@ -921,6 +934,7 @@ impl Database {
         .bind(&hello.architecture)
         .bind(&hello.agent_version)
         .bind(unix_time_seconds())
+        .bind(labels)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1550,6 +1564,74 @@ mod tests {
             "raw claims must not reach the API: {json}"
         );
         assert!(!json.contains("idp_claims"), "claims column leaked: {json}");
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_device_list_and_detail_show_the_labels_of_the_last_hello() {
+        let (database, path) = test_database("labels").await;
+        let hello = |labels: &[(&str, &str)]| agentdesktop_proto::fleet::Hello {
+            device_id: "device".to_owned(),
+            hostname: "host".to_owned(),
+            os: "macos".to_owned(),
+            architecture: "aarch64".to_owned(),
+            agent_version: "1.0.0".to_owned(),
+            labels: labels
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        };
+        fn labels(device: &super::DeviceSummary) -> Vec<(&str, &str)> {
+            device
+                .labels
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect()
+        }
+
+        let devices = database.list_devices().await.expect("list devices");
+        assert!(devices[0].labels.is_empty(), "no hello yet");
+
+        database
+            .update_hello(
+                "device",
+                &hello(&[("ring", "pilot"), ("department", "Engineering")]),
+            )
+            .await
+            .expect("store hello");
+        let devices = database.list_devices().await.expect("list devices");
+        assert_eq!(
+            labels(&devices[0]),
+            [("department", "Engineering"), ("ring", "pilot")]
+        );
+        let detail = database
+            .get_device("device")
+            .await
+            .expect("load device")
+            .expect("device exists");
+        assert_eq!(
+            labels(&detail.device),
+            [("department", "Engineering"), ("ring", "pilot")]
+        );
+        let json = serde_json::to_value(&detail).expect("serialize");
+        assert_eq!(
+            json["labels"],
+            serde_json::json!({ "department": "Engineering", "ring": "pilot" })
+        );
+
+        // A daemon that predates labels, or whose labels were removed, sends none.
+        database
+            .update_hello("device", &hello(&[]))
+            .await
+            .expect("store hello");
+        let detail = database
+            .get_device("device")
+            .await
+            .expect("load device")
+            .expect("device exists");
+        assert!(detail.device.labels.is_empty());
 
         drop(database);
         let _ = std::fs::remove_file(path);

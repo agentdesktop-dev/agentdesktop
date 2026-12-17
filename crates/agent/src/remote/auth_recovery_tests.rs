@@ -16,6 +16,7 @@ enum Event {
     Connected {
         token: Option<String>,
         device_id: String,
+        labels: std::collections::BTreeMap<String, String>,
     },
     EnrollmentRequested,
     TokenDeviceRejected,
@@ -188,6 +189,7 @@ impl FleetAgent for Controller {
                 let _ = events.send(Event::Connected {
                     token,
                     device_id: hello.device_id,
+                    labels: hello.labels.into_iter().collect(),
                 });
                 while inbound
                     .message()
@@ -349,6 +351,7 @@ impl Fixture {
             heartbeat_interval: Duration::from_secs(30),
             device_authorization: false,
             enrollment_token_path,
+            labels: [("ring".to_owned(), "pilot".to_owned())].into(),
         };
         let (logout_sender, mut logout) = mpsc::channel(1);
         let (current, current_receiver) = watch::channel(Some(CurrentConfig {
@@ -452,7 +455,7 @@ async fn rejected_access_token_refreshes_without_discarding_enrollment() {
     let mut fixture = Fixture::start(vec![], UserTokens::Refreshable).await;
     let event = fixture.next_event().await;
     assert!(
-        matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-1") && device_id == "existing-device"),
+        matches!(event, Event::Connected { ref token, ref device_id, .. } if token.as_deref() == Some("Bearer fresh-1") && device_id == "existing-device"),
         "{event:?}"
     );
     assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 1);
@@ -472,7 +475,7 @@ async fn transient_refresh_failure_preserves_enrollment_until_recovery() {
     .await;
     let event = fixture.next_event().await;
     assert!(
-        matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
+        matches!(event, Event::Connected { ref token, ref device_id, .. } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
         "{event:?}"
     );
     assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 2);
@@ -548,7 +551,7 @@ async fn stable_stream_resets_recovery_for_the_next_token_expiry() {
     .await;
     let event = fixture.next_event().await;
     assert!(
-        matches!(event, Event::Connected { ref token, ref device_id } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
+        matches!(event, Event::Connected { ref token, ref device_id, .. } if token.as_deref() == Some("Bearer fresh-2") && device_id == "existing-device"),
         "{event:?}"
     );
     assert_eq!(fixture.refreshes.load(Ordering::SeqCst), 2);
@@ -634,8 +637,8 @@ async fn token_device_authenticates_with_its_certificate_alone_while_a_user_is_s
     );
     let event = fixture.next_event().await;
     assert!(
-        matches!(event, Event::Connected { token: None, ref device_id } if device_id == "existing-device"),
-        "the controller stream carries no access token: {event:?}"
+        matches!(event, Event::Connected { token: None, ref device_id, ref labels } if device_id == "existing-device" && labels.get("ring").map(String::as_str) == Some("pilot")),
+        "the controller stream carries no access token, and the hello carries the labels: {event:?}"
     );
 
     assert_eq!(

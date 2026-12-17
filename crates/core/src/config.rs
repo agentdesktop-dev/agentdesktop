@@ -606,6 +606,63 @@ pub struct ControllerConnectionConfig {
     /// sign in on the device afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_token_path: Option<PathBuf>,
+    /// Labels the daemon reports to the controller, such as
+    /// `department: Engineering` or `ring: pilot`. The daemon reads them at
+    /// startup and sends them each time it connects; the controller stores
+    /// them with the device and shows them in the device view.
+    ///
+    /// Labels are only as trustworthy as this file: rely on them only if
+    /// users cannot change it, for example when a device management system
+    /// owns it and users have no administrator rights. See "What the
+    /// controller knows about a device" in `docs/device-identity.md`.
+    ///
+    /// A key is 1 to 63 letters, digits, `.`, `_` or `-`, starting and ending
+    /// with a letter or digit; a value is at most 256 characters without
+    /// control characters; at most 32 labels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// The most labels a device may report.
+pub const MAX_DEVICE_LABELS: usize = 32;
+/// The longest device label key, in characters.
+pub const MAX_DEVICE_LABEL_KEY_CHARS: usize = 63;
+/// The longest device label value, in characters.
+pub const MAX_DEVICE_LABEL_VALUE_CHARS: usize = 256;
+
+/// Checks device labels against the limits documented on
+/// [`ControllerConnectionConfig::labels`]. The daemon checks its local file
+/// with this, and the controller checks what a device reports.
+pub fn validate_device_labels<'a>(
+    labels: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> anyhow::Result<()> {
+    let mut count = 0;
+    for (key, value) in labels {
+        count += 1;
+        if count > MAX_DEVICE_LABELS {
+            anyhow::bail!("at most {MAX_DEVICE_LABELS} device labels are allowed");
+        }
+        let alphanumeric = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+        if key.len() > MAX_DEVICE_LABEL_KEY_CHARS
+            || !alphanumeric(key.chars().next())
+            || !alphanumeric(key.chars().last())
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            anyhow::bail!(
+                "device label key {key:?} must be 1 to {MAX_DEVICE_LABEL_KEY_CHARS} letters, digits, '.', '_' or '-', starting and ending with a letter or digit"
+            );
+        }
+        if value.chars().count() > MAX_DEVICE_LABEL_VALUE_CHARS
+            || value.chars().any(char::is_control)
+        {
+            anyhow::bail!(
+                "device label {key:?} must have a value of at most {MAX_DEVICE_LABEL_VALUE_CHARS} characters without control characters"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Startup configuration for the Agentdesktop fleet controller.
@@ -2216,6 +2273,7 @@ fn parse_local_daemon(contents: &str) -> anyhow::Result<DaemonConfig> {
         if controller.ca_certificate_path.as_os_str().is_empty() {
             anyhow::bail!("controller.caCertificatePath cannot be empty");
         }
+        validate_device_labels(&controller.labels).context("controller.labels")?;
     }
     if config.inventory_interval.is_zero() {
         anyhow::bail!("inventoryInterval must be greater than zero");
@@ -3110,6 +3168,48 @@ programs: { claudeCode: { useLlmGateway: false } }
         // A document pushed by the controller carries no controller section.
         super::parse_daemon(telemetry).expect("telemetry from the controller");
         super::parse_daemon_file("programs: {}").expect("no telemetry");
+    }
+
+    #[test]
+    fn controller_labels_are_validated() {
+        let controller =
+            "controller:\n  address: https://controller.example.com\n  caCertificatePath: ca.pem\n";
+        let config = super::parse_local_daemon(&format!(
+            "{controller}  labels:\n    department: Engineering\n    ring: pilot\n    team.name_2-b: \"Platform & Tools\"\n"
+        ))
+        .expect("valid labels");
+        let labels = config.controller.unwrap().labels;
+        assert_eq!(labels["department"], "Engineering");
+        assert_eq!(labels["ring"], "pilot");
+        assert_eq!(labels["team.name_2-b"], "Platform & Tools");
+
+        let too_many = (0..=super::MAX_DEVICE_LABELS)
+            .map(|index| format!("    key{index}: value\n"))
+            .collect::<String>();
+        for labels in [
+            "    \"\": value\n".to_owned(),
+            "    -ring: pilot\n".to_owned(),
+            "    ring.: pilot\n".to_owned(),
+            "    \"ring pilot\": yes\n".to_owned(),
+            "    \"ring/pilot\": yes\n".to_owned(),
+            format!("    {}: value\n", "k".repeat(64)),
+            format!("    ring: {}\n", "v".repeat(257)),
+            "    ring: \"pilot\\nbeta\"\n".to_owned(),
+            too_many,
+        ] {
+            let error =
+                super::parse_local_daemon(&format!("{controller}  labels:\n{labels}")).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("controller.labels"),
+                "{labels}: {error:#}"
+            );
+        }
+        super::parse_local_daemon(&format!(
+            "{controller}  labels:\n    {}: {}\n    empty: \"\"\n",
+            "k".repeat(63),
+            "v".repeat(256)
+        ))
+        .expect("labels at the limits");
     }
 
     #[test]
