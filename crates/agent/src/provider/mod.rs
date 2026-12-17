@@ -23,6 +23,7 @@ pub mod ollama;
 pub mod opencode;
 pub mod pi;
 pub(crate) mod shared;
+mod user_file;
 pub mod vscode;
 
 /// An integration with a developer tool or local model runtime.

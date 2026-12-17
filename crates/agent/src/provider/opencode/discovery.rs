@@ -2,7 +2,6 @@ use super::OpenCode;
 
 use std::{
     collections::BTreeSet,
-    fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
@@ -10,7 +9,7 @@ use std::{
 use agentdesktop_core::model::Agent;
 use memchr::memmem;
 
-use crate::provider::metadata;
+use crate::provider::{metadata, user_file};
 
 const VERSION_MARKER: &[u8] = b"user-agent=opencode/";
 const MAX_VERSION_LENGTH: usize = 64;
@@ -49,9 +48,9 @@ fn executable_candidates() -> Vec<PathBuf> {
 
 /// Reads OpenCode's embedded user-agent marker without executing the binary.
 fn embedded_version(executable: &Path) -> Option<String> {
-    let file = File::open(executable).ok()?;
+    let file = user_file::open_regular(executable).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_BINARY_SIZE {
+    if metadata.len() > MAX_BINARY_SIZE {
         return None;
     }
     embedded_version_from_reader(file, 64 * 1024)

@@ -9,7 +9,7 @@ use std::{
 use agentdesktop_core::model::{Agent, McpServer};
 use serde_json::Value;
 
-use crate::provider::metadata;
+use crate::provider::{metadata, user_file};
 
 const NPM_PACKAGE: &str = "@anthropic-ai/claude-code";
 
@@ -150,7 +150,7 @@ fn merged_managed_mcp_servers(files: &[PathBuf]) -> Vec<McpServer> {
 
 fn installed_plugin_roots(home: &Path) -> Vec<PathBuf> {
     let path = home.join(".claude/plugins/installed_plugins.json");
-    let Ok(contents) = fs::read(&path) else {
+    let Ok(contents) = user_file::read_config(&path) else {
         return Vec::new();
     };
     let Ok(document) = serde_json::from_slice::<Value>(&contents) else {
@@ -169,7 +169,7 @@ fn installed_plugin_roots(home: &Path) -> Vec<PathBuf> {
 }
 
 pub(in crate::provider) fn mcp_servers_from_json(path: &Path) -> Vec<McpServer> {
-    let Ok(contents) = fs::read(path) else {
+    let Ok(contents) = user_file::read_config(path) else {
         return Vec::new();
     };
     let Ok(document) = serde_json::from_slice::<Value>(&contents) else {
@@ -189,7 +189,7 @@ fn mcp_servers_from_value(document: &Value, source: &Path) -> Vec<McpServer> {
 }
 
 fn managed_mcp_servers_from_json(path: &Path) -> Vec<McpServer> {
-    let Ok(contents) = fs::read(path) else {
+    let Ok(contents) = user_file::read_config(path) else {
         return Vec::new();
     };
     let Ok(document) = serde_json::from_slice::<Value>(&contents) else {

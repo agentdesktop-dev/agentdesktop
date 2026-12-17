@@ -2,13 +2,12 @@ use super::Codex;
 
 use std::{
     collections::BTreeSet,
-    fs,
     path::{Path, PathBuf},
 };
 
 use agentdesktop_core::model::{Agent, McpServer};
 
-use crate::provider::metadata;
+use crate::provider::{metadata, user_file};
 
 pub(super) fn discover() -> Option<Agent> {
     let executable = metadata::find_executable(Codex::ID, executable_candidates())?;
@@ -127,7 +126,7 @@ fn skill_roots() -> Vec<PathBuf> {
 }
 
 fn mcp_servers_from_toml(path: &Path) -> Vec<McpServer> {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(contents) = user_file::read_config_string(path) else {
         return Vec::new();
     };
     let Ok(document) = toml::from_str::<toml::Value>(&contents) else {
