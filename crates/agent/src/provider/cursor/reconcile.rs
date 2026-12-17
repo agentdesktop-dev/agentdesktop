@@ -1,5 +1,6 @@
 use super::Cursor;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use agentdesktop_core::config::CursorConfig;
@@ -73,7 +74,7 @@ pub(super) fn plan(
         None => plan.report_inactive(NO_POLICY_FILE_REASON),
     }
 
-    match hooks_file(&hooks) {
+    match hooks_file(config, &hooks) {
         Some(contents) => write_owned(hooks_path, &hooks_owner, &contents, "hooks", plan),
         None => remove_owned(hooks_path, &hooks_owner, "hooks", plan),
     }
@@ -98,17 +99,29 @@ fn serialize_policy(config: &CursorConfig) -> anyhow::Result<Vec<u8>> {
     Ok(contents)
 }
 
-/// Cursor's enterprise `hooks.json` with the telemetry hooks, or `None` when
-/// no telemetry event needs one. `preToolUse` runs before every tool,
-/// including shell commands and MCP calls, so it is the only tool hook.
-/// Cursor runs `command` through a shell, so it is rendered as one string.
-fn hooks_file(hooks: &Hooks<'_>) -> Option<Vec<u8>> {
-    let mut events = serde_json::Map::new();
-    if let Some(command) = hooks.session_new {
-        events.insert("sessionStart".to_owned(), hook_entries(command));
-    }
-    if let Some(command) = hooks.tool_use {
-        events.insert("preToolUse".to_owned(), hook_entries(command));
+/// Cursor's enterprise `hooks.json` with the configured hooks followed by the
+/// telemetry hooks, or `None` when there are neither. `preToolUse` runs
+/// before every tool, including shell commands and MCP calls, so it is the
+/// only telemetry tool hook. Cursor runs `command` through a shell, so it is
+/// rendered as one string.
+fn hooks_file(config: &CursorConfig, hooks: &Hooks<'_>) -> Option<Vec<u8>> {
+    let mut events: BTreeMap<&str, Vec<Value>> = config
+        .hooks
+        .iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(event, entries)| {
+            let entries = entries.iter().cloned().map(Value::Object).collect();
+            (event.as_str(), entries)
+        })
+        .collect();
+    let telemetry = [
+        ("sessionStart", hooks.session_new),
+        ("preToolUse", hooks.tool_use),
+    ];
+    for (event, command) in telemetry {
+        if let Some(command) = command {
+            events.entry(event).or_default().push(hook_entry(command));
+        }
     }
     if events.is_empty() {
         return None;
@@ -119,7 +132,7 @@ fn hooks_file(hooks: &Hooks<'_>) -> Option<Vec<u8>> {
     Some(contents)
 }
 
-fn hook_entries(command: &CommandSpec) -> Value {
+fn hook_entry(command: &CommandSpec) -> Value {
     // Cursor treats exit code 2 as a deny: a binary that rejects these
     // arguments must not block every tool call. PowerShell already reports
     // a failing native command as exit code 1.
@@ -127,7 +140,7 @@ fn hook_entries(command: &CommandSpec) -> Value {
     let command = format!("{} || true", render_command(command));
     #[cfg(windows)]
     let command = render_command(command);
-    json!([{ "command": command }])
+    json!({ "command": command })
 }
 
 fn owner_path(path: &Path) -> std::path::PathBuf {
@@ -366,6 +379,77 @@ programs:
         let command = hooks["hooks"]["preToolUse"][0]["command"].as_str().unwrap();
         assert!(command.ends_with("'cursor-pre-tool-use' '--include-input' || true"));
         assert_eq!(hooks["hooks"].get("sessionStart"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn configured_hooks_are_written_before_the_telemetry_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        let cursor = cursor(root.path());
+        let yaml = r#"
+telemetry:
+  events: [tool.use]
+programs:
+  cursor:
+    AllowedTeamId: "12345"
+    hooks:
+      beforeMCPExecution:
+        - command: ./check-mcp.sh
+          failClosed: true
+      preToolUse:
+        - command: ./audit.sh
+          matcher: Shell
+"#;
+        apply(&cursor, yaml);
+
+        assert_eq!(
+            read_policy(cursor.policy_path.as_ref().unwrap()),
+            json!({ "AllowedTeamId": "12345" }),
+            "hooks are not a policy key"
+        );
+        assert_eq!(
+            read_hooks(&cursor.hooks_path),
+            json!({
+                "version": 1,
+                "hooks": {
+                    "beforeMCPExecution": [{ "command": "./check-mcp.sh", "failClosed": true }],
+                    "preToolUse": [
+                        { "command": "./audit.sh", "matcher": "Shell" },
+                        {
+                            "command": "'/opt/Agent Desktop/agentdesktop' '--socket' '/run/agentdesktop.sock' 'hook' 'cursor-pre-tool-use' || true",
+                        },
+                    ],
+                },
+            })
+        );
+        let again = plan(&cursor, &parse_daemon(yaml).unwrap()).render();
+        assert!(again.contains("0 changes, 2 unchanged"), "{again}");
+    }
+
+    #[test]
+    fn configured_hooks_are_written_without_telemetry() {
+        let root = tempfile::tempdir().unwrap();
+        let cursor = cursor(root.path());
+        apply(
+            &cursor,
+            "programs:\n  cursor:\n    hooks:\n      beforeMCPExecution:\n        - command: ./check-mcp.sh\n",
+        );
+
+        assert_eq!(
+            read_hooks(&cursor.hooks_path),
+            json!({
+                "version": 1,
+                "hooks": { "beforeMCPExecution": [{ "command": "./check-mcp.sh" }] },
+            })
+        );
+        assert!(
+            !cursor.policy_path.as_ref().unwrap().exists(),
+            "hooks alone leave no policy file"
+        );
+
+        // Removing the hooks removes the file again.
+        apply(&cursor, "programs:\n  cursor: {}\n");
+        assert!(!cursor.hooks_path.exists());
     }
 
     #[test]
