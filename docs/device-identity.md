@@ -115,7 +115,7 @@ sequenceDiagram
     Controller->>Controller: Verify CSR signature
     Controller->>IdP: Fetch JWKS if the ID token key ID is unknown
     Controller->>Controller: Verify ID token signature, iss, aud, exp, and sub
-    Controller->>Controller: Require nonce equal to the hash of the CSR public key (no nonce only if the IdP offers device authorization)
+    Controller->>Controller: Require nonce equal to the hash of the CSR public key (no nonce only while device authorization is offered)
     Controller->>IdP: UserInfo with access_token
     IdP-->>Controller: sub
     Controller->>Controller: Require UserInfo sub equal to ID token sub
@@ -267,8 +267,25 @@ daemon's controller connection. The IdP must advertise a
    expires.
 4. The daemon calls `EnrollDevice` as in the browser flow. RFC 8628 has no
    nonce, so these tokens are not bound to the device key. The controller
-   accepts tokens without a nonce only when the IdP advertises a device
-   authorization endpoint.
+   accepts tokens without a nonce while it offers this flow: when the IdP
+   advertises a device authorization endpoint and the controller's
+   `oidc.deviceAuthorization` is not `false` (it defaults to `true`).
+
+Allowing this flow weakens the binding of sign-ins to device keys for every
+device, not only for those that use it. The controller cannot tell a device
+authorization token from any other ID token without a nonce, such as one
+obtained with a refresh token or by another client of the same IdP client ID.
+Anyone holding such an ID token and its access token for a user can enroll a
+key of their choosing as that user's device. That includes device-code
+phishing: an attacker starts the flow on their own machine and persuades a
+user to approve the code.
+
+> **Recommended: set `oidc.deviceAuthorization: false` in the controller
+> configuration** unless some devices cannot open a browser. The controller
+> then stops advertising the flow in `GetLoginConfiguration` and rejects every
+> token without a nonce bound to the device key. The setting defaults to
+> `true` only so that existing deployments keep working. In the Helm chart,
+> set `oidc.deviceAuthorization: false` in the values.
 
 ### Enrollment token
 
@@ -444,8 +461,11 @@ On `EnrollDevice` the controller:
    SubjectPublicKeyInfo. This ties the sign-in to the key without the
    controller storing anything: a token from a refresh grant (which should
    carry no nonce, or else the original one) or from a sign-in for another
-   key is rejected. A token without a nonce is accepted only when the IdP
-   advertises device authorization, because that grant cannot carry one.
+   key is rejected. A token without a nonce is accepted while the controller
+   offers device authorization (the IdP advertises it and
+   `oidc.deviceAuthorization` is not `false`), because that grant cannot
+   carry one. Any token without a nonce is then accepted, including a
+   refreshed one; see [Device authorization flow](#device-authorization-flow).
 4. Calls the IdP's UserInfo endpoint with the access token and requires its
    `sub` to equal the ID token's `sub`. This binds the access token, which the
    daemon will present on every later call, to the validated ID token.

@@ -2357,6 +2357,7 @@ mod fleet_service {
                 self.issuer.clone(),
                 "fleet".to_owned(),
                 "http://127.0.0.1/callback".to_owned(),
+                true,
             )
             .await
             .unwrap()

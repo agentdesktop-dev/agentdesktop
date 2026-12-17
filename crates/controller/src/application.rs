@@ -73,6 +73,7 @@ pub async fn run(
         oidc.issuer.clone(),
         oidc.client_id.clone(),
         oidc.redirect_uri.clone(),
+        oidc.device_authorization,
     )
     .await
     .context("initialize OIDC enrollment")?;

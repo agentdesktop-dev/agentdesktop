@@ -635,6 +635,10 @@
           "description": "Public OpenID Connect client identifier.",
           "type": "string"
         },
+        "deviceAuthorization": {
+          "description": "Whether devices may sign in with the OAuth device authorization grant\n(RFC 8628), when the identity provider offers it.\n\nThat grant cannot carry the `nonce` that binds a browser sign-in to the\ndevice key, so while it is allowed the controller also accepts ID tokens\nwithout a nonce, such as one obtained with a refresh token. Set to\n`false` to require every enrollment and sign-in to be bound to the\ndevice key; devices then sign in with the browser flow only.\n\nRecommended: `false`. Leave it `true` only if some devices cannot open\na browser, such as servers reached over SSH, and sign in with the\ndaemon's `controller.deviceAuthorization`. It defaults to `true` only\nso that existing deployments keep working.",
+          "type": "boolean"
+        },
         "issuer": {
           "description": "Exact OpenID Connect issuer URL.",
           "type": "string"

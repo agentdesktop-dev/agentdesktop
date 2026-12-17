@@ -24,6 +24,10 @@ oidc:
   issuer: https://id.example.com
   clientId: agentdesktop
   redirectUri: http://127.0.0.1:51327/callback
+  # Allow sign-in with the OAuth device authorization grant. Such sign-ins are
+  # not bound to the device key, so set this to false unless some devices
+  # cannot open a browser. See docs/device-identity.md.
+  deviceAuthorization: true
 allowInsecureDev: false
 
 # Optional short-lived JWT issuer for authenticated LLM gateways.
