@@ -574,6 +574,12 @@ checks only that they are within the limits documented in the
 sends labels outside them has its stream closed with `InvalidArgument`. A
 daemon that predates labels sends none.
 
+The controller also closes the stream with `InvalidArgument` when the
+`Hello` hostname is one enrollment would refuse (blank, over 255 bytes, or
+with control characters), or when the OS or architecture is over 64 bytes,
+the agent version over 128 bytes, or any of them has control characters. It
+stores at most 4 KiB of a `ConfigStatus` error and cuts the rest.
+
 Labels and hostnames are only as trustworthy as the people who can change
 them. With a system-mode daemon whose configuration file is owned by a device
 management system, and users without administrator rights, labels are as

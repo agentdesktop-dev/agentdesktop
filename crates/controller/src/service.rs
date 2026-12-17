@@ -1045,8 +1045,17 @@ fn device_id_from_certificate(certificate_der: &[u8]) -> Result<String, Status> 
     Ok(device_id.to_owned())
 }
 
-/// A hello must name the device that the certificate identifies, and its
-/// labels must be within the limits the daemon checks its local file against.
+/// Longest operating system and architecture names a hello may carry.
+const MAX_HELLO_PLATFORM_BYTES: usize = 64;
+/// Longest agent version a hello may carry.
+const MAX_HELLO_VERSION_BYTES: usize = 128;
+/// Longest configuration error stored from a device; longer ones are cut.
+const MAX_CONFIG_ERROR_BYTES: usize = 4096;
+
+/// A hello must name the device that the certificate identifies, its
+/// hostname must be one enrollment accepts, its other fields short and free
+/// of control characters, and its labels within the limits the daemon checks
+/// its local file against.
 fn check_hello(device_id: &str, hello: &Hello) -> Result<(), Status> {
     if hello.device_id != device_id {
         warn!(
@@ -1057,6 +1066,28 @@ fn check_hello(device_id: &str, hello: &Hello) -> Result<(), Status> {
         return Err(Status::permission_denied(
             "hello does not match the device certificate",
         ));
+    }
+    if crate::oidc::validate_hostname(&hello.hostname).is_err() {
+        warn!(device_id, "device sent an invalid hostname");
+        return Err(Status::invalid_argument("invalid hello hostname"));
+    }
+    for (field, value, limit) in [
+        ("os", &hello.os, MAX_HELLO_PLATFORM_BYTES),
+        (
+            "architecture",
+            &hello.architecture,
+            MAX_HELLO_PLATFORM_BYTES,
+        ),
+        (
+            "agent version",
+            &hello.agent_version,
+            MAX_HELLO_VERSION_BYTES,
+        ),
+    ] {
+        if value.len() > limit || value.chars().any(char::is_control) {
+            warn!(device_id, field, "device sent an invalid hello field");
+            return Err(Status::invalid_argument(format!("invalid hello {field}")));
+        }
     }
     if let Err(error) = agentdesktop_core::config::validate_device_labels(&hello.labels) {
         warn!(%error, device_id, "device sent invalid labels");
@@ -1121,7 +1152,11 @@ async fn handle_agent_message(
                 discoveries, mcp_servers, skills, model_runtimes, models, "stored device inventory"
             );
         }
-        Some(agent_message::Message::ConfigStatus(status)) => {
+        Some(agent_message::Message::ConfigStatus(mut status)) => {
+            if status.error.len() > MAX_CONFIG_ERROR_BYTES {
+                let end = status.error.floor_char_boundary(MAX_CONFIG_ERROR_BYTES);
+                status.error.truncate(end);
+            }
             store_config_status(database, device_id, &status).await?;
             if status.error.is_empty() {
                 info!(
@@ -2393,6 +2428,53 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[tokio::test]
+    async fn a_long_configuration_error_is_cut() {
+        use agentdesktop_proto::fleet::{AgentMessage, ConfigState, ConfigStatus, agent_message};
+
+        use super::{FleetMetrics, MAX_CONFIG_ERROR_BYTES};
+        let path = std::env::temp_dir().join(format!(
+            "agentdesktop-long-config-error-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let database = Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        database
+            .enroll_device("device", "host", "issuer", "subject", None)
+            .await
+            .unwrap();
+        // A multi-byte character straddles the limit.
+        let error = format!(
+            "{}é{}",
+            "e".repeat(MAX_CONFIG_ERROR_BYTES - 1),
+            "e".repeat(1024)
+        );
+        let message = AgentMessage {
+            message: Some(agent_message::Message::ConfigStatus(ConfigStatus {
+                revision: 1,
+                state: ConfigState::Failed.into(),
+                error,
+                ..Default::default()
+            })),
+        };
+        super::handle_agent_message(&database, &FleetMetrics::disabled(), "device", message)
+            .await
+            .unwrap();
+        let stored = database
+            .get_device("device")
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .config_error
+            .unwrap();
+        assert_eq!(stored, "e".repeat(MAX_CONFIG_ERROR_BYTES - 1));
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn a_hello_must_name_the_certificate_device_and_carry_valid_labels() {
         let hello = |device_id: &str, labels: &[(&str, &str)]| super::Hello {
@@ -2421,6 +2503,48 @@ mod tests {
                 "{labels:?}"
             );
         }
+        for invalid in [
+            super::Hello {
+                hostname: String::new(),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                hostname: "h".repeat(256),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                hostname: "host\u{1b}[31m".to_owned(),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                os: "x".repeat(65),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                architecture: "arm64\n".to_owned(),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                agent_version: "1".repeat(129),
+                ..hello("device", &[])
+            },
+        ] {
+            assert_eq!(
+                check_hello("device", &invalid).unwrap_err().code(),
+                Code::InvalidArgument,
+                "{invalid:?}"
+            );
+        }
+        check_hello(
+            "device",
+            &super::Hello {
+                os: "macos".to_owned(),
+                architecture: "aarch64".to_owned(),
+                agent_version: "0.1.1".to_owned(),
+                ..hello("device", &[])
+            },
+        )
+        .expect("a daemon's hello");
         let too_many = (0..=agentdesktop_core::config::MAX_DEVICE_LABELS)
             .map(|index| (format!("key{index}"), "value".to_owned()))
             .collect::<Vec<_>>();
