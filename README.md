@@ -864,6 +864,17 @@ When the service refuses the file, the error names the file or folder, the
 owner or the account that can modify it, and the `icacls` command that fixes
 it.
 
+The same rule protects the machine-wide files the service writes for other
+programs, such as `%ProgramData%\Cursor\hooks.json`. Standard users can create
+folders under `%ProgramData%`, and a folder they own there could be turned into
+a link that sends the service's writes and removals, made as SYSTEM, to any
+file on the machine. Folders the service creates there can be modified only
+by SYSTEM and Administrators. If such a file or one of its folders is not
+protected, the service does not write it and reports the program as failed,
+with the owner or the account that can modify it. A folder there owned by a
+standard user may be an attack rather than a mistake: if nobody expected it,
+delete it and the service recreates it.
+
 ## Start locally, grow into a fleet
 
 Agentdesktop uses the same daemon and tool-native configuration model at every

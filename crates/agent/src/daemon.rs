@@ -466,7 +466,7 @@ where
     // A standard user who can write the SYSTEM service's configuration can
     // point it at a controller of their choosing.
     if !args.user {
-        secure_fs::verify_system_trusted(&config_path)
+        secure_fs::verify_system_trusted(&config_path, secure_fs::TrustedUse::Deployed)
             .context("refusing the daemon configuration file")?;
     }
     let config = config::load_daemon(&config_path)?;

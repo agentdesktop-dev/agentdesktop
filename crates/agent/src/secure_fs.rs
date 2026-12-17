@@ -43,7 +43,7 @@ pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
             );
         }
         restrict_windows_directory(path, &sddl)?;
-        verify_system_trusted(path)?;
+        verify_system_trusted(path, TrustedUse::Deployed)?;
     }
     Ok(())
 }
@@ -102,6 +102,19 @@ fn trusted_owner(owner: &str, user: &str) -> bool {
     owner == user || TRUSTED_SIDS.contains(&owner)
 }
 
+/// What a file SYSTEM relies on is for, which decides the advice in the
+/// error when it is not protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustedUse {
+    /// Put in place by an administrator, the installer, or a device
+    /// management system, or created by the daemon for itself: its
+    /// configuration and state.
+    Deployed,
+    /// A machine-wide file the reconciler writes for other programs, such as
+    /// `%ProgramData%\Cursor\hooks.json`.
+    MachinePolicy,
+}
+
 /// Why an object is not protected from non-administrators.
 #[cfg(any(windows, test))]
 #[derive(Debug)]
@@ -146,6 +159,7 @@ fn untrusted_message(
     path: &Path,
     object: &Path,
     reason: &Untrusted,
+    usage: TrustedUse,
     name: &dyn Fn(&str) -> Option<String>,
 ) -> String {
     let account = |sid: &str| match name(sid) {
@@ -174,10 +188,16 @@ fn untrusted_message(
             "give it one that lets only SYSTEM and Administrators modify it".to_owned(),
         ),
     };
-    format!(
-        "{} is not protected from non-administrators: {problem}. If an administrator put it there, {fix}",
-        path.display()
-    )
+    let path = path.display();
+    match usage {
+        TrustedUse::Deployed => format!(
+            "{path} is not protected from non-administrators: {problem}. If an administrator put it there, {fix}"
+        ),
+        TrustedUse::MachinePolicy => format!(
+            "refusing to change {path}: {problem}. A standard user who controls this location can redirect the service's writes and removals to other files, so this may be an attack rather than a mistake. \
+             If nobody expected {object}, delete it and the daemon recreates it protected; otherwise {fix}"
+        ),
+    }
 }
 
 /// When this process runs as SYSTEM on Windows, refuses `path` unless it (if
@@ -188,7 +208,7 @@ fn untrusted_message(
 /// A standard user can create folders under `%ProgramData%` and owns them, so
 /// anything SYSTEM reads from or writes to there must be checked before it is
 /// trusted.
-pub fn verify_system_trusted(_path: &Path) -> anyhow::Result<()> {
+pub fn verify_system_trusted(_path: &Path, _usage: TrustedUse) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         if !running_as_system() {
@@ -204,7 +224,15 @@ pub fn verify_system_trusted(_path: &Path) -> anyhow::Result<()> {
                     return Err(error).with_context(|| format!("inspect {}", candidate.display()));
                 }
             };
-            ensure_not_reparse_point(candidate, &metadata)?;
+            if let Err(error) = ensure_not_reparse_point(candidate, &metadata) {
+                return Err(match _usage {
+                    TrustedUse::Deployed => error,
+                    TrustedUse::MachinePolicy => error.context(format!(
+                        "refusing to change {}: a link there could redirect the daemon's writes; if nobody expected it, delete it",
+                        path.display()
+                    )),
+                });
+            }
             let rights = if index == 0 && !metadata.is_dir() {
                 MODIFY_RIGHTS
             } else {
@@ -218,6 +246,7 @@ pub fn verify_system_trusted(_path: &Path) -> anyhow::Result<()> {
                         &path,
                         candidate,
                         &reason,
+                        _usage,
                         &crate::windows_security::account_name
                     )
                 );
@@ -225,6 +254,32 @@ pub fn verify_system_trusted(_path: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Creates `dir` and its missing ancestors to hold a file this process
+/// writes for other programs to read.
+///
+/// When this process runs as SYSTEM on Windows, every directory it creates
+/// gets a protected ACL (SYSTEM and Administrators full control, Users read
+/// and execute) from the moment it exists instead of inheriting the
+/// `%ProgramData%` default, under which any user may add files to it.
+pub fn create_shared_dir_all(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if running_as_system() {
+        const SHARED_DIRECTORY_SDDL: &str =
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+        let missing = dir
+            .ancestors()
+            .take_while(|ancestor| {
+                !ancestor.as_os_str().is_empty() && fs::symlink_metadata(ancestor).is_err()
+            })
+            .collect::<Vec<_>>();
+        for ancestor in missing.into_iter().rev() {
+            create_windows_directory(ancestor, SHARED_DIRECTORY_SDDL)?;
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))
 }
 
 /// Whether this process runs as LocalSystem.
@@ -489,6 +544,7 @@ mod tests {
             Path::new(r"C:\ProgramData\AgentDesktop\config.yaml"),
             Path::new(r"C:\ProgramData\AgentDesktop"),
             &Untrusted::Owner(STANDARD_USER.to_owned()),
+            TrustedUse::Deployed,
             &name,
         );
         assert!(
@@ -504,6 +560,31 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("member"), "{message}");
+    }
+
+    #[test]
+    fn policy_error_names_the_writer_and_warns_of_an_attack() {
+        let message = untrusted_message(
+            Path::new(r"C:\ProgramData\Cursor\hooks.json"),
+            Path::new(r"C:\ProgramData\Cursor"),
+            &Untrusted::Writer(USERS.to_owned()),
+            TrustedUse::MachinePolicy,
+            &name,
+        );
+        assert!(
+            message.contains(r"refusing to change C:\ProgramData\Cursor\hooks.json"),
+            "{message}"
+        );
+        assert!(message.contains("S-1-5-32-545 may modify"), "{message}");
+        assert!(message.contains("attack"), "{message}");
+        assert!(
+            message.contains(r"If nobody expected C:\ProgramData\Cursor, delete it"),
+            "{message}"
+        );
+        assert!(
+            message.contains(r#"icacls "C:\ProgramData\Cursor" /remove:g *S-1-5-32-545"#),
+            "{message}"
+        );
     }
 
     #[test]
