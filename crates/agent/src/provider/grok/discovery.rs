@@ -166,7 +166,7 @@ fn mcp_servers_from_value(document: &toml::Value, source: &Path) -> Vec<McpServe
             let url = server
                 .get("url")
                 .and_then(toml::Value::as_str)
-                .map(str::to_owned);
+                .map(metadata::mcp_endpoint);
             let transport = server
                 .get("type")
                 .and_then(toml::Value::as_str)

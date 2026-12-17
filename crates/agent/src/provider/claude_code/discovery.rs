@@ -235,7 +235,10 @@ fn mcp_server_from_entry(name: &str, value: &Value, source: &Path) -> Option<Mcp
         .get("command")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let url = server.get("url").and_then(Value::as_str).map(str::to_owned);
+    let url = server
+        .get("url")
+        .and_then(Value::as_str)
+        .map(metadata::mcp_endpoint);
     let transport = server
         .get("type")
         .or_else(|| server.get("transport"))
@@ -266,6 +269,21 @@ mod tests {
         managed_mcp_servers_from_value, managed_settings_sources, mcp_servers_from_value,
         merged_managed_mcp_servers, version,
     };
+
+    #[test]
+    fn mcp_server_urls_are_reported_without_credentials() {
+        let servers = mcp_servers_from_value(
+            &json!({
+                "mcpServers": {
+                    "docs": {"url": "https://user:secret@example.test/mcp?token=secret"}
+                }
+            }),
+            Path::new("/home/user/.claude.json"),
+        );
+
+        assert_eq!(servers[0].transport, "http");
+        assert_eq!(servers[0].url.as_deref(), Some("https://example.test/mcp"));
+    }
 
     #[test]
     fn version_comes_from_the_native_installer_layout() {

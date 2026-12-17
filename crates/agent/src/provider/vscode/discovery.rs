@@ -127,7 +127,10 @@ pub(in crate::provider) fn mcp_servers_from_value(
                 .get("command")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let url = server.get("url").and_then(Value::as_str).map(str::to_owned);
+            let url = server
+                .get("url")
+                .and_then(Value::as_str)
+                .map(metadata::mcp_endpoint);
             let transport = server
                 .get("type")
                 .and_then(Value::as_str)
