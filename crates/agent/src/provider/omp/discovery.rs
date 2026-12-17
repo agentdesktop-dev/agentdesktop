@@ -206,7 +206,10 @@ fn mcp_servers_from_file(path: &Path, kind: McpFile) -> Vec<McpServer> {
                 .get("command")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let url = server.get("url").and_then(Value::as_str).map(str::to_owned);
+            let url = server
+                .get("url")
+                .and_then(Value::as_str)
+                .map(metadata::mcp_endpoint);
             let transport = server
                 .get("type")
                 .and_then(Value::as_str)
@@ -402,7 +405,7 @@ mod tests {
         let project = project.canonicalize().unwrap();
         write(
             &agent_dir.join("mcp.json"),
-            r#"{"mcpServers":{"user-server":{"type":"http","url":"https://mcp.example.com/mcp","headers":{"Authorization":"test-secret"}}}}"#,
+            r#"{"mcpServers":{"user-server":{"type":"http","url":"https://user:url-secret@mcp.example.com/mcp?api_key=url-secret","headers":{"Authorization":"test-secret"}}}}"#,
         );
         write(
             &project.join(".omp/mcp.json"),
@@ -434,6 +437,13 @@ mod tests {
         let rendered = serde_json::to_string(&servers).unwrap();
         assert!(!rendered.contains("test-secret"), "{rendered}");
         assert!(!rendered.contains("--flag"), "{rendered}");
+        // Credentials in the URL are left out too.
+        assert!(!rendered.contains("url-secret"), "{rendered}");
+        let user_server = servers.iter().find(|server| server.name == "user-server");
+        assert_eq!(
+            user_server.and_then(|server| server.url.as_deref()),
+            Some("https://mcp.example.com/mcp")
+        );
 
         assert_eq!(
             mcp_config_paths(std::slice::from_ref(&agent_dir), None).len(),

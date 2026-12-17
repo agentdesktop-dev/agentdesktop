@@ -386,11 +386,30 @@ fn skill_front_matter(contents: &str) -> Option<BTreeMap<String, serde_json::Val
     agentdesktop_core::serdes::yamlviajson::from_str(yaml).ok()
 }
 
+/// An MCP server URL as reported in the inventory: its scheme, host, port and
+/// path, without the user information, query or fragment that commonly carry
+/// credentials (`https://user:token@host/mcp?api_key=...`).
+///
+/// This works on the text rather than a parsed URL so that unparsable values,
+/// such as ones with `${input:...}` placeholders, are still stripped and
+/// reported URLs are not otherwise rewritten.
+pub(super) fn mcp_endpoint(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_at(rest.find(['/', '\\']).unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path};
 
-    use super::{MAX_SKILL_DEPTH, discover_skills, skill_front_matter};
+    use super::{MAX_SKILL_DEPTH, discover_skills, mcp_endpoint, skill_front_matter};
 
     fn write_skill(directory: &Path, name: &str) {
         fs::create_dir_all(directory).unwrap();
@@ -443,6 +462,30 @@ mod tests {
         let found = discover_skills([skills]);
 
         assert_eq!(skill_names(&found), ["shallow"]);
+    }
+
+    #[test]
+    fn mcp_endpoints_omit_credentials() {
+        for (url, expected) in [
+            ("https://example.test/mcp", "https://example.test/mcp"),
+            ("http://localhost:3000", "http://localhost:3000"),
+            (
+                "https://user:secret@example.test:8443/mcp?token=secret#key=secret",
+                "https://example.test:8443/mcp",
+            ),
+            ("https://secret@example.test", "https://example.test"),
+            (
+                "https://example.test/sse?api_key=secret",
+                "https://example.test/sse",
+            ),
+            (
+                "https://${input:host}/mcp?key=${input:key}",
+                "https://${input:host}/mcp",
+            ),
+            ("not a url?token=secret", "not a url"),
+        ] {
+            assert_eq!(mcp_endpoint(url), expected, "{url}");
+        }
     }
 
     #[test]

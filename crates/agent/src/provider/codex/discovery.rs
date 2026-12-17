@@ -146,7 +146,7 @@ fn mcp_servers_from_toml(path: &Path) -> Vec<McpServer> {
             let url = server
                 .get("url")
                 .and_then(toml::Value::as_str)
-                .map(str::to_owned);
+                .map(metadata::mcp_endpoint);
             let transport = if url.is_some() {
                 "http"
             } else if command.is_some() {
