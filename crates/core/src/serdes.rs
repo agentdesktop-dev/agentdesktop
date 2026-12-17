@@ -7,7 +7,7 @@ pub mod yamlviajson {
         let mut options = serde_saphyr::Options::default();
         options.strict_booleans = true;
         options.leading_zero_numbers_as_strings = true;
-        options.underscored_numbers_as_strings = true;
+        options.allow_numeric_underscores = false;
         options.reject_unsupported_tags = true;
         // Snippets would copy configuration text, including secrets, into errors.
         options.with_snippet = false;
