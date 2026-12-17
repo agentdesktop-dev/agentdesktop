@@ -706,7 +706,7 @@ pub(crate) struct DeviceStreams {
 
 struct DeviceState {
     /// The open stream's generation and the signal that replaces it.
-    current: Option<(u64, oneshot::Sender<()>)>,
+    current: Option<(u64, oneshot::Sender<StreamEnd>)>,
     /// Shared with the device's open stream, which spends it per message
     /// without taking the registry lock.
     messages: Arc<Mutex<Bucket>>,
@@ -811,6 +811,38 @@ impl DeviceStreams {
     }
 }
 
+impl DeviceStreams {
+    /// Tells the open stream of `device_id`, if any, to close because the
+    /// device was removed. The device keeps its budgets.
+    pub(crate) fn remove(&self, device_id: &str) {
+        let current = self
+            .devices
+            .lock()
+            .expect("device stream registry lock poisoned")
+            .get_mut(device_id)
+            .and_then(|device| device.current.take());
+        if let Some((_, current)) = current {
+            let _ = current.send(StreamEnd::Removed);
+        }
+    }
+}
+
+/// Why a device's open stream was told to end.
+#[derive(Clone, Copy, Debug)]
+enum StreamEnd {
+    Superseded,
+    Removed,
+}
+
+impl StreamEnd {
+    fn event<T>(self) -> StreamEvent<T> {
+        match self {
+            Self::Superseded => StreamEvent::Superseded,
+            Self::Removed => StreamEvent::Removed,
+        }
+    }
+}
+
 /// Permission to open one `Connect` stream for a device, from
 /// `DeviceStreams::admit_open`.
 pub(crate) struct StreamPermit {
@@ -832,11 +864,11 @@ impl StreamPermit {
             )
         });
         if let Some((_, previous)) = previous {
-            let _ = previous.send(());
+            let _ = previous.send(StreamEnd::Superseded);
         }
         DeviceStream {
             inbound: request.into_inner(),
-            superseded: Some(superseded),
+            ending: Ok(superseded),
             registration: Registration {
                 streams: self.streams,
                 device_id: self.device_id,
@@ -855,8 +887,9 @@ impl StreamPermit {
 /// Dropping it gives up both.
 pub(crate) struct DeviceStream<S = tonic::Streaming<AgentMessage>> {
     inbound: S,
-    /// Resolves when the device opens a newer stream; `None` once it has.
-    superseded: Option<oneshot::Receiver<()>>,
+    /// Resolves when the stream must end: the device opened a newer stream,
+    /// or was removed. Once it has, why.
+    ending: Result<oneshot::Receiver<StreamEnd>, StreamEnd>,
     registration: Registration,
     _busy: Option<ReleaseOnDrop>,
 }
@@ -868,6 +901,8 @@ pub(crate) enum StreamEvent<T> {
     Message(T),
     /// The device opened a newer stream, so this one should close.
     Superseded,
+    /// The device was removed from the controller, so this stream should close.
+    Removed,
     /// The device closed its request stream.
     Ended,
     /// The device's request stream failed.
@@ -876,7 +911,7 @@ pub(crate) enum StreamEvent<T> {
 
 impl<S> DeviceStream<S> {
     /// Waits for the device's next message, or for a newer stream from the
-    /// device to replace this one. A device that has spent its message budget
+    /// device to replace this one, or for the device to be removed. A device that has spent its message budget
     /// is not read from until the budget refills; HTTP/2 flow control then
     /// makes it wait to send, so a busy device is slowed down rather than
     /// disconnected. A message the device had already sent when the budget
@@ -892,12 +927,13 @@ impl<S> DeviceStream<S> {
     {
         let Self {
             inbound,
-            superseded,
+            ending,
             registration,
             ..
         } = self;
-        let Some(replaced) = superseded else {
-            return StreamEvent::Superseded;
+        let receiver = match ending {
+            Ok(receiver) => receiver,
+            Err(ended) => return ended.event(),
         };
         // Also says whether the message was held back: already sent when the
         // budget refilled.
@@ -917,9 +953,11 @@ impl<S> DeviceStream<S> {
             }
         };
         tokio::select! {
-            _ = replaced => {
-                *superseded = None;
-                StreamEvent::Superseded
+            end = receiver => {
+                // A signal dropped unsent ends the stream as replaced.
+                let end = end.unwrap_or(StreamEnd::Superseded);
+                *ending = Err(end);
+                end.event()
             }
             (held, message) = read => match message {
                 Some(Ok(message)) => {

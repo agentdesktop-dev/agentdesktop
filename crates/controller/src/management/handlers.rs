@@ -118,6 +118,7 @@ pub(super) async fn device(
 }
 
 pub(super) async fn delete_device(
+    State(state): State<ManagementState>,
     auth: Context,
     Path(device_id): Path<String>,
 ) -> Result<StatusCode, HandlerError> {
@@ -142,6 +143,11 @@ pub(super) async fn delete_device(
         .await?;
     if !deleted {
         return Err(HandlerError::NotFound);
+    }
+    // The device can no longer authenticate, but a stream it opened before
+    // would otherwise keep receiving configuration.
+    if let Some(device_streams) = &state.device_streams {
+        device_streams.remove(&device_id);
     }
     info!(%device_id, "deleted device from controller");
     Ok(StatusCode::NO_CONTENT)

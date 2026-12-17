@@ -1772,3 +1772,49 @@ async fn a_change_rolls_back_when_its_completion_cannot_be_stored() {
     assert!(failed.get("seq").is_none(), "{failed}");
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn deleting_a_device_closes_its_connect_stream() {
+    use crate::fleet_limits::{DeviceStreams, FleetLimits, StreamEvent};
+
+    let (database, path) = database().await;
+    let device_id = "7ca03414-bb20-4c80-98ef-7b0538b988ba";
+    database
+        .enroll_device(device_id, "host", "issuer", "subject", None)
+        .await
+        .unwrap();
+    let streams = DeviceStreams::new(
+        &FleetLimits::from_config(&Default::default()).unwrap(),
+        &crate::metrics::LimitMetrics::disabled(),
+    );
+    let mut stream = streams
+        .admit_open(device_id)
+        .unwrap()
+        .open(tonic::Request::new(tokio_stream::pending::<
+            Result<(), tonic::Status>,
+        >()));
+    let router = super::super::router(
+        state(database).with_device_streams(streams),
+        &ControllerAdminAccess::Local,
+        super::super::Extensions::default(),
+    )
+    .unwrap();
+
+    let mut request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/v1/devices/{device_id}"))
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::empty())
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("the deleted device's stream ends");
+    assert!(matches!(event, StreamEvent::Removed), "{event:?}");
+    std::fs::remove_file(path).unwrap();
+}

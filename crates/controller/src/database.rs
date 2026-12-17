@@ -682,6 +682,16 @@ impl Database {
         decode_enrollment_receipt(&receipt)
     }
 
+    /// Whether `device_id` is enrolled: `false` once it has been deleted.
+    pub async fn device_exists(&self, device_id: &str) -> anyhow::Result<bool> {
+        let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM devices WHERE id = $1")
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("look up device")?;
+        Ok(found.is_some())
+    }
+
     pub async fn device_principal(&self, device_id: &str) -> anyhow::Result<DevicePrincipal> {
         type Row = (
             String,
@@ -1364,6 +1374,23 @@ mod tests {
             "john@example.com"
         );
 
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_device_no_longer_exists() {
+        let (database, path) = test_database("device-exists").await;
+        assert!(database.device_exists("device").await.unwrap());
+        assert!(!database.device_exists("other").await.unwrap());
+        let mut transaction = database.pool.begin().await.unwrap();
+        assert!(
+            Database::delete_device(&mut transaction, "device")
+                .await
+                .unwrap()
+        );
+        transaction.commit().await.unwrap();
+        assert!(!database.device_exists("device").await.unwrap());
         drop(database);
         let _ = std::fs::remove_file(path);
     }

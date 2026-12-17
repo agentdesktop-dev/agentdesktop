@@ -108,6 +108,12 @@ impl FleetAgentService {
         self
     }
 
+    /// The registry of the devices' open `Connect` streams, to close a
+    /// removed device's stream.
+    pub(crate) fn device_streams(&self) -> DeviceStreams {
+        self.device_streams.clone()
+    }
+
     /// Tells devices that the controller collects gateway usage.
     pub fn with_usage_collection(mut self, enabled: bool) -> Self {
         self.usage_enabled = enabled;
@@ -374,8 +380,9 @@ impl FleetAgent for FleetAgentService {
     }
 }
 
-/// How often an open `Connect` stream checks its access token again.
-const ACCESS_TOKEN_RECHECK: Duration = Duration::from_secs(5 * 60);
+/// How often an open `Connect` stream checks that its device is still enrolled
+/// and, for a user-enrolled device, its access token again.
+const STREAM_RECHECK: Duration = Duration::from_secs(5 * 60);
 
 /// A device's `Connect` session, run by its own task. The task owns the
 /// response stream: it ends when the device's request stream ends, the device
@@ -412,7 +419,7 @@ impl ConnectSession {
         {
             return;
         }
-        let mut recheck = time::interval(ACCESS_TOKEN_RECHECK);
+        let mut recheck = time::interval(STREAM_RECHECK);
         recheck.tick().await;
         loop {
             let next = tokio::select! {
@@ -421,7 +428,7 @@ impl ConnectSession {
                     Ok(()) => self.forward_config(),
                     Err(_) => ControlFlow::Break(()),
                 },
-                _ = recheck.tick() => self.recheck_access_token().await,
+                _ = recheck.tick() => self.recheck().await,
                 // Waits while the device is over its message budget; the other
                 // branches keep running.
                 event = self.stream.next() => self.receive(event).await,
@@ -452,6 +459,25 @@ impl ConnectSession {
             &self.device_id,
             self.stream.metrics(),
         )
+    }
+
+    /// Closes the stream when the device was deleted (on another controller
+    /// replica, which could not end it itself), then checks the access token
+    /// again. The stream stays open while the database is unavailable.
+    async fn recheck(&self) -> ControlFlow<()> {
+        match self.database.device_exists(&self.device_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(device_id = %self.device_id, "closing stream of a removed device");
+                return self.close(Status::unauthenticated(
+                    "device was removed from the controller",
+                ));
+            }
+            Err(error) => {
+                warn!(error = format!("{error:#}"), device_id = %self.device_id, "could not check that a streaming device is still enrolled");
+            }
+        }
+        self.recheck_access_token().await
     }
 
     /// Checks the stream's access token again, and closes the stream unless it
@@ -492,6 +518,12 @@ impl ConnectSession {
                 info!(device_id = %self.device_id, "closing stream replaced by a newer stream from the same device");
                 self.close(Status::aborted(
                     "replaced by a newer stream from this device",
+                ))
+            }
+            StreamEvent::Removed => {
+                info!(device_id = %self.device_id, "closing stream of a removed device");
+                self.close(Status::unauthenticated(
+                    "device was removed from the controller",
                 ))
             }
             StreamEvent::Ended => ControlFlow::Break(()),

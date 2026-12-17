@@ -1932,6 +1932,27 @@ mod device_streams {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn removing_a_device_ends_its_stream() {
+        let streams = streams();
+        let mut removed = open_silent(&streams, "device-a");
+        let mut other_device = open_silent(&streams, "device-b");
+
+        streams.remove("device-a");
+        streams.remove("device-c");
+
+        for _ in 0..2 {
+            let event = time::timeout(Duration::from_secs(1), removed.next())
+                .await
+                .expect("the removed device's stream ends");
+            assert!(matches!(event, StreamEvent::Removed), "{event:?}");
+        }
+        assert!(!superseded(&mut other_device).await);
+        // A stream opened afterwards is not affected.
+        let mut later = open_silent(&streams, "device-a");
+        assert!(!superseded(&mut later).await);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_replaced_stream_closing_keeps_the_newer_registration() {
         let streams = streams();
         let older = open_silent(&streams, "device-a");
