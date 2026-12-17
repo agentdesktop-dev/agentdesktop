@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeSet,
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 
 use agentdesktop_core::model::{Agent, McpServer};
 use serde_json::Value;
 
-use crate::provider::metadata;
+use crate::provider::{metadata, user_file};
 
 use super::{Omp, user_omp_agent_dir};
 
@@ -134,10 +134,7 @@ fn package_version(executable: &Path) -> Option<String> {
 fn recorded_version(agent_dir: &Path) -> Option<String> {
     const MAX_VERSION_BYTES: u64 = 64;
     let path = agent_dir.join("last-changelog-version");
-    if fs::metadata(&path).ok()?.len() > MAX_VERSION_BYTES {
-        return None;
-    }
-    let contents = fs::read_to_string(path).ok()?;
+    let contents = user_file::read_to_string(&path, MAX_VERSION_BYTES).ok()?;
     let version = contents.trim();
     let plausible = version.starts_with(|first: char| first.is_ascii_digit())
         && version
@@ -190,7 +187,7 @@ fn mcp_config_paths(agent_dirs: &[PathBuf], cwd: Option<&Path>) -> Vec<(PathBuf,
 /// the `mcpServers` map only (a `servers` map is not oh-my-pi's), and no
 /// `disabled` flag.
 fn mcp_servers_from_file(path: &Path, kind: McpFile) -> Vec<McpServer> {
-    let Some(servers) = fs::read_to_string(path)
+    let Some(servers) = user_file::read_config_string(path)
         .ok()
         .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
         .and_then(

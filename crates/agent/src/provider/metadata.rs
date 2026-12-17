@@ -8,6 +8,8 @@ use std::{
 use agentdesktop_core::model::Skill;
 use serde::Deserialize;
 
+use super::user_file;
+
 struct PackageMetadata {
     name: Option<String>,
     version: String,
@@ -160,7 +162,7 @@ fn json_package_metadata(path: &Path) -> Option<PackageMetadata> {
         version: String,
     }
 
-    let contents = fs::read(path).ok()?;
+    let contents = user_file::read(path, user_file::MAX_MANIFEST_BYTES).ok()?;
     let metadata: JsonPackageMetadata = serde_json::from_slice(&contents).ok()?;
     (!metadata.version.is_empty()).then_some(PackageMetadata {
         name: metadata.name,
@@ -176,7 +178,7 @@ pub(super) fn electron_asar_version(path: &Path, product_name: &str) -> Option<S
     const MAX_HEADER_SIZE: u64 = 16 * 1024 * 1024;
     const MAX_PACKAGE_SIZE: u64 = 1024 * 1024;
 
-    let mut archive = fs::File::open(path).ok()?;
+    let mut archive = user_file::open_regular(path).ok()?;
     let mut prefix = [0_u8; 8];
     archive.read_exact(&mut prefix).ok()?;
     if u32::from_le_bytes(prefix[..4].try_into().ok()?) != 4 {
@@ -312,7 +314,7 @@ pub(super) fn discover_skills(roots: impl IntoIterator<Item = PathBuf>) -> Vec<S
     files
         .into_iter()
         .filter_map(|path| {
-            let contents = fs::read_to_string(&path).ok()?;
+            let contents = user_file::read_to_string(&path, user_file::MAX_MANIFEST_BYTES).ok()?;
             let front_matter = skill_front_matter(&contents)?;
             Some(Skill { path, front_matter })
         })

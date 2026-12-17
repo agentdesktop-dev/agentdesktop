@@ -8,7 +8,7 @@ use std::{
 use agentdesktop_core::model::{Agent, McpServer};
 use serde_json::Value;
 
-use crate::provider::{metadata, vscode::discovery as vscode};
+use crate::provider::{metadata, user_file, vscode::discovery as vscode};
 
 use super::{Pi, user_pi_agent_dir};
 
@@ -120,10 +120,7 @@ fn npm_shim_manifest(executable: &Path) -> Option<PathBuf> {
     // npm's Windows global launchers point to a sibling package. Verify that
     // relationship from the small launcher script without executing it.
     const MAX_SHIM_BYTES: usize = 16 * 1024;
-    let file = std::fs::File::open(executable).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = user_file::open_regular(executable).ok()?;
     let mut source = String::new();
     file.take((MAX_SHIM_BYTES + 1) as u64)
         .read_to_string(&mut source)
@@ -223,8 +220,8 @@ fn mcp_config_paths_with(
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    let contents = fs::read_to_string(path).ok()?;
-    json5::from_str(contents.trim_start_matches('\u{feff}')).ok()
+    let contents = user_file::read_config_string(path).ok()?;
+    user_file::parse_json5(&contents).ok()
 }
 
 /// Pi's nearest saved decision wins, then its user default. Session-only trust
@@ -582,13 +579,10 @@ enum AncestorSetting {
 }
 
 fn read_ancestor_setting(path: &Path) -> AncestorSetting {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(text) = user_file::read_config_string(path) else {
         return AncestorSetting::Unset;
     };
-    let Ok(text) = str::from_utf8(&bytes) else {
-        return AncestorSetting::Unset;
-    };
-    let Ok(value) = json5::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+    let Ok(value) = user_file::parse_json5::<Value>(&text) else {
         return AncestorSetting::Unset;
     };
     let Some(roots) = value.pointer("/settings/ancestorConfigRoots") else {
