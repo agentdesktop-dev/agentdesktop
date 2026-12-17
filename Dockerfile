@@ -34,6 +34,6 @@ RUN --mount=type=cache,id=agentdesktop-target-${TARGETARCH},target=/app/target \
     esac && \
     cp "target/${BUILD_PROFILE}/agentdesktop-controller" /agentdesktop-controller
 
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:a6de5304f0918018c49bb04bc21f39e6ca8495b5dca2db3a4afe2ae85b466763
 COPY --from=builder /agentdesktop-controller /agentdesktop-controller
 ENTRYPOINT ["/agentdesktop-controller"]
