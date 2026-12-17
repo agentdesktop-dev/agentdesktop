@@ -836,6 +836,34 @@ Roll out in this order: upgrade the controller, then the daemons, then install
 the list. A daemon that predates `controllerLimits` fails to load a local
 configuration that contains it, and does not start.
 
+## Deploy the configuration file on Windows
+
+The Windows service runs as SYSTEM and reads
+`C:\ProgramData\AgentDesktop\config.yaml`. A standard user can create folders
+under `%ProgramData%`, so the service does not start unless the file and every
+folder above it:
+
+- are owned by SYSTEM, Administrators, or TrustedInstaller;
+- can be modified by no one else; and
+- are not symbolic links or junctions.
+
+The installer sets up the folder this way. When a device management system
+deploys the file, deploy it as SYSTEM (Intune, Configuration Manager,
+Workspace ONE and Tanium do). A file copied from an elevated prompt also
+passes, since Windows makes Administrators the owner of files an elevated
+administrator creates. A file owned by an individual account, even an
+administrator's (for example one copied over WinRM, or with
+`robocopy /COPYALL`, which keeps the source's owner), is refused; set its
+owner afterwards:
+
+```powershell
+icacls "C:\ProgramData\AgentDesktop\config.yaml" /setowner *S-1-5-32-544
+```
+
+When the service refuses the file, the error names the file or folder, the
+owner or the account that can modify it, and the `icacls` command that fixes
+it.
+
 ## Start locally, grow into a fleet
 
 Agentdesktop uses the same daemon and tool-native configuration model at every

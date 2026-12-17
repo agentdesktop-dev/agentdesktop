@@ -3,9 +3,20 @@ use std::{fs, io::Write, path::Path};
 use anyhow::{Context, bail};
 
 /// Creates a daemon state directory and restricts it to its owner.
+///
+/// On Windows an existing directory owned by anyone but SYSTEM,
+/// Administrators, or the account this process runs as is refused: its owner
+/// could have planted files in it or could change its ACL back.
 pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
+    #[cfg(not(windows))]
     fs::create_dir_all(path)
         .with_context(|| format!("create private directory {}", path.display()))?;
+    #[cfg(windows)]
+    let user = crate::windows_security::current_user_sid()?;
+    #[cfg(windows)]
+    let sddl = private_directory_sddl(&user);
+    #[cfg(windows)]
+    create_windows_directory(path, &sddl)?;
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("inspect private directory {}", path.display()))?;
     if !metadata.file_type().is_dir() {
@@ -21,12 +32,275 @@ pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("restrict private directory {}", path.display()))?;
     }
     #[cfg(windows)]
-    restrict_windows_directory(path)?;
+    {
+        ensure_not_reparse_point(path, &metadata)?;
+        let security = crate::windows_security::object_security(path)?;
+        if !trusted_owner(&security.owner, &user) {
+            bail!(
+                "refusing private directory {}: it is owned by {}, not by this account or an administrator",
+                path.display(),
+                security.owner
+            );
+        }
+        restrict_windows_directory(path, &sddl)?;
+        verify_system_trusted(path)?;
+    }
+    Ok(())
+}
+
+/// SIDs of the principals a SYSTEM process trusts with what it reads and
+/// writes: SYSTEM, Administrators, and TrustedInstaller.
+#[cfg(any(windows, test))]
+const TRUSTED_SIDS: [&str; 3] = [
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+
+/// CREATOR OWNER, CREATOR GROUP, and OWNER RIGHTS: placeholders that grant
+/// nobody but the (already checked) owner anything on the object itself.
+#[cfg(any(windows, test))]
+const PLACEHOLDER_SIDS: [&str; 3] = ["S-1-3-0", "S-1-3-1", "S-1-3-4"];
+
+#[cfg(any(windows, test))]
+const INHERIT_ONLY_ACE: u8 = 0x08;
+
+/// Rights that let a principal replace, rename, or re-ACL an object or the
+/// entries of a directory.
+#[cfg(any(windows, test))]
+const REPLACE_RIGHTS: u32 = 0x40 // FILE_DELETE_CHILD
+    | 0x1_0000 // DELETE
+    | 0x4_0000 // WRITE_DAC
+    | 0x8_0000 // WRITE_OWNER
+    | 0x1000_0000; // GENERIC_ALL
+
+/// [`REPLACE_RIGHTS`] plus the rights to change a file's contents.
+#[cfg(any(windows, test))]
+const MODIFY_RIGHTS: u32 = REPLACE_RIGHTS
+    | 0x2 // FILE_WRITE_DATA
+    | 0x4 // FILE_APPEND_DATA
+    | 0x4000_0000; // GENERIC_WRITE
+
+/// One access-allowed ACE of a DACL, with its SID in string form.
+#[cfg(any(windows, test))]
+pub(crate) struct AllowedAce {
+    pub sid: String,
+    pub mask: u32,
+    pub flags: u8,
+}
+
+/// The owner and DACL of a file or directory.
+#[cfg(any(windows, test))]
+pub(crate) struct ObjectSecurity {
+    pub owner: String,
+    /// `None` is a NULL DACL, which grants everyone full access.
+    pub allowed: Option<Vec<AllowedAce>>,
+}
+
+#[cfg(any(windows, test))]
+fn trusted_owner(owner: &str, user: &str) -> bool {
+    owner == user || TRUSTED_SIDS.contains(&owner)
+}
+
+/// Why an object is not protected from non-administrators.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+enum Untrusted {
+    /// Owned by an account that is not trusted.
+    Owner(String),
+    /// An account that is not trusted may modify it.
+    Writer(String),
+    /// A NULL DACL: everyone may do anything.
+    NoAccessControlList,
+}
+
+/// Why `security` lets someone other than SYSTEM, Administrators, or
+/// TrustedInstaller own the object or use any of `rights` on it, if it does.
+///
+/// Only those exact SIDs are trusted. An individual administrator's account
+/// is not: deciding whether an account belongs to Administrators, possibly
+/// through domain groups, needs lookups that can be slow or fail, and an
+/// elevated administrator's files are owned by Administrators anyway.
+#[cfg(any(windows, test))]
+fn untrusted_access(security: &ObjectSecurity, rights: u32) -> Option<Untrusted> {
+    if !TRUSTED_SIDS.contains(&security.owner.as_str()) {
+        return Some(Untrusted::Owner(security.owner.clone()));
+    }
+    let Some(allowed) = &security.allowed else {
+        return Some(Untrusted::NoAccessControlList);
+    };
+    allowed
+        .iter()
+        .filter(|ace| ace.flags & INHERIT_ONLY_ACE == 0)
+        .filter(|ace| ace.mask & rights != 0)
+        .filter(|ace| !PLACEHOLDER_SIDS.contains(&ace.sid.as_str()))
+        .find(|ace| !TRUSTED_SIDS.contains(&ace.sid.as_str()))
+        .map(|ace| Untrusted::Writer(ace.sid.clone()))
+}
+
+/// The error for `path`, refused because `object` (the path itself or an
+/// ancestor) is not protected, with what to do about it. `name` turns a SID
+/// into a readable account name, if it can.
+#[cfg(any(windows, test))]
+fn untrusted_message(
+    path: &Path,
+    object: &Path,
+    reason: &Untrusted,
+    name: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let account = |sid: &str| match name(sid) {
+        Some(name) => format!("{name} ({sid})"),
+        None => sid.to_owned(),
+    };
+    let object = object.display();
+    const NOT_TRUSTED: &str = "which is not SYSTEM, Administrators, or TrustedInstaller";
+    let set_owner = format!("icacls \"{object}\" /setowner *S-1-5-32-544");
+    let remove_grant = |sid: &str| {
+        format!(
+            "icacls \"{object}\" /remove:g *{sid} (if the access is inherited, remove it where it is granted)"
+        )
+    };
+    let (problem, fix) = match reason {
+        Untrusted::Owner(sid) => (
+            format!("{object} is owned by {}, {NOT_TRUSTED}", account(sid)),
+            format!("make Administrators its owner: {set_owner}"),
+        ),
+        Untrusted::Writer(sid) => (
+            format!("{} may modify {object}, {NOT_TRUSTED}", account(sid)),
+            format!("remove that access: {}", remove_grant(sid)),
+        ),
+        Untrusted::NoAccessControlList => (
+            format!("{object} has no access control list, so anyone may modify it"),
+            "give it one that lets only SYSTEM and Administrators modify it".to_owned(),
+        ),
+    };
+    format!(
+        "{} is not protected from non-administrators: {problem}. If an administrator put it there, {fix}",
+        path.display()
+    )
+}
+
+/// When this process runs as SYSTEM on Windows, refuses `path` unless it (if
+/// it exists) and every existing ancestor is owned by SYSTEM, Administrators,
+/// or TrustedInstaller, is not a reparse point, and lets nobody else modify,
+/// replace, or re-ACL it. Elsewhere this does nothing.
+///
+/// A standard user can create folders under `%ProgramData%` and owns them, so
+/// anything SYSTEM reads from or writes to there must be checked before it is
+/// trusted.
+pub fn verify_system_trusted(_path: &Path) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if !running_as_system() {
+            return Ok(());
+        }
+        let path =
+            std::path::absolute(_path).with_context(|| format!("resolve {}", _path.display()))?;
+        for (index, candidate) in path.ancestors().enumerate() {
+            let metadata = match fs::symlink_metadata(candidate) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspect {}", candidate.display()));
+                }
+            };
+            ensure_not_reparse_point(candidate, &metadata)?;
+            let rights = if index == 0 && !metadata.is_dir() {
+                MODIFY_RIGHTS
+            } else {
+                REPLACE_RIGHTS
+            };
+            let security = crate::windows_security::object_security(candidate)?;
+            if let Some(reason) = untrusted_access(&security, rights) {
+                bail!(
+                    "{}",
+                    untrusted_message(
+                        &path,
+                        candidate,
+                        &reason,
+                        &crate::windows_security::account_name
+                    )
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether this process runs as LocalSystem.
+#[cfg(windows)]
+pub(crate) fn running_as_system() -> bool {
+    static SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SYSTEM.get_or_init(|| {
+        crate::windows_security::current_user_sid().is_ok_and(|sid| sid == TRUSTED_SIDS[0])
+    })
+}
+
+#[cfg(windows)]
+fn ensure_not_reparse_point(path: &Path, metadata: &fs::Metadata) -> anyhow::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!(
+            "refusing {}: it is a symbolic link or junction",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Full access for SYSTEM, Administrators, and `user`, inherited by
+/// everything created inside. Naming the account rather than granting OWNER
+/// keeps the ACL meaningful whoever owns the directory.
+#[cfg(windows)]
+fn private_directory_sddl(user: &str) -> String {
+    format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})")
+}
+
+/// Creates `path` (and missing ancestors) with `sddl` applied to `path` from
+/// the moment it exists. An existing directory is left alone.
+#[cfg(windows)]
+fn create_windows_directory(path: &Path, sddl: &str) -> anyhow::Result<()> {
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+
+    use windows_sys::Win32::{
+        Foundation::ERROR_ALREADY_EXISTS, Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::CreateDirectoryW,
+    };
+
+    use crate::windows_security::SecurityDescriptor;
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create directory {}", parent.display()))?;
+    }
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.as_ptr(),
+        bInheritHandle: 0,
+    };
+    let wide = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: wide is null-terminated; attributes and its descriptor outlive
+    // the call.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(error).with_context(|| format!("create directory {}", path.display()));
+        }
+    }
     Ok(())
 }
 
 #[cfg(windows)]
-fn restrict_windows_directory(path: &Path) -> anyhow::Result<()> {
+fn restrict_windows_directory(path: &Path, sddl: &str) -> anyhow::Result<()> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 
     use windows_sys::Win32::Security::{
@@ -35,9 +309,7 @@ fn restrict_windows_directory(path: &Path) -> anyhow::Result<()> {
 
     use crate::windows_security::SecurityDescriptor;
 
-    // Inherited full access only for SYSTEM, Administrators, and the owner.
-    const PRIVATE_DIRECTORY_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
-    let descriptor = SecurityDescriptor::from_sddl(PRIVATE_DIRECTORY_SDDL)?;
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
     let path = OsStr::new(path)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -108,4 +380,136 @@ pub fn atomic_write(path: &Path, contents: &[u8], _mode: u32) -> anyhow::Result<
         "could not allocate a unique temporary file for {}",
         path.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USERS: &str = "S-1-5-32-545";
+    const SYSTEM: &str = "S-1-5-18";
+
+    fn security(owner: &str, aces: &[(&str, u32, u8)]) -> ObjectSecurity {
+        ObjectSecurity {
+            owner: owner.to_owned(),
+            allowed: Some(
+                aces.iter()
+                    .map(|&(sid, mask, flags)| AllowedAce {
+                        sid: sid.to_owned(),
+                        mask,
+                        flags,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    const NAMED_ADMIN: &str = "S-1-5-21-1-2-3-500";
+    const STANDARD_USER: &str = "S-1-5-21-1-2-3-1001";
+
+    fn check(security: &ObjectSecurity, rights: u32) -> Option<Untrusted> {
+        untrusted_access(security, rights)
+    }
+
+    #[test]
+    fn untrusted_owner_is_refused() {
+        let attacker = security(STANDARD_USER, &[(SYSTEM, 0x1f01ff, 0)]);
+        assert!(matches!(
+            check(&attacker, REPLACE_RIGHTS),
+            Some(Untrusted::Owner(sid)) if sid == STANDARD_USER
+        ));
+    }
+
+    #[test]
+    fn only_system_administrators_and_trusted_installer_are_trusted() {
+        for owner in TRUSTED_SIDS {
+            let owned = security(owner, &[(SYSTEM, 0x1f01ff, 0), (owner, 0x1f01ff, 0)]);
+            assert!(check(&owned, MODIFY_RIGHTS).is_none(), "{owner}");
+        }
+        // An individual administrator's account is not looked up.
+        let by_named_admin = security(NAMED_ADMIN, &[(SYSTEM, 0x1f01ff, 0)]);
+        assert!(matches!(
+            check(&by_named_admin, REPLACE_RIGHTS),
+            Some(Untrusted::Owner(sid)) if sid == NAMED_ADMIN
+        ));
+        let writable_by_named_admin = security(SYSTEM, &[(NAMED_ADMIN, 0x2, 0)]);
+        assert!(matches!(
+            check(&writable_by_named_admin, MODIFY_RIGHTS),
+            Some(Untrusted::Writer(sid)) if sid == NAMED_ADMIN
+        ));
+    }
+
+    #[test]
+    fn null_dacl_is_refused() {
+        let open = ObjectSecurity {
+            owner: SYSTEM.to_owned(),
+            allowed: None,
+        };
+        assert!(matches!(
+            check(&open, REPLACE_RIGHTS),
+            Some(Untrusted::NoAccessControlList)
+        ));
+    }
+
+    #[test]
+    fn program_data_like_acl_is_trusted_as_an_ancestor() {
+        // %ProgramData%: Users may add entries but not delete or re-ACL them;
+        // CREATOR OWNER full control is inherit-only.
+        let program_data = security(
+            SYSTEM,
+            &[
+                (SYSTEM, 0x1f01ff, 0x3),
+                ("S-1-5-32-544", 0x1f01ff, 0x3),
+                ("S-1-3-0", 0x1000_0000, 0xb),
+                (USERS, 0x1200a9, 0x3),
+                (USERS, 0x116, 0x2),
+            ],
+        );
+        assert!(check(&program_data, REPLACE_RIGHTS).is_none());
+    }
+
+    #[test]
+    fn users_write_or_delete_is_refused() {
+        let writable = security(SYSTEM, &[(USERS, 0x2, 0)]);
+        assert!(check(&writable, MODIFY_RIGHTS).is_some());
+        assert!(check(&writable, REPLACE_RIGHTS).is_none());
+        let deletable = security(SYSTEM, &[(USERS, 0x40, 0x3)]);
+        assert!(check(&deletable, REPLACE_RIGHTS).is_some());
+        let inherit_only = security(SYSTEM, &[(USERS, 0x1f01ff, 0xb)]);
+        assert!(check(&inherit_only, MODIFY_RIGHTS).is_none());
+    }
+
+    fn name(sid: &str) -> Option<String> {
+        (sid == STANDARD_USER).then(|| "DESKTOP\\alice".to_owned())
+    }
+
+    #[test]
+    fn configuration_error_names_the_owner_and_the_fix() {
+        let message = untrusted_message(
+            Path::new(r"C:\ProgramData\AgentDesktop\config.yaml"),
+            Path::new(r"C:\ProgramData\AgentDesktop"),
+            &Untrusted::Owner(STANDARD_USER.to_owned()),
+            &name,
+        );
+        assert!(
+            message.contains(r"C:\ProgramData\AgentDesktop\config.yaml"),
+            "{message}"
+        );
+        assert!(
+            message.contains(r"is owned by DESKTOP\alice (S-1-5-21-1-2-3-1001)"),
+            "{message}"
+        );
+        assert!(
+            message.contains(r#"icacls "C:\ProgramData\AgentDesktop" /setowner *S-1-5-32-544"#),
+            "{message}"
+        );
+        assert!(!message.contains("member"), "{message}");
+    }
+
+    #[test]
+    fn owner_check_accepts_the_current_account() {
+        assert!(trusted_owner(STANDARD_USER, STANDARD_USER));
+        assert!(trusted_owner("S-1-5-32-544", "S-1-5-21-1-2-3-1001"));
+        assert!(!trusted_owner("S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1001"));
+    }
 }

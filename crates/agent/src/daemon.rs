@@ -463,6 +463,12 @@ where
             .join("agentdesktop/config.yaml"),
         None => DEFAULT_CONFIG_PATH.into(),
     };
+    // A standard user who can write the SYSTEM service's configuration can
+    // point it at a controller of their choosing.
+    if !args.user {
+        secure_fs::verify_system_trusted(&config_path)
+            .context("refusing the daemon configuration file")?;
+    }
     let config = config::load_daemon(&config_path)?;
     let startup = config.daemon.clone().unwrap_or_default();
     let args = args.resolve(startup, config_path, socket)?;
