@@ -114,6 +114,7 @@ impl State {
 
 #[derive(RustEmbed)]
 #[folder = "../../frontend/controller/dist/"]
+#[allow_missing = true]
 struct Assets;
 
 /// Selects the management authentication provider for the configured access mode.
@@ -262,10 +263,21 @@ fn asset(assets: AssetLookup, uri: &Uri) -> Response {
     if found.is_none() && path.starts_with("assets/") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let (path, file) = found
+    // Debug builds read dist/ at runtime and may run before `make frontend`;
+    // release builds embed it, and build.rs checks index.html is there.
+    let Some((path, file)) = found
         .map(|file| (path, file))
         .or_else(|| assets("index.html").map(|file| ("index.html", file)))
-        .expect("embedded controller UI must contain index.html");
+    else {
+        if !cfg!(debug_assertions) {
+            panic!("embedded controller UI must contain index.html");
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            "controller UI is not built; run `make frontend`\n",
+        )
+            .into_response();
+    };
     let content_type = mime_guess::from_path(path).first_or_octet_stream();
     (
         [
@@ -303,6 +315,13 @@ mod tests {
     #[test]
     fn missing_build_files_are_not_served_as_the_app() {
         let response = asset(lookup, &"/assets/index-old999.js".parse().unwrap());
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn unbuilt_ui_is_not_found_in_debug_builds() {
+        let response = asset(|_| None, &"/devices/abc".parse().unwrap());
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
