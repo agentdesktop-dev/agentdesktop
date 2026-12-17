@@ -743,6 +743,16 @@ async fn complete_enrollment(
     Ok((identity, sign_in.session))
 }
 
+/// HTTP client for requests that carry authorization codes, PKCE verifiers,
+/// device codes, or refresh tokens. Redirects are not followed: a 307/308
+/// would resend the form body, secrets included, to wherever it points.
+pub(crate) fn token_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build OAuth token HTTP client")
+}
+
 pub(crate) async fn exchange_authorization_code(
     token_endpoint: &str,
     client_id: &str,
@@ -750,7 +760,7 @@ pub(crate) async fn exchange_authorization_code(
     authorization_code: &str,
     code_verifier: &str,
 ) -> anyhow::Result<TokenResponse> {
-    let response = reqwest::Client::new()
+    let response = token_client()?
         .post(token_endpoint)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -811,7 +821,7 @@ pub(crate) async fn poll_device_token(
     expires_in: Duration,
 ) -> anyhow::Result<TokenResponse> {
     let deadline = tokio::time::Instant::now() + expires_in;
-    let client = reqwest::Client::new();
+    let client = token_client()?;
     loop {
         // Never sleep past the deadline. The interval is IdP-controlled and grows by
         // DEVICE_POLL_SLOW_DOWN on every slow_down, so it can exceed what's left of
@@ -868,7 +878,7 @@ pub(crate) async fn refresh_access_token(
     client_id: &str,
     refresh_token: &str,
 ) -> anyhow::Result<TokenResponse> {
-    let response = reqwest::Client::new()
+    let response = token_client()?
         .post(endpoint)
         .timeout(REFRESH_TIMEOUT)
         .form(&[
@@ -1983,6 +1993,63 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn token_requests_do_not_follow_redirects() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let stolen = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/token",
+                axum::routing::post(|| async { axum::response::Redirect::temporary("/elsewhere") }),
+            )
+            .route(
+                "/elsewhere",
+                axum::routing::post({
+                    let stolen = stolen.clone();
+                    move || async move {
+                        stolen.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        assert!(
+            super::exchange_authorization_code(
+                &endpoint,
+                "client",
+                "http://127.0.0.1/callback",
+                "code",
+                "verifier"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            super::refresh_access_token(&endpoint, "client", "refresh")
+                .await
+                .is_err()
+        );
+        assert!(
+            poll_device_token(
+                &endpoint,
+                "client",
+                "device",
+                Duration::ZERO,
+                Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(stolen.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -121,7 +121,7 @@ async fn exchange_authorization_code(
     code_verifier: &str,
     state: &str,
 ) -> anyhow::Result<TokenResponse> {
-    reqwest::Client::new()
+    crate::oidc::token_client()?
         .post_json::<TokenResponse>(
             TOKEN_ENDPOINT,
             &TokenRequest {
