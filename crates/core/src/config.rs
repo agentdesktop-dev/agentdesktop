@@ -150,6 +150,12 @@ pub struct ControllerLimits {
     /// in this list; their paths may change freely. Omit to allow any origin;
     /// an empty list allows no gateway.
     ///
+    /// Listing an `http://` origin is also the only way to let the controller
+    /// point `llmGateway.url` or `proxyUrl` at plain HTTP on a host that is not
+    /// loopback, such as an in-cluster service without TLS: gateway
+    /// credentials are then sent to it in cleartext. Without it, such a
+    /// configuration is refused even when this list is unset.
+    ///
     /// This does not cover URLs in programs' free-form settings, such as
     /// Claude Code `env.ANTHROPIC_BASE_URL` or a base URL in a Codex
     /// `managedConfig`.
@@ -179,20 +185,39 @@ impl ControllerLimits {
 
     /// Checks a controller-delivered configuration against these limits. A
     /// violation is an [`OutsideControllerLimits`] error.
+    ///
+    /// Plain HTTP `llmGateway.url` and `proxyUrl` values for a non-loopback
+    /// host are refused unless their exact `http://` origin is listed in
+    /// `allowedGatewayOrigins`, also when that list is unset, so the
+    /// controller cannot send gateway credentials in cleartext on its own.
     pub fn check(&self, config: &DaemonConfig) -> anyhow::Result<()> {
-        let (Some(allowed), Some(gateway)) = (&self.allowed_gateway_origins, &config.llm_gateway)
-        else {
+        let Some(gateway) = &config.llm_gateway else {
             return Ok(());
         };
-        let mut urls = vec![("llmGateway.url", &gateway.url)];
-        if let Some(proxy_url) = &gateway.proxy_url {
-            urls.push(("llmGateway.proxyUrl", proxy_url));
+        let listed = |url: &Url| {
+            self.allowed_gateway_origins
+                .iter()
+                .flatten()
+                .any(|origin| origin.origin() == url.origin())
+        };
+        for (field, url) in gateway_credential_urls(gateway) {
+            if is_plain_http_to_remote_host(url) && !listed(url) {
+                return Err(OutsideControllerLimits(format!(
+                    "{field} uses plain HTTP to a host that is not loopback; use HTTPS, or list {} in daemon.controllerLimits.allowedGatewayOrigins",
+                    url.origin().ascii_serialization()
+                ))
+                .into());
+            }
         }
+        if self.allowed_gateway_origins.is_none() {
+            return Ok(());
+        }
+        let mut urls = gateway_credential_urls(gateway);
         if let Some(LlmGatewayAuthentication::Oidc { issuer, .. }) = &gateway.authentication {
             urls.push(("llmGateway.authentication.issuer", issuer));
         }
         for (field, url) in urls {
-            if !allowed.iter().any(|origin| origin.origin() == url.origin()) {
+            if !listed(url) {
                 return Err(OutsideControllerLimits(format!(
                     "{field} origin {} is not in daemon.controllerLimits.allowedGatewayOrigins",
                     url.origin().ascii_serialization()
@@ -388,6 +413,9 @@ pub struct LlmGatewayConfig {
     /// Base HTTP or HTTPS URL of the LLM gateway.
     ///
     /// The URL must include a host and cannot include credentials, a query, or a fragment.
+    /// Plain HTTP is accepted for a loopback host, and for another host only in
+    /// a controller-delivered configuration whose `http://` origin is listed in
+    /// the device's `daemon.controllerLimits.allowedGatewayOrigins`.
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub url: Url,
     /// Authentication mechanism used when connecting to this gateway.
@@ -1948,6 +1976,17 @@ pub fn load_daemon(path: &Path) -> anyhow::Result<DaemonConfig> {
 /// here.
 fn parse_daemon_file(contents: &str) -> anyhow::Result<DaemonConfig> {
     let config = parse_local_daemon(contents)?;
+    // allowedGatewayOrigins limits the controller, so it cannot open up
+    // plain HTTP for a gateway set here.
+    if let Some(gateway) = &config.llm_gateway {
+        for (field, url) in gateway_credential_urls(gateway) {
+            if is_plain_http_to_remote_host(url) {
+                anyhow::bail!(
+                    "{field} in the local configuration must use HTTPS or a loopback host; plain HTTP to another host is not supported"
+                );
+            }
+        }
+    }
     if config.controller.is_none() && !config.telemetry.is_empty() {
         anyhow::bail!(
             "telemetry requires a controller; a daemon without one has nowhere to send the events"
@@ -2623,6 +2662,22 @@ fn validate_daemon(
 
 fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// The gateway URLs that gateway credentials (controller JWTs, OIDC tokens,
+/// subscription and GitHub tokens) are sent to, with their field names.
+fn gateway_credential_urls(gateway: &LlmGatewayConfig) -> Vec<(&'static str, &Url)> {
+    let mut urls = vec![("llmGateway.url", &gateway.url)];
+    if let Some(proxy_url) = &gateway.proxy_url {
+        urls.push(("llmGateway.proxyUrl", proxy_url));
+    }
+    urls
+}
+
+/// Returns whether `url` sends gateway credentials in cleartext over the
+/// network: plain HTTP to a host that is not loopback.
+fn is_plain_http_to_remote_host(url: &Url) -> bool {
+    url.scheme() == "http" && !url.host_str().is_some_and(is_loopback)
 }
 
 /// Returns whether a caller-provided LLM gateway client identifier is valid.
@@ -4018,6 +4073,80 @@ llmGateway:
             .expect_err(proxy_url);
             assert!(error.to_string().contains(message), "{proxy_url}: {error}");
         }
+    }
+
+    #[test]
+    fn gateway_urls_use_https_or_loopback_in_every_configuration() {
+        let local = |extra: &str| super::parse_daemon_file(&format!("llmGateway:\n{extra}"));
+        let pushed = |extra: &str| parse_daemon(&format!("llmGateway:\n{extra}")).unwrap();
+        let no_limits = super::ControllerLimits::default();
+        let https =
+            "  url: https://gateway.example.com\n  proxyUrl: https://gateway.example.com/proxy\n";
+        local(https).unwrap();
+        no_limits.check(&pushed(https)).unwrap();
+        for host in ["127.0.0.1:4000", "localhost:4000", "[::1]:4000"] {
+            let loopback = format!("  url: http://{host}\n  proxyUrl: http://{host}/proxy\n");
+            local(&loopback).expect(host);
+            no_limits.check(&pushed(&loopback)).expect(host);
+        }
+        for (extra, field) in [
+            (
+                "  url: http://gateway.example.com\n  proxyUrl: https://gateway.example.com\n",
+                "llmGateway.url",
+            ),
+            (
+                "  url: https://gateway.example.com\n  proxyUrl: http://gateway.example.com\n",
+                "llmGateway.proxyUrl",
+            ),
+        ] {
+            // Standalone: allowedGatewayOrigins limits only the controller,
+            // so nothing opens up plain HTTP for a local gateway.
+            let error = local(extra).expect_err(extra);
+            assert!(
+                error.to_string().contains(&format!(
+                    "{field} in the local configuration must use HTTPS or a loopback host"
+                )),
+                "{extra}: {error}"
+            );
+            let error = super::parse_daemon_file(&format!(
+                "daemon:\n  controllerLimits:\n    allowedGatewayOrigins: [http://gateway.example.com, https://gateway.example.com]\nllmGateway:\n{extra}"
+            ))
+            .expect_err(extra);
+            assert!(error.to_string().contains(field), "{extra}: {error}");
+
+            // Pushed: refused without limits and when the http:// origin is
+            // not listed, accepted when it is.
+            let config = pushed(extra);
+            for limits in [no_limits.clone(), limits("[https://gateway.example.com]")] {
+                let error = limits.check(&config).expect_err(extra);
+                assert!(
+                    error
+                        .downcast_ref::<super::OutsideControllerLimits>()
+                        .is_some()
+                        && error.to_string().starts_with(&format!(
+                            "{field} uses plain HTTP to a host that is not loopback"
+                        )),
+                    "{extra}: {error}"
+                );
+            }
+            limits("[http://gateway.example.com, https://gateway.example.com]")
+                .check(&config)
+                .expect(extra);
+        }
+        // The listed origin is exact: another port is not covered.
+        let other_port = pushed("  url: http://gateway.example.com:8080\n");
+        assert!(
+            limits("[http://gateway.example.com]")
+                .check(&other_port)
+                .is_err()
+        );
+        // The scheme's default port is the same origin, written or not.
+        limits("[http://gateway.example.com]")
+            .check(&pushed("  url: http://gateway.example.com:80/v1\n"))
+            .expect("explicit default port");
+        limits("[http://gateway.example.com:80]")
+            .check(&pushed("  url: http://gateway.example.com/v1\n"))
+            .expect("implicit default port");
     }
 
     #[test]

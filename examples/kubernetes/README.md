@@ -141,6 +141,12 @@ Start the daemon with the example configuration:
 agentdesktop daemon --user --config examples/kubernetes/agentdesktop.yaml
 ```
 
+The example Agentgateway listens on plain HTTP, so the gateway JWTs it receives
+cross the network in cleartext. The daemon refuses a plain-HTTP gateway on a
+host that is not loopback unless the device's local configuration lists that
+`http://` origin in `daemon.controllerLimits.allowedGatewayOrigins`, which
+`agentdesktop.yaml` does. Use HTTPS in a real deployment.
+
 When Dex opens in the browser, sign in with `admin@example.com` / `password`.
 After enrollment, the controller distributes a Claude Code company
 announcement containing `Managed by Agentdesktop` and configures Claude Code's

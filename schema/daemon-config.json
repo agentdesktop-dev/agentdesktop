@@ -207,7 +207,7 @@
       "type": "object",
       "properties": {
         "allowedGatewayOrigins": {
-          "description": "Origins (`https://host[:port]`) the controller may point the LLM gateway\nat. The origins of `llmGateway.url`, `llmGateway.proxyUrl` and, with\n`oidc` authentication, `llmGateway.authentication.issuer` must each be\nin this list; their paths may change freely. Omit to allow any origin;\nan empty list allows no gateway.\n\nThis does not cover URLs in programs' free-form settings, such as\nClaude Code `env.ANTHROPIC_BASE_URL` or a base URL in a Codex\n`managedConfig`.",
+          "description": "Origins (`https://host[:port]`) the controller may point the LLM gateway\nat. The origins of `llmGateway.url`, `llmGateway.proxyUrl` and, with\n`oidc` authentication, `llmGateway.authentication.issuer` must each be\nin this list; their paths may change freely. Omit to allow any origin;\nan empty list allows no gateway.\n\nListing an `http://` origin is also the only way to let the controller\npoint `llmGateway.url` or `proxyUrl` at plain HTTP on a host that is not\nloopback, such as an in-cluster service without TLS: gateway\ncredentials are then sent to it in cleartext. Without it, such a\nconfiguration is refused even when this list is unset.\n\nThis does not cover URLs in programs' free-form settings, such as\nClaude Code `env.ANTHROPIC_BASE_URL` or a base URL in a Codex\n`managedConfig`.",
           "type": [
             "array",
             "null"
@@ -604,7 +604,7 @@
           ]
         },
         "url": {
-          "description": "Base HTTP or HTTPS URL of the LLM gateway.\n\nThe URL must include a host and cannot include credentials, a query, or a fragment.",
+          "description": "Base HTTP or HTTPS URL of the LLM gateway.\n\nThe URL must include a host and cannot include credentials, a query, or a fragment.\nPlain HTTP is accepted for a loopback host, and for another host only in\na controller-delivered configuration whose `http://` origin is listed in\nthe device's `daemon.controllerLimits.allowedGatewayOrigins`.",
           "type": "string"
         },
         "whenProxyUnavailable": {
