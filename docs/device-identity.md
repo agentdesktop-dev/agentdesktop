@@ -565,6 +565,9 @@ The session itself is the bidirectional `Connect` stream:
 - The daemon sends `Hello`, which must name the same device as the
   certificate, then `Inventory`, periodic `Heartbeat` messages,
   `ConfigStatus` after each apply, and opt-in `TelemetryEvent` messages.
+  Once the controller has sent a configuration, it drops telemetry events
+  that configuration does not collect, and removes tool input unless it
+  collects `tool.use.input`.
 - After the `Hello`, the controller pushes the `DaemonConfig` assigned to the
   device (see [Configuration assignments](../README.md#configuration-assignments)),
   and pushes it again whenever the assigned document changes.
