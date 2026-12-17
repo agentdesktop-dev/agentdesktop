@@ -269,4 +269,6 @@ These remain even when the goals above are met:
 - **Telemetry can carry tool input.** `telemetry.events` is
   controller-settable, and `tool.use.input` sends tool arguments, such as
   commands and file contents (up to 256 KiB per event), to the controller.
-  This is exfiltration to the controller itself.
+  This is exfiltration to the controller itself. The controller stores
+  only the events its configuration collects, and tool inputs of up to
+  64 KiB.

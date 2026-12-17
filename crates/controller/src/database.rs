@@ -254,6 +254,10 @@ pub struct DeviceDetail {
     pub programs_reported: Option<bool>,
 }
 
+/// Largest tool input stored with a `tool.use` event. A larger input is left
+/// out and the event marked with `toolInputOmitted`.
+pub(crate) const MAX_STORED_TOOL_INPUT_BYTES: usize = 64 * 1024;
+
 /// Bounds on what an agent reports per program, as for telemetry fields.
 pub(crate) fn validate_program_status(status: &ConfigStatus) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -1145,7 +1149,8 @@ impl Database {
                     if event.input_json.len() > 256 * 1024 {
                         anyhow::bail!("telemetry tool input is too large");
                     }
-                    let tool_input = (!event.input_json.is_empty())
+                    let omit_input = event.input_json.len() > MAX_STORED_TOOL_INPUT_BYTES;
+                    let tool_input = (!event.input_json.is_empty() && !omit_input)
                         .then(|| {
                             serde_json::from_slice(&event.input_json)
                                 .context("decode telemetry tool input")
@@ -1158,6 +1163,9 @@ impl Database {
                     });
                     if let Some(tool_input) = tool_input {
                         payload["toolInput"] = tool_input;
+                    }
+                    if omit_input {
+                        payload["toolInputOmitted"] = true.into();
                     }
                     ("tool.use", payload)
                 }
@@ -1364,6 +1372,37 @@ mod tests {
             "john@example.com"
         );
 
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn tool_use(timestamp_unix_ms: u64, input_json: Vec<u8>) -> TelemetryEvent {
+        TelemetryEvent {
+            timestamp_unix_ms,
+            event: Some(telemetry_event::Event::ToolUse(ToolUseEvent {
+                client_id: "claude-code".to_owned(),
+                tool_name: "Bash".to_owned(),
+                tool_use_id: String::new(),
+                input_json,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_leaves_out_a_large_tool_input() {
+        let (database, path) = test_database("telemetry-large-input").await;
+        let large = serde_json::to_vec(&serde_json::json!({
+            "command": "x".repeat(super::MAX_STORED_TOOL_INPUT_BYTES)
+        }))
+        .unwrap();
+        database
+            .insert_telemetry("device", &tool_use(1, large))
+            .await
+            .unwrap();
+        let events = database.recent_telemetry("device", 10).await.unwrap();
+        assert!(events[0].payload.get("toolInput").is_none());
+        assert_eq!(events[0].payload["toolInputOmitted"], true);
+        assert_eq!(events[0].payload["toolName"], "Bash");
         drop(database);
         let _ = std::fs::remove_file(path);
     }

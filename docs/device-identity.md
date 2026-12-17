@@ -516,6 +516,9 @@ The session itself is the bidirectional `Connect` stream:
 - The daemon sends `Hello`, which must name the same device as the
   certificate, then `Inventory`, periodic `Heartbeat` messages,
   `ConfigStatus` after each apply, and opt-in `TelemetryEvent` messages.
+  Once the controller has sent a configuration, it drops telemetry events
+  that configuration does not collect, and removes tool input unless it
+  collects `tool.use.input`.
 - The bearer token is fixed for the life of the stream, so the controller
   re-checks it with UserInfo every 5 minutes. It closes the stream if the IdP
   rejects the token or reports a different subject, for example after the
