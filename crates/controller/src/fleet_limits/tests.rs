@@ -2265,6 +2265,36 @@ mod device_streams {
             .admit_open("device-b")
             .expect("another device is unaffected");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_that_renews_too_often_is_refused() {
+        let mut limits = FLEET_LIMITS;
+        limits.renewal_burst = 2;
+        let telemetry = Telemetry::new().unwrap();
+        let streams = DeviceStreams::new(&limits, &telemetry.limits());
+
+        streams.admit_renewal("device-a").expect("first renewal");
+        streams.admit_renewal("device-a").expect("second renewal");
+        let error = streams
+            .admit_renewal("device-a")
+            .expect_err("third renewal admitted");
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            telemetry.hits("fleet", Limit::RenewalRate, Outcome::Rejected),
+            1
+        );
+        streams
+            .admit_renewal("device-b")
+            .expect("another device is unaffected");
+        streams
+            .admit_open("device-a")
+            .expect("renewals do not spend the stream budget");
+
+        time::advance(limits.renewal_refill).await;
+        streams
+            .admit_renewal("device-a")
+            .expect("the budget refills");
+    }
 }
 
 /// The controller's own fleet service behind the fleet limits, with its

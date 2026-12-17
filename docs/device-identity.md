@@ -525,8 +525,9 @@ session it:
   and concurrent credential requests do not race on a rotating refresh token.
 - Renews the device certificate when it expires within 24 hours.
   `RenewDeviceCertificate` is an authenticated call with a CSR for the same
-  key, and returns a new 30-day certificate. A failed renewal is logged and
-  the current certificate is kept.
+  key, and returns a new 30-day certificate. A device may renew 5 times in a
+  burst, then once an hour; further renewals get `RESOURCE_EXHAUSTED`. A failed
+  renewal is logged and the current certificate is kept.
 
 The session itself is the bidirectional `Connect` stream:
 

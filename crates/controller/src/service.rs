@@ -194,6 +194,10 @@ impl FleetAgent for FleetAgentService {
         request: Request<RenewDeviceCertificateRequest>,
     ) -> Result<Response<DeviceCertificateResponse>, Status> {
         let info = grpc_request_info(&request, RENEW_DEVICE_CERTIFICATE_RPC);
+        // Rate-limit renewals per device before checking the access token,
+        // which calls the identity provider; each renewal is also audited.
+        self.device_streams
+            .admit_renewal(&peer_certificate_device_id(&request)?)?;
         let device_id = self.authenticate_device(&request).await?;
         self.renew_certificate(
             &device_id,

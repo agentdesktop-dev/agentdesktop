@@ -108,6 +108,12 @@ pub struct FleetLimits {
     /// Each open checks the access token with the identity provider.
     pub stream_open_burst: u32,
     pub stream_open_refill: Duration,
+    /// How often a device may renew its certificate: up to `renewal_burst` in
+    /// a burst, refilled at one per `renewal_refill`. A device renews its
+    /// 30-day certificate about once a month, and each renewal writes two
+    /// rows to the append-only audit log.
+    pub renewal_burst: u32,
+    pub renewal_refill: Duration,
 }
 
 /// Default limits. The controller configuration replaces `configured` (see
@@ -127,6 +133,8 @@ const FLEET_LIMITS: FleetLimits = FleetLimits {
     enrollment_completion_wait: Duration::from_secs(10),
     stream_open_burst: 20,
     stream_open_refill: Duration::from_secs(60),
+    renewal_burst: 5,
+    renewal_refill: Duration::from_secs(60 * 60),
 };
 
 impl FleetLimits {
@@ -686,7 +694,8 @@ impl EnrollmentLimiter {
 /// new stream tells the device's previous one to close, so a device that
 /// reconnects (after sleep, for example) is never blocked by a stream the
 /// controller has not yet noticed is dead. The device's message budget and its
-/// budget for opening streams live here too, so reconnecting does not reset them.
+/// budget for opening streams live here too, so reconnecting does not reset
+/// them, and so does its budget for certificate renewals.
 #[derive(Clone)]
 pub(crate) struct DeviceStreams {
     devices: Arc<Mutex<HashMap<String, DeviceState>>>,
@@ -702,6 +711,7 @@ struct DeviceState {
     /// without taking the registry lock.
     messages: Arc<Mutex<Bucket>>,
     opens: Bucket,
+    renewals: Bucket,
 }
 
 impl DeviceState {
@@ -715,6 +725,7 @@ impl DeviceState {
                 now,
             ))),
             opens: Bucket::full(limits.stream_open_burst, limits.stream_open_refill, now),
+            renewals: Bucket::full(limits.renewal_burst, limits.renewal_refill, now),
         }
     }
 }
@@ -775,6 +786,28 @@ impl DeviceStreams {
                 "this device opened too many streams; retry later",
             ))
         }
+    }
+}
+
+impl DeviceStreams {
+    /// Admits one `RenewDeviceCertificate` from `device_id`, or rejects it with
+    /// `RESOURCE_EXHAUSTED` when the device renews too often. Call this before
+    /// checking the access token, which calls the identity provider.
+    pub(crate) fn admit_renewal(&self, device_id: &str) -> Result<(), Status> {
+        if self.with_device(device_id, |device| device.renewals.take(Instant::now())) {
+            return Ok(());
+        }
+        self.metrics.hit(Limit::RenewalRate, Outcome::Rejected);
+        if let Some(refused) = RENEWALS.event(Instant::now()) {
+            tracing::warn!(
+                latest_device_id = device_id,
+                refused_since_last_warning = refused,
+                "refused certificate renewals from devices that renew too often"
+            );
+        }
+        Err(Status::resource_exhausted(
+            "this device renewed its certificate too often; retry later",
+        ))
     }
 }
 
@@ -1021,6 +1054,7 @@ impl ThrottledWarning {
 static ENROLLMENT_RATE: ThrottledWarning = ThrottledWarning::new();
 static ENROLLMENT_IN_FLIGHT: ThrottledWarning = ThrottledWarning::new();
 static STREAM_OPENS: ThrottledWarning = ThrottledWarning::new();
+static RENEWALS: ThrottledWarning = ThrottledWarning::new();
 static DEVICE_MESSAGES: ThrottledWarning = ThrottledWarning::new();
 
 #[cfg(test)]
