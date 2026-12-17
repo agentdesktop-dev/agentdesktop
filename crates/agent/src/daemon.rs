@@ -486,6 +486,12 @@ where
         false,
         log_dir.as_deref(),
     )?;
+    if crate::DEV_MODE {
+        tracing::warn!(
+            "this is a development build (dev-mode feature): it opens plain-http sign-in pages \
+             on any host; do not use it outside the local examples"
+        );
+    }
     let socket = args.socket.clone();
     // Bind the loopback proxy before the reconciler exists, so anything that
     // writes the proxy address into a managed file gets the bind result, never

@@ -56,6 +56,56 @@ const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_co
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const BRAND_MARK_SVG: &str = include_str!("../../../images/mark.svg");
 
+/// Opens `url` in the default browser if it is an `https` URL or an `http`
+/// URL on a loopback host. Builds with the `dev-mode` feature, which only the
+/// local examples use, also open `http` URLs on other hosts.
+///
+/// Authorization and verification URLs come from the controller or the
+/// identity provider. Handing anything else to the operating system's URL
+/// opener would let them launch `file:`, `ms-settings:`, or other protocol
+/// handlers on the device.
+pub fn open_in_browser(url: &str) -> std::io::Result<()> {
+    if let Err(reason) = check_browser_url(url, crate::DEV_MODE) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open {url}: {reason}"),
+        ));
+    }
+    open::that_detached(url)
+}
+
+/// Returns why `url` must not be handed to the browser, if it must not.
+/// `dev_mode` additionally allows `http` to any host.
+fn check_browser_url(url: &str, dev_mode: bool) -> Result<(), &'static str> {
+    const ONLY_HTTPS: &str = "only https and loopback http URLs are opened";
+    let Ok(url) = Url::parse(url) else {
+        return Err(ONLY_HTTPS);
+    };
+    let Some(host) = url.host() else {
+        return Err(ONLY_HTTPS);
+    };
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let loopback = match host {
+                url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(address) => address.is_loopback(),
+                url::Host::Ipv6(address) => address.is_loopback(),
+            };
+            if loopback || dev_mode {
+                Ok(())
+            } else {
+                Err(
+                    "plain-http sign-in pages on hosts other than loopback are only opened by \
+                     builds with the dev-mode feature, meant for the local examples; serve the \
+                     identity provider over https",
+                )
+            }
+        }
+        _ => Err(ONLY_HTTPS),
+    }
+}
+
 pub(crate) struct BrowserPrompt {
     enabled: bool,
     opened: AtomicBool,
@@ -925,7 +975,7 @@ pub(crate) async fn wait_for_authorization_code(
         },
         prompt,
         None,
-        |url| open::that_detached(url),
+        crate::oidc::open_in_browser,
     )
     .await?
     .context("required authorization was skipped")
@@ -948,7 +998,7 @@ pub(crate) async fn wait_for_authorization_code_with_page(
         page,
         &prompt,
         None,
-        |url| open::that_detached(url),
+        crate::oidc::open_in_browser,
     )
     .await
 }
@@ -971,7 +1021,7 @@ pub(crate) async fn wait_for_subscription_authorization_code(
         AuthorizationPage::Subscription,
         &prompt,
         Some(provider_callback),
-        |url| open::that_detached(url),
+        crate::oidc::open_in_browser,
     )
     .await
 }
@@ -1298,6 +1348,74 @@ mod tests {
         AuthorizationPage, DevicePoll, classify_device_token_error, continue_subscription_page,
         poll_device_token,
     };
+
+    const BROWSER_URLS_ALWAYS_OPENED: [&str; 4] = [
+        "https://idp.example/authorize?x=1",
+        "http://localhost:51327/callback",
+        "http://127.0.0.1:8080/",
+        "http://[::1]/",
+    ];
+    const BROWSER_URLS_NEVER_OPENED: [&str; 7] = [
+        "file:///C:/Windows/System32/calc.exe",
+        "file://attacker/share/payload.exe",
+        "ms-settings:privacy",
+        "javascript:alert(1)",
+        "\\\\attacker\\share\\payload.exe",
+        "C:\\Windows\\System32\\calc.exe",
+        "not a url",
+    ];
+    const REMOTE_HTTP: &str = "http://dex.agentdesktop.svc.cluster.local:5556/dex/auth";
+
+    #[test]
+    fn browser_opens_only_https_and_loopback_http() {
+        for allowed in BROWSER_URLS_ALWAYS_OPENED {
+            assert_eq!(
+                super::check_browser_url(allowed, false),
+                Ok(()),
+                "{allowed}"
+            );
+        }
+        for refused in BROWSER_URLS_NEVER_OPENED {
+            assert!(
+                super::check_browser_url(refused, false).is_err(),
+                "{refused}"
+            );
+            assert!(super::open_in_browser(refused).is_err(), "{refused}");
+        }
+        let reason = super::check_browser_url(REMOTE_HTTP, false).unwrap_err();
+        assert!(reason.contains("dev-mode"), "{reason}");
+        assert!(reason.contains("https"), "{reason}");
+    }
+
+    #[test]
+    fn browser_in_dev_mode_also_opens_http_on_any_host() {
+        for allowed in BROWSER_URLS_ALWAYS_OPENED.into_iter().chain([REMOTE_HTTP]) {
+            assert_eq!(super::check_browser_url(allowed, true), Ok(()), "{allowed}");
+        }
+        for refused in BROWSER_URLS_NEVER_OPENED {
+            assert!(
+                super::check_browser_url(refused, true).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "dev-mode"))]
+    #[test]
+    fn browser_in_release_build_refuses_remote_http() {
+        assert_eq!(crate::display_version(), agentdesktop_core::VERSION);
+        let error = super::open_in_browser(REMOTE_HTTP).unwrap_err();
+        assert!(error.to_string().contains("dev-mode"), "{error}");
+    }
+
+    #[cfg(feature = "dev-mode")]
+    #[test]
+    fn browser_in_dev_mode_build_still_refuses_other_schemes() {
+        assert!(crate::display_version().ends_with(" (dev-mode)"));
+        for refused in BROWSER_URLS_NEVER_OPENED {
+            assert!(super::open_in_browser(refused).is_err(), "{refused}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn failed_browser_launch_can_be_retried() {
@@ -1946,7 +2064,7 @@ mod tests {
                     super::AuthorizationPage::Subscription,
                     &browser,
                     Some(&callback),
-                    |url| open::that_detached(url),
+                    crate::oidc::open_in_browser,
                 )
                 .await
             });

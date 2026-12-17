@@ -69,6 +69,16 @@ jobs:
         shell: bash
         run: pnpm --filter @agentdesktop/desktop-web dist:mac -- --target "${{ matrix.target }}"
 
+      - name: Verify release build excludes dev-mode
+        shell: bash
+        run: |
+          version="$("target/${{ matrix.target }}/release/bundle/macos/agentdesktop.app/Contents/MacOS/agentdesktop" --version)"
+          echo "${version}"
+          if [[ "${version}" == *dev-mode* ]]; then
+            echo "::error::release binary was built with the dev-mode feature"
+            exit 1
+          fi
+
       - name: Verify application signature
         shell: bash
         env:

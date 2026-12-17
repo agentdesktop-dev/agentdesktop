@@ -138,7 +138,7 @@ pub async fn credential(
             allow_insecure,
             &state_dir,
             login,
-            |url| open::that_detached(url),
+            crate::oidc::open_in_browser,
         )
         .await
     })

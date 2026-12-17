@@ -195,7 +195,7 @@ async fn acquire_inner(
     *page_started = true;
     println!("Open this URL to connect GitHub:\n{page_url}");
     if continuation.is_none()
-        && let Err(error) = open::that_detached(&page_url)
+        && let Err(error) = crate::oidc::open_in_browser(&page_url)
     {
         tracing::warn!(%error, "could not open the Agentdesktop sign-in page; use the URL above");
     }

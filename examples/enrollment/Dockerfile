@@ -36,7 +36,7 @@ RUN --mount=type=cache,id=agentdesktop-lab-headless-target-${TARGETARCH},target=
       debug) flags= ;; \
       *) echo "unsupported BUILD_PROFILE: ${BUILD_PROFILE}" >&2; exit 1 ;; \
     esac && \
-    cargo build --locked ${flags} --package agentdesktop-agent --bin agentdesktop-headless && \
+    cargo build --locked ${flags} --features dev-mode --package agentdesktop-agent --bin agentdesktop-headless && \
     cp "target/${BUILD_PROFILE}/agentdesktop-headless" /usr/local/bin/
 
 FROM docker.io/library/rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
@@ -64,7 +64,7 @@ RUN --mount=type=cache,id=agentdesktop-lab-target-${TARGETARCH},target=/app/targ
       debug) flags= ;; \
       *) echo "unsupported BUILD_PROFILE: ${BUILD_PROFILE}" >&2; exit 1 ;; \
     esac && \
-    cargo build --locked ${flags} --package agentdesktop --bin agentdesktop && \
+    cargo build --locked ${flags} --features dev-mode --package agentdesktop --bin agentdesktop && \
     cp "target/${BUILD_PROFILE}/agentdesktop" /usr/local/bin/
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS headless
