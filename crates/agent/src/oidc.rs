@@ -16,8 +16,9 @@ use agentdesktop_proto::fleet::{
 use anyhow::{Context, bail};
 use axum::{
     Router,
-    extract::{Query, State},
-    http::{StatusCode, header},
+    extract::{Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -37,6 +38,7 @@ use crate::{
     enrollment::{EnrollmentState, LoginPrompt},
     gateway_oidc,
     identity::{Enrollment, Identity},
+    llm_proxy::{constant_time_eq, host_is_loopback},
     remote,
     session::{OAuthCredentials, Session},
 };
@@ -142,7 +144,9 @@ pub(crate) enum AuthorizationPage {
 }
 
 impl AuthorizationPage {
-    fn html(self) -> String {
+    /// The prompt page. `skip_token` authorizes the optional subscription's
+    /// skip link, so another site cannot decline the step on the user's behalf.
+    fn html(self, skip_token: &str) -> String {
         match self {
             Self::Identity {
                 subscription_available,
@@ -166,7 +170,7 @@ impl AuthorizationPage {
                 &format!(
                     r#"<p>Your organization identity is connected. You can optionally add the model provider subscription configured for this agent.</p>
 {}
-<div class="actions"><a class="button" href="/continue">Connect subscription</a><a class="skip" href="/skip">Skip</a></div>"#,
+<div class="actions"><a class="button" href="/continue">Connect subscription</a><a class="skip" href="/skip?token={skip_token}">Skip</a></div>"#,
                     checklist(true, true, SubscriptionState::Pending)
                 ),
             ),
@@ -296,6 +300,7 @@ fn checklist(
 #[derive(Clone)]
 struct CallbackState {
     expected_state: String,
+    skip_token: String,
     authorization_url: String,
     page: AuthorizationPage,
     result: Arc<Mutex<Option<AuthorizationResultSender>>>,
@@ -307,6 +312,11 @@ type AuthorizationResultSender = oneshot::Sender<anyhow::Result<Option<String>>>
 struct ContinuedPageState {
     html: String,
     viewed: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+#[derive(Deserialize)]
+struct SkipQuery {
+    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -975,6 +985,7 @@ pub(crate) async fn wait_for_authorization_code_with_callback(
     let (result_sender, result_receiver) = oneshot::channel();
     let state = CallbackState {
         expected_state,
+        skip_token: random_secret(),
         authorization_url: authorization_url.to_owned(),
         page,
         result: Arc::new(Mutex::new(Some(result_sender))),
@@ -991,7 +1002,9 @@ pub(crate) async fn wait_for_authorization_code_with_callback(
     {
         app = app.route(provider_callback.path(), get(callback));
     }
-    let app = app.with_state(state);
+    let app = app
+        .layer(middleware::from_fn(require_loopback_host))
+        .with_state(state);
     let provider_server = provider_listener.map(|listener| {
         let app = app.clone();
         let (shutdown, stopped) = oneshot::channel::<()>();
@@ -1045,16 +1058,25 @@ pub(crate) async fn wait_for_authorization_code_with_callback(
 }
 
 async fn authorization_prompt(State(state): State<CallbackState>) -> Html<String> {
-    Html(state.page.html())
+    Html(state.page.html(&state.skip_token))
 }
 
 async fn continue_authorization(State(state): State<CallbackState>) -> Redirect {
     Redirect::temporary(&state.authorization_url)
 }
 
-async fn skip_authorization(State(state): State<CallbackState>) -> Response {
+async fn skip_authorization(
+    State(state): State<CallbackState>,
+    Query(query): Query<SkipQuery>,
+) -> Response {
     if !state.page.optional() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if !query
+        .token
+        .is_some_and(|token| constant_time_eq(token.as_bytes(), state.skip_token.as_bytes()))
+    {
+        return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(sender) = state.result.lock().await.take() {
         let _ = sender.send(Ok(None));
@@ -1062,17 +1084,52 @@ async fn skip_authorization(State(state): State<CallbackState>) -> Response {
     Html(state.page.skipped_html()).into_response()
 }
 
-async fn flow_ready(State(state): State<CallbackState>) -> Response {
+async fn flow_ready(State(state): State<CallbackState>, headers: HeaderMap) -> Response {
     let status = if state.page == AuthorizationPage::Subscription {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
     };
-    let mut response = status.into_response();
+    allow_loopback_origin(&headers, status.into_response())
+}
+
+/// Lets the identity success page (served on the configured redirect host,
+/// `127.0.0.1` by default) poll `/flow-ready` on `localhost`: a different
+/// origin. Only loopback origins are allowed, not arbitrary websites.
+fn allow_loopback_origin(headers: &HeaderMap, mut response: Response) -> Response {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Url::parse(value).ok())
+        .filter(|origin| {
+            origin.scheme() == "http"
+                && match origin.host() {
+                    Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    None => false,
+                }
+        });
+    if let Some(value) =
+        origin.and_then(|origin| HeaderValue::from_str(&origin.origin().ascii_serialization()).ok())
+    {
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
     response
         .headers_mut()
-        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+        .insert(header::VARY, HeaderValue::from_static("origin"));
     response
+}
+
+/// Refuses requests whose `Host` is not loopback, so a website cannot reach
+/// these local servers through DNS rebinding.
+pub(crate) async fn require_loopback_host(request: Request, next: Next) -> Response {
+    if !host_is_loopback(request.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
 }
 
 pub(crate) async fn continue_subscription_page(
@@ -1094,6 +1151,7 @@ pub(crate) async fn continue_subscription_page(
     let app = Router::new()
         .route("/", get(continued_page))
         .route("/flow-ready", get(continued_flow_ready))
+        .layer(middleware::from_fn(require_loopback_host))
         .with_state(state);
     tokio::spawn(async move {
         axum::serve(listener, app)
@@ -1115,12 +1173,8 @@ async fn continued_page(State(state): State<ContinuedPageState>) -> Html<String>
     Html(state.html)
 }
 
-async fn continued_flow_ready() -> Response {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response
-        .headers_mut()
-        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
-    response
+async fn continued_flow_ready(headers: HeaderMap) -> Response {
+    allow_loopback_origin(&headers, StatusCode::NO_CONTENT.into_response())
 }
 
 pub(crate) async fn bind_callback(
@@ -1168,13 +1222,27 @@ async fn callback(
     State(state): State<CallbackState>,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
+    // Check state before anything else, and leave the flow waiting when it
+    // does not match: any website can make the browser request this loopback
+    // URL, and must not be able to end the sign-in with a forged error.
+    if !query.state.is_some_and(|received| {
+        constant_time_eq(received.as_bytes(), state.expected_state.as_bytes())
+    }) {
+        tracing::warn!("ignored OIDC callback without the expected state");
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(callback_page(
+                "Sign-in failed",
+                "This sign-in link is not valid. Return to Agentdesktop and try again.",
+            )),
+        )
+            .into_response();
+    }
     let result = if let Some(error) = query.error {
         Err(anyhow::anyhow!(
             "identity provider returned {error}: {}",
             query.error_description.unwrap_or_default()
         ))
-    } else if query.state.as_deref() != Some(&state.expected_state) {
-        Err(anyhow::anyhow!("OIDC state mismatch"))
     } else {
         query
             .code
@@ -1918,6 +1986,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callback_server_ignores_forged_requests_from_other_sites() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let redirect = url::Url::parse(&format!("http://{address}/callback")).unwrap();
+            let task = tokio::spawn(async move {
+                let browser = super::BrowserPrompt::new(false);
+                super::wait_for_authorization_code_with_callback(
+                    "https://provider.example/authorize",
+                    &redirect,
+                    "expected-state".to_owned(),
+                    None,
+                    AuthorizationPage::Subscription,
+                    &browser,
+                    None,
+                    |url| open::that_detached(url),
+                )
+                .await
+            });
+            let client = reqwest::Client::new();
+            let base = format!("http://{address}");
+            loop {
+                if let Ok(response) = client.get(format!("{base}/flow-ready")).send().await
+                    && response.status().is_success()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let status = |path: &'static str| {
+                let request = client.get(format!("{base}{path}"));
+                async move { request.send().await.unwrap().status() }
+            };
+
+            // Forged errors, wrong state, and a skip without the page's token
+            // are refused and leave the flow waiting.
+            assert_eq!(status("/callback?error=access_denied").await, 400);
+            assert_eq!(
+                status("/callback?state=wrong&error=access_denied").await,
+                400
+            );
+            assert_eq!(status("/callback?state=wrong&code=forged").await, 400);
+            assert_eq!(status("/skip").await, 403);
+            assert_eq!(status("/skip?token=guess").await, 403);
+            // DNS rebinding: a non-loopback Host is refused.
+            let rebound = client
+                .get(format!("{base}/"))
+                .header("host", format!("attacker.example:{}", address.port()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rebound.status(), 403);
+            // Only loopback origins may read /flow-ready across origins.
+            let ready = |origin: &'static str| {
+                let request = client
+                    .get(format!("{base}/flow-ready"))
+                    .header("origin", origin);
+                async move {
+                    request
+                        .send()
+                        .await
+                        .unwrap()
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .map(|value| value.to_str().unwrap().to_owned())
+                }
+            };
+            assert_eq!(ready("https://attacker.example").await, None);
+            assert_eq!(
+                ready("http://127.0.0.1:51327").await.as_deref(),
+                Some("http://127.0.0.1:51327")
+            );
+            assert!(!task.is_finished());
+
+            let page = client
+                .get(format!("{base}/"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let token = page
+                .split("/skip?token=")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap()
+                .to_owned();
+            let response = client
+                .get(format!("{base}/skip?token={token}"))
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            assert_eq!(task.await.unwrap().unwrap(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn callback_with_the_expected_state_reports_the_provider_error() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let redirect = url::Url::parse(&format!("http://{address}/callback")).unwrap();
+            let task = tokio::spawn(async move {
+                let browser = super::BrowserPrompt::new(false);
+                super::wait_for_authorization_code_with_callback(
+                    "https://provider.example/authorize",
+                    &redirect,
+                    "expected-state".to_owned(),
+                    None,
+                    AuthorizationPage::Subscription,
+                    &browser,
+                    None,
+                    |url| open::that_detached(url),
+                )
+                .await
+            });
+            let client = reqwest::Client::new();
+            let url = format!("http://{address}/callback?state=expected-state&error=access_denied");
+            let response = loop {
+                if let Ok(response) = client.get(&url).send().await {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!(response.status(), 400);
+            let error = task.await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("access_denied"), "{error}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn continued_subscription_page_waits_for_view_and_then_stops() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1974,7 +2181,7 @@ mod tests {
             subscription_available: false,
             github_available: false,
         }
-        .html();
+        .html("skip-token");
         assert!(without_subscription.contains("Organization sign-in"));
         assert!(!without_subscription.contains("Model provider subscription"));
 
@@ -1982,7 +2189,7 @@ mod tests {
             subscription_available: true,
             github_available: false,
         }
-        .html();
+        .html("skip-token");
         assert!(with_subscription.contains("Organization sign-in"));
         assert!(with_subscription.contains("Model provider subscription"));
         assert!(with_subscription.contains("Optional"));
@@ -1991,16 +2198,16 @@ mod tests {
             subscription_available: false,
             github_available: true,
         };
-        assert!(with_github.html().contains("GitHub Copilot"));
+        assert!(with_github.html("skip-token").contains("GitHub Copilot"));
         assert!(!without_subscription.contains("GitHub Copilot"));
         assert!(with_github.success_html().contains("location.replace('/')"));
     }
 
     #[test]
     fn subscription_page_can_be_skipped() {
-        let html = AuthorizationPage::Subscription.html();
+        let html = AuthorizationPage::Subscription.html("skip-token");
         assert!(html.contains("You can optionally add"));
-        assert!(html.contains("href=\"/skip\""));
+        assert!(html.contains("href=\"/skip?token=skip-token\""));
         assert!(html.contains("Organization sign-in"));
         assert!(html.contains("class=\"check complete\""));
     }
