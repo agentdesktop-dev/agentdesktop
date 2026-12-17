@@ -537,7 +537,8 @@ the device reports:
 | Attribute | Source | As trustworthy as |
 | --- | --- | --- |
 | Device ID | The device certificate, signed by the controller's device CA | The device key, which stays on the device |
-| Enrolled or signed-in user | The IdP, checked at enrollment and on every authenticated call | The IdP |
+| Enrolled user (user-enrolled device) | The IdP, checked at enrollment and on every authenticated call | The IdP |
+| Signed-in user (token-enrolled device) | The IdP at `AttachUser`; rechecked for `GetLlmGatewayCredential`, not for `Connect`, certificate renewal or usage | The IdP at sign-in; the stored association does not prove a currently valid session |
 | Enrollment token issuer and ID | The token, checked against `enrollmentTokens` | Whoever can sign tokens for that issuer |
 | Hostname | `Hello` | The device's hostname: anyone who can rename the device can change it |
 | Labels | `Hello`, from `controller.labels` in the local configuration file | The local configuration file |
