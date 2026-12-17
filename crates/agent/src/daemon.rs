@@ -1381,30 +1381,48 @@ fn client_executable_for_daemon(executable: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn bind_unix(path: &Path, access: LocalApiAccess) -> anyhow::Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create socket directory {}", parent.display()))?;
-    }
+    use std::os::unix::fs::DirBuilderExt;
 
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            std::fs::remove_file(path)
-                .with_context(|| format!("remove stale socket {}", path.display()))?;
-        }
-        Ok(_) => bail!("refusing to replace non-socket path {}", path.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspect socket {}", path.display()));
-        }
-    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create socket directory {}", parent.display()))?;
 
-    let listener =
-        UnixListener::bind(path).with_context(|| format!("bind socket {}", path.display()))?;
-    if let Err(error) = configure_socket_access(path, access) {
-        let _ = std::fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(listener)
+    // bind(2) creates the socket with the process umask, and the owner and
+    // mode can only be changed by path afterwards. Bind inside a fresh
+    // owner-only directory so no other user can connect to, or swap in a
+    // symlink for, the socket before its access is configured, then rename
+    // it into place. The short names keep the temporary path no longer than
+    // the final one, within the socket path length limit.
+    let staging = parent.join(format!(".{:08x}", rand::random::<u32>()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .with_context(|| format!("create socket staging directory {}", staging.display()))?;
+    let staged = staging.join("s");
+    let result = (|| {
+        let listener = UnixListener::bind(&staged)
+            .with_context(|| format!("bind socket {}", path.display()))?;
+        configure_socket_access(&staged, access)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_socket() => {}
+            Ok(_) => bail!("refusing to replace non-socket path {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect socket {}", path.display()));
+            }
+        }
+        // rename(2) atomically replaces a stale socket and never follows a
+        // symlink at the destination.
+        std::fs::rename(&staged, path)
+            .with_context(|| format!("install socket {}", path.display()))?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&staging);
+    result
 }
 
 #[cfg(unix)]
@@ -1496,6 +1514,45 @@ mod tests {
     use agentdesktop_core::config::{self, parse_daemon};
     use agentdesktop_core::model::{Agent, Discovery, LlmProxyInfo};
     use tokio::sync::{mpsc, watch};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_is_owner_only_from_the_start_and_replaces_a_stale_one() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("agentdesktop.sock");
+        std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let listener = super::bind_unix(&socket, super::LocalApiAccess::Owner).unwrap();
+        let metadata = std::fs::symlink_metadata(&socket).unwrap();
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        // Only the socket is left behind, not the staging directory.
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        tokio::net::UnixStream::connect(&socket).await.unwrap();
+        listener.accept().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_refuses_to_replace_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        let socket = root.path().join("agentdesktop.sock");
+        std::os::unix::fs::symlink(&target, &socket).unwrap();
+
+        assert!(super::bind_unix(&socket, super::LocalApiAccess::Owner).is_err());
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn pi_startup_paths_require_user_mode() {
