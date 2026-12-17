@@ -152,9 +152,7 @@ export interface DeviceUsage {
  * provider IDs such as `claude-code`.
  */
 export type ProgramChoice =
-  | { mode: "all" }
-  | { mode: "none" }
-  | { mode: "selected"; programs: string[] };
+  { mode: "all" } | { mode: "none" } | { mode: "selected"; programs: string[] };
 
 /** One configured program and its last reconcile outcome. */
 export interface ManagedProgram {
