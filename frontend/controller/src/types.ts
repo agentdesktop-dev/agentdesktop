@@ -230,11 +230,7 @@ export type DaemonConfigRevisionList = {
 };
 
 export type AuditOutcome =
-  | "denied"
-  | "succeeded"
-  | "failed"
-  | "not_found"
-  | "unaudited";
+  "denied" | "succeeded" | "failed" | "not_found" | "unaudited";
 
 /** One stored `agentdesktop.audit.v1` event, as the audit API serves it. */
 export type AuditEvent = {
