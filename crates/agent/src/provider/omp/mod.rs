@@ -62,8 +62,8 @@ impl Provider for Omp {
             (provider, gateway)
         });
         reconcile::plan(
-            &agent_dir.join("models.yml"),
-            &config_path(agent_dir),
+            &yaml_path(agent_dir, "models"),
+            &yaml_path(agent_dir, "config"),
             &ctx.credential_helper,
             &ctx.socket,
             configured,
@@ -73,10 +73,11 @@ impl Provider for Omp {
     }
 }
 
-/// oh-my-pi reads the first of `config.yml` and `config.yaml` that exists.
-fn config_path(agent_dir: &Path) -> PathBuf {
-    let preferred = agent_dir.join("config.yml");
-    let alternative = agent_dir.join("config.yaml");
+/// oh-my-pi reads the first of `<name>.yml` and `<name>.yaml` that exists, so
+/// writing a `.yml` next to an existing `.yaml` would hide the user's file.
+fn yaml_path(agent_dir: &Path, name: &str) -> PathBuf {
+    let preferred = agent_dir.join(format!("{name}.yml"));
+    let alternative = agent_dir.join(format!("{name}.yaml"));
     if !preferred.exists() && alternative.exists() {
         alternative
     } else {
@@ -116,7 +117,7 @@ mod tests {
 
     use agentdesktop_core::config::{DaemonConfig, parse_daemon};
 
-    use super::{Omp, Provider, ReconcileContext, agent_dir_with, config_path};
+    use super::{Omp, Provider, ReconcileContext, agent_dir_with, yaml_path};
 
     fn context(root: &Path, user_mode: bool) -> ReconcileContext {
         ReconcileContext {
@@ -147,13 +148,58 @@ mod tests {
     }
 
     #[test]
-    fn config_path_follows_an_existing_yaml_extension() {
+    fn yaml_path_follows_an_existing_yaml_extension() {
         let root = tempfile::tempdir().unwrap();
-        assert_eq!(config_path(root.path()), root.path().join("config.yml"));
-        std::fs::write(root.path().join("config.yaml"), "theme: {}\n").unwrap();
-        assert_eq!(config_path(root.path()), root.path().join("config.yaml"));
-        std::fs::write(root.path().join("config.yml"), "theme: {}\n").unwrap();
-        assert_eq!(config_path(root.path()), root.path().join("config.yml"));
+        for name in ["config", "models"] {
+            let yml = root.path().join(format!("{name}.yml"));
+            let yaml = root.path().join(format!("{name}.yaml"));
+            assert_eq!(yaml_path(root.path(), name), yml);
+            std::fs::write(&yaml, "{}\n").unwrap();
+            assert_eq!(yaml_path(root.path(), name), yaml);
+            std::fs::write(&yml, "{}\n").unwrap();
+            assert_eq!(yaml_path(root.path(), name), yml);
+        }
+    }
+
+    #[test]
+    fn an_existing_models_yaml_is_merged_in_place_and_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let models_yaml = agent_dir.join("models.yaml");
+        std::fs::write(
+            &models_yaml,
+            "providers:\n  personal:\n    baseUrl: https://personal.example.com/v1\n    models:\n      - id: personal-model\n",
+        )
+        .unwrap();
+        let omp = Omp {
+            agent_dir: Some(agent_dir.clone()),
+        };
+        let config = parse_daemon(
+            "llmGateway:\n  url: https://gateway.example.com\nprograms:\n  omp:\n    modelRoles:\n      default: fast\n",
+        )
+        .unwrap();
+
+        omp.plan(&context(root.path(), true), &config)
+            .unwrap()
+            .apply()
+            .unwrap();
+        assert!(
+            !agent_dir.join("models.yml").exists(),
+            "a models.yml would hide the user's models.yaml"
+        );
+        let merged = std::fs::read_to_string(&models_yaml).unwrap();
+        assert!(merged.contains("personal-model"), "{merged}");
+        assert!(merged.contains("agentdesktop"), "{merged}");
+
+        omp.plan(&context(root.path(), true), &DaemonConfig::default())
+            .unwrap()
+            .apply()
+            .unwrap();
+        let restored = std::fs::read_to_string(&models_yaml).unwrap();
+        assert!(restored.contains("personal-model"), "{restored}");
+        assert!(!restored.contains("agentdesktop"), "{restored}");
+        assert!(!agent_dir.join("models.yml").exists());
     }
 
     #[test]

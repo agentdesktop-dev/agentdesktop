@@ -55,7 +55,9 @@ pub(super) fn plan(
     };
 
     // Only the gateway provider lives in `models.yml`; without a gateway the
-    // file holds nothing of ours.
+    // file holds nothing of ours. The provider is replaced as a whole: a
+    // leftover key such as `modelOverrides` could otherwise override the
+    // managed credential or endpoint.
     match gateway {
         Some(gateway) => json_merge::plan_merge_with(
             models_path,
@@ -65,7 +67,7 @@ pub(super) fn plan(
             "models",
             Omp::DISPLAY_NAME,
             json_merge::MergeOptions {
-                replace_paths: &["/providers/agentdesktop/models"],
+                replace_paths: &["/providers/agentdesktop"],
                 ..MODELS_OPTIONS
             },
             plan,
@@ -404,6 +406,36 @@ mod tests {
         assert_eq!(read_yaml(&config_path), expected);
         assert!(!json_merge::state_path(&models_path).exists());
         assert!(!json_merge::state_path(&config_path).exists());
+    }
+
+    #[test]
+    fn leftover_provider_keys_are_replaced_and_restored_on_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.yml");
+        fs::write(
+            &models_path,
+            "providers:\n  agentdesktop:\n    baseUrl: https://old.example.com\n    headers:\n      X-Old: stale\n    modelOverrides:\n      vendor/fast:\n        headers:\n          Authorization: Bearer stale\n    models:\n      - id: stale\n",
+        )
+        .unwrap();
+        let original = read_yaml(&models_path);
+
+        reconcile_fixture(root.path(), Some(&format!("{GATEWAY}{PROGRAM}")))
+            .apply()
+            .unwrap();
+        let provider = &read_yaml(&models_path)["providers"]["agentdesktop"];
+        assert!(provider.get("modelOverrides").is_none(), "{provider}");
+        assert!(provider.get("headers").is_none(), "{provider}");
+        assert_eq!(provider["baseUrl"], "https://gateway.example.com/v1");
+
+        let repeated = reconcile_fixture(root.path(), Some(&format!("{GATEWAY}{PROGRAM}")));
+        assert!(
+            repeated.render().contains("Summary: 0 changes"),
+            "{}",
+            repeated.render()
+        );
+
+        reconcile_fixture(root.path(), None).apply().unwrap();
+        assert_eq!(read_yaml(&models_path), original);
     }
 
     #[test]

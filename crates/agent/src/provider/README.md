@@ -90,9 +90,12 @@ files are not scanned until the adapter imports them into a Pi-owned file.
 oh-my-pi (`omp`) is discovered in both daemon modes and managed in user
 mode: it stores configuration in `~/.omp/agent` (or `PI_CODING_AGENT_DIR`),
 so system daemons skip `programs.omp`. The gateway provider and its model
-catalog are merged into `models.yml`, and `modelRoles` plus any
-`managedConfig` values into `config.yml` (or an existing `config.yaml`);
-the user's other providers, roles and settings are kept. Both files are
+catalog are merged into `models.yml` (or an existing `models.yaml`), and
+`modelRoles` plus any `managedConfig` values into `config.yml` (or an
+existing `config.yaml`); the user's other providers, roles and settings are
+kept. The `agentdesktop` provider is replaced as a whole, so keys left in it
+(such as `modelOverrides`) cannot override the managed credential; cleanup
+restores them. Both files are
 rewritten as plain YAML, so comments and key order are not preserved. Each
 `modelRoles` value is written as `agentdesktop/<model>`. oh-my-pi runs the
 `!command` when it needs a credential and runs it again after the gateway
