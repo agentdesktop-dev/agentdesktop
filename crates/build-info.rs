@@ -29,6 +29,11 @@ fn env_value(name: &str) -> Option<String> {
 /// build still succeeds: version falls back and commit and date stay empty.
 pub fn embed() {
     let version_env = env_value("AGENTDESKTOP_VERSION");
+    // `git describe` from outside the build, for builds without .git. Unlike
+    // AGENTDESKTOP_VERSION it leaves agentdesktop_core::VERSION unchanged.
+    let describe_env = env_value("AGENTDESKTOP_DESCRIBE")
+        .map(|described| described.trim_start_matches('v').to_owned())
+        .filter(|described| !described.contains('+'));
     let commit_env = env_value("AGENTDESKTOP_SOURCE_COMMIT");
     let date_env = env_value("AGENTDESKTOP_SOURCE_DATE");
     watch_git_state();
@@ -39,6 +44,7 @@ pub fn embed() {
     });
     // `git describe` gives `0.8.0-3-g50e84d1`; never `+g<sha>`, which reads as a release.
     let version = version_env
+        .or(describe_env)
         .or_else(|| {
             git(&[
                 "describe",
