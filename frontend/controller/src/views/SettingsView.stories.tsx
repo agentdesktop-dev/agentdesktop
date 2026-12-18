@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent } from "storybook/test";
+import { expect, spyOn, userEvent, within } from "storybook/test";
 
 import { ControllerStoryFrame } from "../stories/ControllerStoryFrame";
 import { controllerSettings } from "../stories/fixtures";
@@ -23,10 +23,78 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+function about(canvasElement: HTMLElement) {
+  return within(within(canvasElement).getByRole("region", { name: "About" }));
+}
+
 export const AllCapabilities: Story = {
-  play: async ({ canvas }) => {
-    await expect(canvas.getByText("Controller version")).toBeVisible();
-    await expect(canvas.getByText(controllerSettings.version)).toBeVisible();
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    await expect(card.getByText("Version Information")).toBeVisible();
+    await expect(card.getByText("v0.1.1")).toBeVisible();
+    // The controller reports no commit or date, so those rows stay hidden.
+    await expect(card.queryByText("Commit")).toBeNull();
+    await expect(card.queryByText("Build Date")).toBeNull();
+  },
+};
+
+export const AboutCopiesVersion: Story = {
+  args: { data: { ...controllerSettings, version: "0.8.0" } },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    const writeText = spyOn(navigator.clipboard, "writeText").mockResolvedValue(
+      undefined,
+    );
+    await userEvent.click(card.getByRole("button", { name: "Copy version" }));
+    await expect(writeText).toHaveBeenCalledWith("v0.8.0");
+    await expect(card.getByRole("button", { name: "Copied" })).toBeVisible();
+    await expect(
+      card.getByText("version copied", { selector: "[role=status]" }),
+    ).toBeInTheDocument();
+    writeText.mockRestore();
+  },
+};
+
+export const AboutWithBuildInfo: Story = {
+  args: {
+    data: {
+      ...controllerSettings,
+      version: "0.8.0-3-g50e84d1",
+      commit: "50e84d1759eb8869f2e61d4b2a7a4a07a9af8473",
+      commit_date: "2026-12-03",
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    await expect(card.getByText("v0.8.0-3-g50e84d1")).toBeVisible();
+    await expect(card.getByText("50e84d1")).toBeVisible();
+    await expect(card.getByText("2026-12-03")).toBeVisible();
+    await expect(
+      card.getByRole("button", { name: "Copy commit" }),
+    ).toBeVisible();
+  },
+};
+
+export const AboutUnknownVersion: Story = {
+  args: { data: { ...controllerSettings, version: "" } },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    await expect(card.getByText("Version unknown.")).toBeVisible();
+    await expect(card.queryByRole("button")).toBeNull();
+  },
+};
+
+export const ScrollsToAbout: Story = {
+  args: { aboutScrollRequest: 1 },
+  play: async ({ canvasElement }) => {
+    const section = within(canvasElement).getByRole("region", {
+      name: "About",
+    });
+    await expect(section).toHaveFocus();
+    await expect(section).toHaveAttribute("id", "about");
+    const card = section.getBoundingClientRect();
+    await expect(card.top).toBeGreaterThanOrEqual(0);
+    await expect(card.bottom).toBeLessThanOrEqual(window.innerHeight);
   },
 };
 
@@ -74,10 +142,14 @@ export const ChangesColorMode: Story = {
 
 export const LoadingCapabilities: Story = {
   args: { data: null, loading: true },
-  play: async ({ canvas }) => {
+  play: async ({ canvas, canvasElement }) => {
     await expect(
       canvas.getByRole("combobox", { name: "Color mode" }),
     ).toBeEnabled();
+    // The About card holds its space while loading.
+    const card = about(canvasElement);
+    await expect(card.queryByText("Version unknown.")).toBeNull();
+    await expect(card.queryByRole("button")).toBeNull();
   },
 };
 

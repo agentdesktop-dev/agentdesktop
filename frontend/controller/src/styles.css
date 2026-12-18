@@ -103,6 +103,8 @@ a {
   color: var(--foreground-secondary);
   background: var(--sidebar);
   border-right: 1px solid var(--border);
+  /* Above the page so the version tooltip is never hidden behind it. */
+  z-index: 10;
 }
 
 .brand {
@@ -123,11 +125,15 @@ a {
   display: none;
 }
 
+/* Fills the space above the version chip and scrolls on short windows. */
 .primary-nav {
+  min-height: 0;
   margin-top: 22px;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
 }
 
 .nav-item {
@@ -2351,7 +2357,15 @@ code {
 
   .primary-nav {
     margin: 0;
+    flex: none;
     flex-direction: row;
+    overflow: visible;
+  }
+
+  /* The top bar has no room; Settings > About still shows the version.
+     Scoped to the sidebar to win over the shared stylesheet, which loads later. */
+  .sidebar .sidebar-version {
+    display: none;
   }
 
   .nav-item {

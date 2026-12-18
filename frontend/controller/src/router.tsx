@@ -33,8 +33,26 @@ export function registerNavigationGuard(guard: () => boolean) {
   };
 }
 
-export function usePath() {
-  const [path, setPath] = useState(window.location.pathname);
+export type RouteLocation = {
+  path: string;
+  hash: string;
+  /** Unique per navigation; 0 for the page the browser loaded. */
+  key: number;
+};
+
+let nextKey = 1;
+
+function currentLocation(): RouteLocation {
+  const state = window.history.state as { key?: number } | null;
+  return {
+    path: window.location.pathname,
+    hash: window.location.hash,
+    key: state?.key ?? 0,
+  };
+}
+
+export function useLocation() {
+  const [location, setLocation] = useState(currentLocation);
   useEffect(() => {
     let index = ensureHistoryIndex();
     let href = window.location.href;
@@ -42,7 +60,7 @@ export function usePath() {
     const update = () => {
       index = ensureHistoryIndex();
       href = window.location.href;
-      setPath(window.location.pathname);
+      setLocation(currentLocation());
     };
     const onPopState = (event: PopStateEvent) => {
       if (restoring) {
@@ -69,15 +87,30 @@ export function usePath() {
       window.removeEventListener("agentdesktop:navigate", update);
     };
   }, []);
-  return path;
+  return location;
 }
 
+/** Pages open at the top unless the link names a section with `#`. */
 export function navigate(href: string) {
   if (navigationGuard && !navigationGuard()) return;
+  const url = new URL(href, window.location.href);
   const index = ensureHistoryIndex();
-  window.history.pushState({ [historyIndexKey]: index + 1 }, "", href);
+  // The same URL again replaces its entry, so a repeat click adds no history.
+  if (url.href === window.location.href) {
+    window.history.replaceState(
+      { [historyIndexKey]: index, key: nextKey++ },
+      "",
+      href,
+    );
+  } else {
+    window.history.pushState(
+      { [historyIndexKey]: index + 1, key: nextKey++ },
+      "",
+      href,
+    );
+  }
   window.dispatchEvent(new Event("agentdesktop:navigate"));
-  window.scrollTo({ top: 0 });
+  if (!url.hash) window.scrollTo({ top: 0 });
 }
 
 export function Link({

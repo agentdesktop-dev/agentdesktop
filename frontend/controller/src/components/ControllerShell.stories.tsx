@@ -1,6 +1,8 @@
+import { parseProductVersion } from "@agentdesktop/ui";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { fn } from "storybook/test";
+import { expect, fn, userEvent } from "storybook/test";
 
+import { controllerSettings } from "../stories/fixtures";
 import { ControllerShell } from "./ControllerShell";
 import { ErrorState, NotFound, PageSkeleton } from "./ViewStates";
 
@@ -13,6 +15,7 @@ const meta = {
     children: <PageSkeleton />,
     onRefresh: fn(),
     path: "/",
+    version: parseProductVersion(controllerSettings.version),
   },
 } satisfies Meta<typeof ControllerShell>;
 
@@ -34,4 +37,60 @@ export const ControllerError: Story = {
 
 export const UnknownRoute: Story = {
   args: { children: <NotFound />, path: "/missing" },
+};
+
+export const VersionChip: Story = {
+  args: { version: parseProductVersion("0.8.0") },
+  play: async ({ canvas }) => {
+    const chip = canvas.getByRole("button", { name: "Version v0.8.0" });
+    await expect(chip).not.toHaveAttribute("aria-describedby");
+    const storyUrl = window.location.href;
+    await userEvent.click(chip);
+    await expect(window.location.pathname).toBe("/settings");
+    await expect(window.location.hash).toBe("#about");
+    window.history.replaceState(null, "", storyUrl);
+  },
+};
+
+export const LocalVersionChip: Story = {
+  args: { version: parseProductVersion("0.8.0-4-g3f9c2ab") },
+  play: async ({ canvas }) => {
+    const chip = canvas.getByRole("button", {
+      name: "Version v0.8.0-4-g3f9c2ab",
+    });
+    await expect(chip).toHaveAccessibleDescription(
+      "Version: v0.8.0-4-g3f9c2ab (local build)",
+    );
+    chip.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect(canvas.getByRole("tooltip", { hidden: true })).toHaveAttribute(
+      "hidden",
+    );
+  },
+};
+
+export const TruncatedVersionChip: Story = {
+  args: { version: parseProductVersion("1.0.0-rc.1+build.20261218.abcdef") },
+  play: async ({ canvas }) => {
+    const chip = canvas.getByRole("button", {
+      name: "Version v1.0.0-rc.1+build.20261218.abcdef",
+    });
+    await expect(chip).toHaveAccessibleDescription(
+      "Version: v1.0.0-rc.1+build.20261218.abcdef",
+    );
+  },
+};
+
+export const UnknownVersion: Story = {
+  args: { version: parseProductVersion("unknown") },
+  play: async ({ canvas }) => {
+    await expect(canvas.queryByText("Version")).toBeNull();
+  },
+};
+
+export const LoadingVersion: Story = {
+  args: { version: null },
+  play: async ({ canvas }) => {
+    await expect(canvas.queryByRole("button", { name: /^Version/ })).toBeNull();
+  },
 };
