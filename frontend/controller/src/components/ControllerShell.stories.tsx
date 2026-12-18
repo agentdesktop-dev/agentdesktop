@@ -1,5 +1,6 @@
 import { parseProductVersion } from "@agentdesktop/ui";
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { Puzzle } from "lucide-react";
 import { expect, fn, userEvent } from "storybook/test";
 
 import { controllerSettings } from "../stories/fixtures";
@@ -109,6 +110,28 @@ export const TopBarHidesVersionWhenShort: Story = {
     await expect(
       canvas.getByRole("button", { name: "Version v0.8.0", hidden: true }),
     ).not.toBeVisible();
+    await expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
+  },
+};
+
+export const TopBarWithExtensions: Story = {
+  args: {
+    version: parseProductVersion("0.8.0"),
+    extensions: ["Reports", "Policies"].map((label) => ({
+      path: `/${label.toLowerCase()}`,
+      label,
+      permission: "admin.read",
+      icon: Puzzle,
+      component: PageSkeleton,
+    })),
+  },
+  globals: { viewport: { value: "mobile", isRotated: false } },
+  play: async ({ canvas, canvasElement }) => {
+    const root = canvasElement.ownerDocument.documentElement;
+    const nav = canvas.getByRole("navigation", { name: "Primary navigation" });
+    // Eight items do not fit at 320px, so the nav scrolls instead of the page.
+    await expect(nav.querySelectorAll("a")).toHaveLength(8);
+    await expect(nav.scrollWidth).toBeGreaterThan(nav.clientWidth);
     await expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
   },
 };
