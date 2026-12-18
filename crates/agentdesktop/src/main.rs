@@ -984,12 +984,14 @@ mod enrollment_tests {
                 authorization_url: None,
                 user_code: None,
                 user: None,
+                another_local_account: false,
             },
             EnrollmentStatus {
                 status: "awaitingAuthentication".to_owned(),
                 authorization_url: Some("https://login.example/authorize".to_owned()),
                 user_code: None,
                 user: None,
+                another_local_account: false,
             },
         ]);
         let mut opened = Vec::new();

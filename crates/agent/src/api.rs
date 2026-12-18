@@ -2,8 +2,10 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -24,11 +26,13 @@ use agentdesktop_proto::fleet::DeviceUsageRequest;
 use agentdesktop_usage::{UsageError, UsageStore};
 
 use crate::{
+    access::{self, Decision, LocalOwner},
+    caller::Caller,
     enrollment::EnrollmentState,
     gateway_oidc, program_choice,
     reconcile::{Reconciler, apply_program_choice, configured_programs},
     remote,
-    session::SignIn,
+    session::{self, SignIn},
     subscription,
     tick::{self, CurrentConfig, TickStatus},
 };
@@ -202,7 +206,18 @@ struct UsageQuery {
     utc_offset_minutes: i32,
 }
 
+/// The local API. Every request carries its [`Caller`], which the server
+/// adds per connection.
 pub fn router(state: AppState) -> Router {
+    // The routes that act for the signed-in user.
+    let owner_only = Router::new()
+        .route("/v1/login", post(login))
+        .route("/v1/logout", post(logout))
+        .route("/v1/telemetry", post(telemetry))
+        .route("/v1/llm-gateway/credential", get(llm_gateway_credential))
+        .route("/v1/llm-gateway/login", post(llm_gateway_login))
+        .route("/v1/programs/choice", post(change_program_choice))
+        .route_layer(middleware::from_fn_with_state(state.clone(), owner_only));
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/daemon-info", get(daemon_info))
@@ -211,18 +226,68 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/remote-config", get(remote_config))
         .route("/v1/discovery", get(discover))
         .route("/v1/enrollment", get(enrollment))
-        .route("/v1/login", post(login))
-        .route("/v1/logout", post(logout))
-        .route("/v1/telemetry", post(telemetry))
-        .route("/v1/llm-gateway/credential", get(llm_gateway_credential))
-        .route("/v1/llm-gateway/login", post(llm_gateway_login))
         .route("/v1/usage", get(device_usage))
         .route("/v1/programs", get(programs))
-        .route("/v1/programs/choice", post(change_program_choice))
+        .merge(owner_only)
         .layer(Extension(Arc::new(
             crate::llm_proxy::CredentialCache::default(),
         )))
         .with_state(state)
+}
+
+/// Lets a request through only if its caller may act for the signed-in user
+/// ([`access::decide`]), recording the caller as the owner of a session that
+/// has none.
+async fn owner_only(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let session_error = |error: anyhow::Error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("read the user's session: {error:#}"),
+        )
+            .into_response()
+    };
+    let mut owner = match session::local_owner(&state.state_dir).await {
+        Ok(owner) => owner,
+        Err(error) => return session_error(error),
+    };
+    if access::decide(&caller, &owner) == Decision::Claim {
+        owner = match session::claim_owner(&state.state_dir, &caller.account).await {
+            Ok(owner) => owner,
+            Err(error) => return session_error(error),
+        };
+    }
+    if access::decide(&caller, &owner) == Decision::Deny {
+        tracing::warn!(
+            account = %caller.account,
+            path = %request.uri().path(),
+            "refused a local API call from an account that does not own the user's session"
+        );
+        return (StatusCode::FORBIDDEN, access::SIGNED_IN_BY_ANOTHER_ACCOUNT).into_response();
+    }
+    next.run(request).await
+}
+
+/// The enrollment `status` as `caller` sees it ([`access::status_for`]).
+async fn status_for(
+    state: &AppState,
+    caller: &Caller,
+    status: EnrollmentStatus,
+) -> EnrollmentStatus {
+    let initiator = match &state.sign_in {
+        Some(sign_in) => sign_in.initiator().await,
+        None => None,
+    };
+    // The owner only decides whether to tell the caller the session is
+    // another account's.
+    let owner = session::local_owner(&state.state_dir)
+        .await
+        .unwrap_or(LocalOwner::NobodySignedIn);
+    access::status_for(caller, &owner, initiator.as_ref(), status)
 }
 
 fn program_control(state: &AppState) -> Result<ProgramControl, (StatusCode, String)> {
@@ -397,17 +462,22 @@ async fn discover(State(state): State<AppState>) -> Json<Discovery> {
     Json((**state.discovery.borrow()).clone())
 }
 
-async fn enrollment(State(state): State<AppState>) -> Json<EnrollmentStatus> {
-    Json(match &state.sign_in {
+async fn enrollment(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Json<EnrollmentStatus> {
+    let status = match &state.sign_in {
         Some(sign_in) => sign_in.status().await,
         None => state.enrollment.get().await,
-    })
+    };
+    Json(status_for(&state, &caller, status).await)
 }
 
 /// Starts the sign-in of a user on a device enrolled with an enrollment
 /// token, and answers with the page where the user signs in.
 async fn login(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
 ) -> Result<Json<EnrollmentStatus>, (StatusCode, String)> {
     let sign_in = state.sign_in.as_ref().ok_or_else(|| {
         (
@@ -424,11 +494,11 @@ async fn login(
         };
         return Err((StatusCode::CONFLICT, message.to_owned()));
     }
-    sign_in
-        .start()
+    let status = sign_in
+        .start(&caller)
         .await
-        .map(Json)
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))
+        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    Ok(Json(status_for(&state, &caller, status).await))
 }
 
 async fn logout(State(state): State<AppState>) -> Result<StatusCode, (StatusCode, String)> {
@@ -1102,6 +1172,222 @@ llmGateway:
             Some(agentdesktop_core::config::LlmGatewayAuthentication::Oidc { .. })
         ));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    mod owner {
+        use std::{path::Path, sync::Arc, time::Duration};
+
+        use agentdesktop_core::{
+            config::parse_daemon,
+            model::{DaemonInfo, DaemonScope, Discovery},
+        };
+        use axum::{
+            Router,
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        use crate::{
+            access::{LocalOwner, SIGNED_IN_BY_ANOTHER_ACCOUNT},
+            caller::Caller,
+            session,
+        };
+
+        const OWNER_ONLY: [(&str, &str); 6] = [
+            ("POST", "/v1/login"),
+            ("POST", "/v1/logout"),
+            ("POST", "/v1/telemetry"),
+            ("GET", "/v1/llm-gateway/credential?client_id=pi"),
+            ("POST", "/v1/llm-gateway/login"),
+            ("POST", "/v1/programs/choice"),
+        ];
+        const OPEN: [&str; 9] = [
+            "/v1/health",
+            "/v1/daemon-info",
+            "/v1/config",
+            "/v1/effective-config",
+            "/v1/remote-config",
+            "/v1/discovery",
+            "/v1/enrollment",
+            "/v1/usage?range=24h",
+            "/v1/programs",
+        ];
+
+        fn caller(account: &str) -> Caller {
+            Caller {
+                account: account.to_owned(),
+                admin: account == "0",
+            }
+        }
+
+        /// A device enrolled with an enrollment token whose user signed in
+        /// from `owner`'s account (`Some(None)`: before owners were recorded),
+        /// or on which no one is signed in (`None`).
+        fn device(root: &Path, owner: Option<Option<&str>>) -> Router {
+            std::fs::write(
+                root.join("identity.json"),
+                serde_json::json!({
+                    "deviceId": "device-1", "clientCertificatePem": "test",
+                    "clientCertificateExpiresAtUnixSeconds": 0, "enrollment": "enrollmentToken"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            if let Some(owner) = owner {
+                let mut stored = serde_json::json!({
+                    "deviceId": "device-1", "sessionId": "session-1",
+                    "tokenEndpoint": "https://idp.example/token", "clientId": "test"
+                });
+                if let Some(owner) = owner {
+                    stored["owner"] = owner.into();
+                }
+                std::fs::write(root.join("session.json"), stored.to_string()).unwrap();
+            }
+            let (_, discovery) = tokio::sync::watch::channel(Arc::new(Discovery {
+                agents: vec![],
+                model_runtimes: vec![],
+            }));
+            super::super::router(super::super::AppState {
+                config: parse_daemon("{}").unwrap(),
+                daemon_info: DaemonInfo {
+                    version: "test".into(),
+                    scope: DaemonScope::System,
+                    config_path: String::new(),
+                    state_directory: String::new(),
+                    inventory_interval: Duration::from_secs(60),
+                    controller: None,
+                    llm_proxy: None,
+                    usage_receiver: None,
+                },
+                discovery,
+                enrollment: crate::enrollment::EnrollmentState::new(false),
+                controller_status: None,
+                state_dir: root.to_owned(),
+                oidc_callback_listen: None,
+                telemetry: None,
+                logout: None,
+                sign_in: None,
+                usage: None,
+                programs: None,
+            })
+        }
+
+        async fn call(
+            app: &Router,
+            caller: Option<Caller>,
+            method: &str,
+            uri: &str,
+        ) -> (StatusCode, String) {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            if let Some(caller) = caller {
+                request.extensions_mut().insert(caller);
+            }
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        #[tokio::test]
+        async fn only_the_owner_or_an_administrator_acts_for_the_signed_in_user() {
+            let root = tempfile::tempdir().unwrap();
+            let app = device(root.path(), Some(Some("1000")));
+            for (method, uri) in OWNER_ONLY {
+                let (status, body) = call(&app, Some(caller("1001")), method, uri).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+                assert_eq!(body, SIGNED_IN_BY_ANOTHER_ACCOUNT);
+                for allowed in ["1000", "0"] {
+                    let (status, body) = call(&app, Some(caller(allowed)), method, uri).await;
+                    assert_ne!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "{allowed}: {method} {uri}: {body}"
+                    );
+                }
+            }
+            for uri in OPEN {
+                let (status, body) = call(&app, Some(caller("1001")), "GET", uri).await;
+                assert_ne!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn anyone_acts_while_no_one_is_signed_in() {
+            let root = tempfile::tempdir().unwrap();
+            let app = device(root.path(), None);
+            for (method, uri) in OWNER_ONLY {
+                let (status, body) = call(&app, Some(caller("1001")), method, uri).await;
+                assert_ne!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+            }
+            assert_eq!(
+                session::local_owner(root.path()).await.unwrap(),
+                LocalOwner::NobodySignedIn
+            );
+        }
+
+        #[tokio::test]
+        async fn the_first_account_to_act_for_an_unrecorded_session_owns_it() {
+            let root = tempfile::tempdir().unwrap();
+            let app = device(root.path(), Some(None));
+            let (status, _) = call(&app, Some(caller("0")), "POST", "/v1/logout").await;
+            assert_ne!(status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                session::local_owner(root.path()).await.unwrap(),
+                LocalOwner::Unrecorded,
+                "an administrator claims nothing"
+            );
+            let (status, _) = call(&app, Some(caller("1001")), "GET", "/v1/enrollment").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                session::local_owner(root.path()).await.unwrap(),
+                LocalOwner::Unrecorded,
+                "an open route claims nothing"
+            );
+
+            let (status, _) = call(&app, Some(caller("1001")), "POST", "/v1/telemetry").await;
+            assert_ne!(status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                session::local_owner(root.path()).await.unwrap(),
+                LocalOwner::Account("1001".to_owned())
+            );
+            let (status, _) = call(&app, Some(caller("1000")), "POST", "/v1/telemetry").await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let (status, _) = call(&app, Some(caller("1001")), "POST", "/v1/telemetry").await;
+            assert_ne!(status, StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
+        async fn a_request_without_a_caller_is_refused() {
+            let root = tempfile::tempdir().unwrap();
+            let app = device(root.path(), None);
+            for (method, uri) in OWNER_ONLY {
+                let (status, _) = call(&app, None, method, uri).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method} {uri}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_enrollment_status_tells_another_account_the_session_is_not_theirs() {
+            let root = tempfile::tempdir().unwrap();
+            let app = device(root.path(), Some(Some("1000")));
+            for (account, expected) in [("1001", Some(true)), ("1000", None), ("0", None)] {
+                let (status, body) =
+                    call(&app, Some(caller(account)), "GET", "/v1/enrollment").await;
+                assert_eq!(status, StatusCode::OK);
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    body["anotherLocalAccount"].as_bool(),
+                    expected,
+                    "{account}: {body}"
+                );
+            }
+        }
     }
 
     mod programs {

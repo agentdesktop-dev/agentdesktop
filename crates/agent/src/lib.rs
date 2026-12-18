@@ -1,4 +1,5 @@
 pub use subscription_oauth::anthropic as anthropic_oauth;
+mod access;
 pub mod api;
 pub mod caller;
 pub mod cli;
