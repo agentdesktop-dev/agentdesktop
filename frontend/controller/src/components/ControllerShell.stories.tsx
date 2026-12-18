@@ -102,14 +102,14 @@ export const TopBarVersionChip: Story = {
   },
 };
 
-export const TopBarHidesVersionWhenShort: Story = {
+export const TopBarKeepsVersionAt320: Story = {
   args: { version: parseProductVersion("0.8.0") },
   globals: { viewport: { value: "mobile", isRotated: false } },
   play: async ({ canvas, canvasElement }) => {
     const root = canvasElement.ownerDocument.documentElement;
     await expect(
-      canvas.getByRole("button", { name: "Version v0.8.0", hidden: true }),
-    ).not.toBeVisible();
+      canvas.getByRole("button", { name: "Version v0.8.0" }),
+    ).toBeVisible();
     await expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
   },
 };
@@ -133,6 +133,11 @@ export const TopBarWithExtensions: Story = {
     await expect(nav.querySelectorAll("a")).toHaveLength(8);
     await expect(nav.scrollWidth).toBeGreaterThan(nav.clientWidth);
     await expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
+    const chip = canvas.getByRole("button", { name: "Version v0.8.0" });
+    await expect(chip).toBeVisible();
+    await expect(chip.getBoundingClientRect().right).toBeLessThanOrEqual(
+      root.clientWidth,
+    );
   },
 };
 

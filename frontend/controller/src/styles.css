@@ -2373,9 +2373,11 @@ code {
 
   /* The version sits at the right end of the top bar, with its tooltip below.
      Scoped to the sidebar to win over the shared stylesheet, which loads later. */
+  /* Keeps 48px for the chip plus the padding, so the nav scrolls before the chip hides. */
   .sidebar .sidebar-version {
     container-type: inline-size;
-    flex: 1 1 0;
+    min-width: 60px;
+    flex: 1 0 0;
     padding: 0 0 0 12px;
     justify-content: flex-end;
   }
