@@ -191,14 +191,22 @@ where
         .context("read response")?
         .to_bytes();
 
-    if !status.is_success() {
-        bail!(
-            "daemon returned {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
-    }
+    check_status(status, &body)?;
 
     serde_json::from_slice(&body).context("decode daemon response")
+}
+
+/// Fails on an unsuccessful response. A refusal (403) is the daemon's
+/// message alone, which tells the user why.
+fn check_status(status: hyper::StatusCode, body: &[u8]) -> anyhow::Result<()> {
+    let message = String::from_utf8_lossy(body);
+    if status == hyper::StatusCode::FORBIDDEN && !message.is_empty() {
+        bail!("{message}");
+    }
+    if !status.is_success() {
+        bail!("daemon returned {status}: {message}");
+    }
+    Ok(())
 }
 
 pub async fn post_json<T>(endpoint: &Path, path: &str, value: &T) -> anyhow::Result<()>
@@ -248,12 +256,7 @@ where
         .await
         .context("read response")?
         .to_bytes();
-    if !status.is_success() {
-        bail!(
-            "daemon returned {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
-    }
+    check_status(status, &body)?;
     Ok(body)
 }
 
@@ -289,6 +292,17 @@ mod tests {
         let result = super::connect(&socket).await;
         std::fs::remove_dir_all(&directory).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn a_refusal_is_the_daemons_message() {
+        use hyper::StatusCode;
+
+        let error = super::check_status(StatusCode::FORBIDDEN, b"signed in elsewhere").unwrap_err();
+        assert_eq!(error.to_string(), "signed in elsewhere");
+        let error = super::check_status(StatusCode::BAD_GATEWAY, b"down").unwrap_err();
+        assert_eq!(error.to_string(), "daemon returned 502 Bad Gateway: down");
+        super::check_status(StatusCode::OK, b"").unwrap();
     }
 
     #[test]

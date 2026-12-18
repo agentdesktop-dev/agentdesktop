@@ -105,6 +105,28 @@ export const TokenEnrolledSignedIn: Story = {
   },
 };
 
+export const TokenEnrolledSignedInByAnotherAccount: Story = {
+  args: {
+    managedDevice: {
+      ...tokenEnrolledDevice,
+      user: "signedIn",
+      anotherLocalAccount: true,
+    },
+  },
+  play: async ({ canvas }) => {
+    await expect(
+      canvas.getByText("Another account on this computer is signed in"),
+    ).toBeVisible();
+    await expect(
+      canvas.queryByRole("button", { name: "Sign in" }),
+    ).not.toBeInTheDocument();
+    await userEvent.click(canvas.getByText("Advanced"));
+    await expect(
+      canvas.queryByRole("button", { name: "Sign out" }),
+    ).not.toBeInTheDocument();
+  },
+};
+
 export const DaemonInformation: Story = {
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByText("Advanced"));

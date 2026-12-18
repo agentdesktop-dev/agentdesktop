@@ -124,6 +124,7 @@ export const unconfiguredDevice: ManagedDeviceSnapshot = {
   detail: null,
   user: null,
   userCode: null,
+  anotherLocalAccount: false,
 };
 
 export const approvedDevice: ManagedDeviceSnapshot = {
@@ -133,6 +134,7 @@ export const approvedDevice: ManagedDeviceSnapshot = {
   detail: null,
   user: null,
   userCode: null,
+  anotherLocalAccount: false,
 };
 
 export const pendingDevice: ManagedDeviceSnapshot = {
@@ -142,6 +144,7 @@ export const pendingDevice: ManagedDeviceSnapshot = {
   detail: null,
   user: null,
   userCode: null,
+  anotherLocalAccount: false,
 };
 
 export const rejectedDevice: ManagedDeviceSnapshot = {
@@ -151,6 +154,7 @@ export const rejectedDevice: ManagedDeviceSnapshot = {
   detail: "Your administrator rejected this enrollment request.",
   user: null,
   userCode: null,
+  anotherLocalAccount: false,
 };
 
 /** Enrolled with an enrollment token; no user has signed in. */

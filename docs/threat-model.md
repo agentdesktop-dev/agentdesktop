@@ -227,7 +227,7 @@ become configurable later.
 | Threat | Why it is out of scope | Where it is handled |
 | --- | --- | --- |
 | Malicious model, beyond "not made worse" | Hostile tool calls are the tools' guardrails' job. | Each tool's approval, permission, and sandbox settings. See [Malicious model](#malicious-model). |
-| Local privilege escalation through the system daemon | Real, but a different threat: root writes driven by the controller, the local socket, or `remote-config.yaml`. | A separate workstream. |
+| Local privilege escalation through the system daemon | Real, but a different threat: root writes driven by the controller, the local socket, or `remote-config.yaml`. | Partly addressed. On a computer with several accounts, the local API reserves the signed-in user's session (credentials, sign-in, sign-out, telemetry, program choice) to the account that signed in and to administrators, and clients refuse a socket or pipe that the daemon does not serve. See [Local API access](device-identity.md#local-api-access). Read-only endpoints stay open to every local account, everything is open while no one is signed in, and root writes driven by the controller or `remote-config.yaml` remain a separate workstream. |
 | Network attacker between daemon and controller | Not a control-plane compromise. | mTLS ([Device identity](device-identity.md)) and controller CA pinning, which is being built separately. |
 | Device user circumventing organization policy | The opposite direction: the user is not the adversary here. | Not handled by this model. |
 | Rogue or stolen enrolled device pulling gateway credentials | An organization-side threat, not a threat to the device. | IdP revocation, see [Logout and revocation](device-identity.md#logout-and-revocation). |

@@ -178,6 +178,9 @@ struct ManagedDeviceSnapshot {
     user: Option<String>,
     /// The code the user confirms when signing in with device authorization.
     user_code: Option<String>,
+    /// Whether another local account signed in, or is signing in: this one
+    /// can neither sign in nor out.
+    another_local_account: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -493,6 +496,7 @@ fn managed_snapshot(configured: bool, status: Option<&EnrollmentStatus>) -> Mana
         user_code: status
             .filter(|value| value.user.is_some())
             .and_then(|value| value.user_code.clone()),
+        another_local_account: status.is_some_and(|value| value.another_local_account),
     }
 }
 
