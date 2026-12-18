@@ -79,7 +79,7 @@ function ControllerFrame({
   const version = settings.loading
     ? null
     : parseProductVersion(settings.data?.version);
-  // Keys start at 0 for a full page load, so add 1 to always request a scroll.
+  // A key is 0 on a fresh page load, so add 1 to always request a scroll.
   const aboutScrollRequest =
     location.hash === "#about" ? location.key + 1 : undefined;
 

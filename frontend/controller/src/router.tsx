@@ -36,11 +36,12 @@ export function registerNavigationGuard(guard: () => boolean) {
 export type RouteLocation = {
   path: string;
   hash: string;
-  /** Unique per navigation; 0 for the page the browser loaded. */
+  /** Unique per navigation; 0 for an entry the router never wrote. */
   key: number;
 };
 
-let nextKey = 1;
+// Keys survive a reload in history.state, so start from the clock to stay unique.
+let nextKey = Date.now();
 
 function currentLocation(): RouteLocation {
   const state = window.history.state as { key?: number } | null;
