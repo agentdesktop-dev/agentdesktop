@@ -2,10 +2,10 @@ import type { ProductVersion } from "@agentdesktop/ui";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 
 /**
- * The version chip in the shell footer. `null` holds the space while loading;
- * an unknown version shows nothing.
+ * The version chip at the bottom of the sidebar. `null` holds the space while
+ * loading; an unknown version shows nothing.
  */
-export function FooterVersion({
+export function SidebarVersion({
   version,
   onOpen,
 }: {
@@ -30,8 +30,11 @@ export function FooterVersion({
 
   if (!version) {
     return (
-      <div className="footer-version footer-version-loading" aria-hidden="true">
-        <span className="footer-version-label">Version</span>
+      <div
+        className="sidebar-version sidebar-version-loading"
+        aria-hidden="true"
+      >
+        <span className="sidebar-version-label">Version</span>
         <span className="version-chip">v0.0.0</span>
       </div>
     );
@@ -46,8 +49,8 @@ export function FooterVersion({
         : null;
 
   return (
-    <div className="footer-version">
-      <span className="footer-version-label" id={`${id}-label`}>
+    <div className="sidebar-version">
+      <span className="sidebar-version-label" id={`${id}-label`}>
         Version
       </span>
       <span className="version-chip-anchor">

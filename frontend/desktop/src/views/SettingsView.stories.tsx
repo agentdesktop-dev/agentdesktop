@@ -290,11 +290,9 @@ export const ScrollsToAbout: Story = {
     });
     await expect(section).toHaveFocus();
     await expect(section).toHaveAttribute("id", "about");
-    const footer = canvasElement.ownerDocument.querySelector(".desktop-footer");
-    const footerTop = footer?.getBoundingClientRect().top ?? window.innerHeight;
     const card = section.getBoundingClientRect();
     await expect(card.top).toBeGreaterThanOrEqual(0);
-    await expect(card.bottom).toBeLessThanOrEqual(footerTop);
+    await expect(card.bottom).toBeLessThanOrEqual(window.innerHeight);
   },
 };
 

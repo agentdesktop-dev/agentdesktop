@@ -62,6 +62,8 @@ p {
   color: var(--foreground-secondary);
   background: var(--sidebar);
   border-right: 1px solid var(--border);
+  /* Above the page so the version tooltip is never hidden behind it. */
+  z-index: 10;
 }
 
 .desktop-brand {
@@ -83,10 +85,13 @@ p {
 }
 
 .desktop-nav {
+  min-height: 0;
   margin-top: 22px;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
 }
 
 .desktop-nav button {
@@ -116,54 +121,39 @@ p {
 
 .desktop-main {
   min-width: 0;
-  min-height: 100vh;
   grid-column: 2;
-  display: flex;
-  flex-direction: column;
 }
 
-.desktop-main > .desktop-content {
-  flex: 1 0 auto;
-}
-
-/* Sticky keeps the footer in view; it stays in flow, so content never sits under it. */
-.desktop-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 5;
-  min-height: 40px;
-  padding: 0 32px;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  background: var(--canvas);
-  border-top: 1px solid var(--border-soft);
-}
-
-.footer-version {
+/* Pinned below the nav; the nav scrolls on short windows so the two never overlap. */
+.sidebar-version {
   min-width: 0;
+  flex: none;
+  padding: 12px 9px 0;
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 11px;
 }
 
-.footer-version-loading {
+.sidebar-version-loading {
   visibility: hidden;
 }
 
-.footer-version-label {
+.sidebar-version-label {
+  flex: none;
   color: var(--muted);
 }
 
 .version-chip-anchor {
   position: relative;
   min-width: 0;
+  max-width: 100%;
   display: flex;
 }
 
 .version-chip {
-  max-width: 10rem;
+  min-width: 0;
+  max-width: 100%;
   height: 22px;
   padding: 0 8px;
   display: inline-flex;
@@ -200,13 +190,14 @@ p {
   outline-offset: 2px;
 }
 
+/* Anchored to the chip's left edge; it may extend past the sidebar into the page. */
 .version-tooltip {
   position: absolute;
-  right: 0;
+  left: 0;
   bottom: calc(100% + 6px);
   z-index: 10;
   width: max-content;
-  max-width: min(320px, calc(100vw - 32px));
+  max-width: min(320px, calc(100vw - 40px));
   padding: 5px 8px;
   display: none;
   color: var(--canvas);
@@ -231,9 +222,8 @@ p {
   gap: 6px;
 }
 
-/* The bottom margin clears the sticky footer when the chip scrolls here. */
 .about-version {
-  scroll-margin: 16px 0 56px;
+  scroll-margin: 16px;
 }
 
 .about-version:focus {
@@ -1340,8 +1330,10 @@ p {
 
   .desktop-nav {
     margin-top: 0;
+    flex: none;
     flex-direction: row;
     gap: 2px;
+    overflow: visible;
   }
 
   .desktop-nav button {
@@ -1350,13 +1342,13 @@ p {
     gap: 6px;
   }
 
-  .desktop-main {
-    min-height: calc(100vh - 56px);
-    grid-column: auto;
+  /* The top bar has no room; Settings > About still shows the version. */
+  .sidebar-version {
+    display: none;
   }
 
-  .desktop-footer {
-    padding: 0 16px;
+  .desktop-main {
+    grid-column: auto;
   }
 
   .desktop-page-header {

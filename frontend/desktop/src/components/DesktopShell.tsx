@@ -13,7 +13,7 @@ import {
 import type { ReactNode } from "react";
 
 import type { Notice, View } from "../useDesktopModel";
-import { FooterVersion } from "./FooterVersion";
+import { SidebarVersion } from "./SidebarVersion";
 
 export interface DesktopShellProps {
   children: ReactNode;
@@ -100,6 +100,10 @@ export function DesktopShell({
               <span className="desktop-nav-label">Settings</span>
             </button>
           </nav>
+          <SidebarVersion
+            version={version}
+            onOpen={() => onNavigate("settings", "about")}
+          />
         </aside>
       ) : null}
 
@@ -147,12 +151,6 @@ export function DesktopShell({
           ) : null}
           {children}
         </main>
-        <footer className="desktop-footer">
-          <FooterVersion
-            version={version}
-            onOpen={() => onNavigate("settings", "about")}
-          />
-        </footer>
       </section>
     </div>
   );
