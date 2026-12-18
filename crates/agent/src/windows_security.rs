@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
@@ -174,6 +174,167 @@ pub fn current_user_sid() -> anyhow::Result<String> {
     // SAFETY: GetTokenInformation filled buffer with a TOKEN_USER whose SID
     // points into buffer.
     sid_string(unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid })
+}
+/// The account at the client end of the connected named pipe `pipe`, and
+/// whether it administers this machine: it is SYSTEM, or its token is
+/// elevated with Administrators enabled. A filtered (not elevated)
+/// administrator's token holds Administrators for deny only.
+///
+/// This reads the identity the client opened the pipe with, by impersonating
+/// it on the calling thread just long enough to open its token, so it reads
+/// neither a reused process ID nor a process's identity when one of its
+/// threads impersonates someone else. It blocks, and for a moment the
+/// calling thread runs as the client: call it on a blocking thread
+/// (`spawn_blocking`), never on an async runtime worker. Clients that
+/// connect anonymously are refused; identification level is enough.
+pub fn pipe_client(pipe: std::os::windows::io::RawHandle) -> anyhow::Result<(String, bool)> {
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, TOKEN_USER, TokenUser, WinAnonymousSid, WinLocalSystemSid,
+    };
+
+    let token = {
+        let _impersonating = Impersonation::of_pipe_client(pipe)?;
+        Token::of_current_thread()
+        // Reverted here, before anything else runs on this thread.
+    }?;
+    let user = token.information(TokenUser)?;
+    // SAFETY: GetTokenInformation filled user with a TOKEN_USER whose SID
+    // points into user, which outlives these calls.
+    let (sid, anonymous, system) = unsafe {
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        (
+            sid_string(sid)?,
+            IsWellKnownSid(sid, WinAnonymousSid) != 0,
+            IsWellKnownSid(sid, WinLocalSystemSid) != 0,
+        )
+    };
+    if anonymous {
+        bail!("the pipe client connected anonymously");
+    }
+    let admin = system || token.administrators_enabled()?;
+    Ok((sid, admin))
+}
+
+/// The calling thread impersonating a named pipe's client. Dropping it
+/// reverts the thread to the process's own identity, on every path,
+/// including a panic.
+///
+/// Not `Send`: impersonation belongs to the OS thread that started it.
+struct Impersonation(std::marker::PhantomData<*const ()>);
+
+impl Impersonation {
+    fn of_pipe_client(pipe: std::os::windows::io::RawHandle) -> anyhow::Result<Self> {
+        use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+
+        // SAFETY: pipe is a connected named pipe handle for the duration of
+        // the call. On failure the thread does not impersonate.
+        if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("impersonate the pipe client");
+        }
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+
+impl Drop for Impersonation {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Security::RevertToSelf;
+
+        // SAFETY: RevertToSelf has no preconditions.
+        if unsafe { RevertToSelf() } == 0 {
+            // The thread would go on running as the client, for whatever
+            // runs on it next. Nothing is safe to do but stop.
+            eprintln!(
+                "agentdesktop: could not stop impersonating a local API client ({}); aborting",
+                std::io::Error::last_os_error()
+            );
+            std::process::abort();
+        }
+    }
+}
+
+/// An access token opened for query, closed on drop.
+struct Token(windows_sys::Win32::Foundation::HANDLE);
+
+impl Token {
+    /// The impersonation token of the calling thread, opened with the
+    /// process's own identity (`OpenAsSelf`): an identification-level
+    /// token cannot be used to open itself.
+    fn of_current_thread() -> anyhow::Result<Self> {
+        use windows_sys::Win32::{
+            Security::TOKEN_QUERY,
+            System::Threading::{GetCurrentThread, OpenThreadToken},
+        };
+
+        let mut token = std::ptr::null_mut();
+        // SAFETY: GetCurrentThread returns a pseudo-handle that need not be
+        // closed; token receives a handle closed on drop.
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("open the pipe client's token");
+        }
+        Ok(Self(token))
+    }
+
+    /// The token information of class `class`, in an 8-byte aligned buffer.
+    fn information(
+        &self,
+        class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+    ) -> anyhow::Result<Vec<u64>> {
+        use windows_sys::Win32::Security::GetTokenInformation;
+
+        let mut length = 0;
+        // SAFETY: a null buffer of length 0 only queries the needed length.
+        unsafe { GetTokenInformation(self.0, class, std::ptr::null_mut(), 0, &mut length) };
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8).max(1)];
+        // SAFETY: buffer is 8-byte aligned and its length is passed in bytes.
+        let queried = unsafe {
+            GetTokenInformation(
+                self.0,
+                class,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * std::mem::size_of::<u64>()) as u32,
+                &mut length,
+            )
+        };
+        if queried == 0 {
+            return Err(std::io::Error::last_os_error()).context("read the pipe client's token");
+        }
+        Ok(buffer)
+    }
+
+    /// Whether the token has the Administrators group enabled, which only an
+    /// elevated administrator's token has.
+    fn administrators_enabled(&self) -> anyhow::Result<bool> {
+        use windows_sys::Win32::Security::{
+            IsWellKnownSid, TOKEN_GROUPS, TokenGroups, WinBuiltinAdministratorsSid,
+        };
+        const SE_GROUP_ENABLED: u32 = 0x4;
+        const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
+
+        let buffer = self.information(TokenGroups)?;
+        // SAFETY: GetTokenInformation filled buffer with a TOKEN_GROUPS of
+        // GroupCount entries whose SIDs point into buffer.
+        let groups = unsafe {
+            let groups = buffer.as_ptr().cast::<TOKEN_GROUPS>();
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!((*groups).Groups)
+                    .cast::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>(),
+                (*groups).GroupCount as usize,
+            )
+        };
+        Ok(groups.iter().any(|group| {
+            group.Attributes & SE_GROUP_ENABLED != 0
+                && group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY == 0
+                // SAFETY: group.Sid points into buffer, which outlives this.
+                && unsafe { IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) } != 0
+        }))
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        // SAFETY: the token was opened by OpenThreadToken.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
 }
 
 fn sid_string(sid: windows_sys::Win32::Security::PSID) -> anyhow::Result<String> {

@@ -20,6 +20,7 @@ use agentdesktop_core::{
 };
 use agentdesktop_usage::{UsageIngest, UsageStore};
 use anyhow::{Context, bail};
+use axum::Extension;
 use clap::Args;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 #[cfg(unix)]
@@ -37,8 +38,8 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 #[cfg(windows)]
 use crate::windows_security::SecurityDescriptor;
 use crate::{
-    api, enrollment::EnrollmentState, gateway_oidc, inventory_watch::InventoryWatch, llm_proxy,
-    reconcile, remote, secure_fs, session::SignIn,
+    api, caller::Caller, enrollment::EnrollmentState, gateway_oidc,
+    inventory_watch::InventoryWatch, llm_proxy, reconcile, remote, secure_fs, session::SignIn,
 };
 
 #[cfg(unix)]
@@ -1283,9 +1284,15 @@ async fn serve_unix(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("accept connection")?;
-                let peer = stream.peer_cred().context("inspect local API peer credentials")?;
+                let peer = match stream.peer_cred() {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        tracing::warn!(%error, "refused a local API connection whose peer is unknown");
+                        continue;
+                    }
+                };
                 tracing::debug!(peer_uid = peer.uid(), peer_pid = peer.pid(), "accepted local API connection");
-                let app = app.clone();
+                let app = app.clone().layer(Extension(Caller::from_uid(peer.uid())));
                 tokio::spawn(async move {
                     if let Err(error) = serve_local_connection(stream, app).await {
                         tracing::warn!(%error, "failed to serve local API connection");
@@ -1324,6 +1331,18 @@ async fn serve_named_pipe(
                 server = bind_named_pipe(socket, false)?;
                 let app = app.clone();
                 tokio::spawn(async move {
+                    let (connected, caller) = match identify_pipe_client(connected).await {
+                        Ok(identified) => identified,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "refused a local API connection whose client is unknown"
+                            );
+                            return;
+                        }
+                    };
+                    tracing::debug!(account = %caller.account, admin = caller.admin, "accepted local API connection");
+                    let app = app.layer(Extension(caller));
                     if let Err(error) = serve_local_connection(connected, app).await {
                         tracing::warn!(%error, "failed to serve local API connection");
                     }
@@ -1336,6 +1355,19 @@ async fn serve_named_pipe(
         }
     }
     Ok(())
+}
+
+/// Reads the account at the client end of `pipe` on a blocking thread:
+/// reading it impersonates the client, which must never happen on a runtime
+/// worker that goes on to run other tasks.
+#[cfg(windows)]
+async fn identify_pipe_client(pipe: NamedPipeServer) -> anyhow::Result<(NamedPipeServer, Caller)> {
+    tokio::task::spawn_blocking(move || {
+        let caller = Caller::of_pipe_client(&pipe)?;
+        Ok((pipe, caller))
+    })
+    .await
+    .context("identify the pipe client")?
 }
 
 #[cfg(windows)]
