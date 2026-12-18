@@ -88,6 +88,13 @@ Pi requires `--user`; authenticated gateway configuration cannot be applied
 with `--once` in user mode. Pi and Claude Desktop can share a policy: user
 daemons skip Claude Desktop, and system daemons skip Pi, with an inactive reason.
 
+## oh-my-pi
+
+Uncomment `programs.omp` in `config.yaml` to enable oh-my-pi with
+`claude-sonnet-4-5` as its `default` model role. Run `omp` while the daemon is
+running to use that model through the gateway. Like Pi, oh-my-pi requires
+`--user`. Roles the policy leaves out keep the user's own model.
+
 
 ## Claude Desktop
 
