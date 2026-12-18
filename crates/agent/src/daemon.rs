@@ -759,7 +759,7 @@ where
     #[cfg(unix)]
     let local_api = serve_unix(&socket, local_api_access()?, app, shutdown);
     #[cfg(windows)]
-    let local_api = serve_named_pipe(&socket, app, shutdown);
+    let local_api = serve_named_pipe(&socket, args.user, app, shutdown);
     tokio::select! {
         result = local_api => result?,
         result = proxy => result?,
@@ -1315,10 +1315,39 @@ async fn serve_unix(
 #[cfg(windows)]
 async fn serve_named_pipe(
     socket: &std::path::Path,
+    user: bool,
     app: axum::Router,
     shutdown: impl Future<Output = anyhow::Result<()>> + Send,
 ) -> anyhow::Result<()> {
-    let mut server = bind_named_pipe(socket, true)?;
+    let owner = agentdesktop_core::windows::current_user_sid()
+        .context("read the account to own the local API pipe")?;
+    let sddl = pipe_sddl(&owner, user);
+    // Only the first instance may create the pipe: if another process
+    // already did, it is not this daemon's.
+    let mut server = bind_named_pipe(socket, &sddl, true).map_err(|error| {
+        // With the first-instance flag, an existing pipe fails with
+        // ERROR_ACCESS_DENIED.
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let denied = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(ERROR_ACCESS_DENIED);
+        if !denied {
+            return error;
+        }
+        error.context(format!(
+            "cannot claim the local API pipe {}: another process already serves it{}. \
+             Any account can create the pipe while the daemon is not running, and clients \
+             refuse a pipe owned by neither SYSTEM nor their own account, so this device is \
+             not managed until that process stops; on a computer with several accounts, it \
+             may be another account's user-mode daemon",
+            socket.display(),
+            pipe_owner(socket)
+                .map(|owner| format!(" (owned by {owner})"))
+                .unwrap_or_default()
+        ))
+    })?;
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -1328,7 +1357,7 @@ async fn serve_named_pipe(
                 // Keep an unconnected instance available while the accepted
                 // connection is being served. Without this, clients can see a
                 // transient pipe-not-found error between connections.
-                server = bind_named_pipe(socket, false)?;
+                server = bind_named_pipe(socket, &sddl, false)?;
                 let app = app.clone();
                 tokio::spawn(async move {
                     let (connected, caller) = match identify_pipe_client(connected).await {
@@ -1370,16 +1399,46 @@ async fn identify_pipe_client(pipe: NamedPipeServer) -> anyhow::Result<(NamedPip
     .context("identify the pipe client")?
 }
 
+/// The account that owns the existing pipe at `path`, for the error when the
+/// daemon cannot claim it. Best effort: reading it connects to the pipe.
 #[cfg(windows)]
-fn bind_named_pipe(path: &std::path::Path, first: bool) -> anyhow::Result<NamedPipeServer> {
-    // Full access for SYSTEM and Administrators, read/write for interactive users.
-    const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+fn pipe_owner(path: &std::path::Path) -> Option<String> {
+    let owner = crate::windows_security::object_security(path).ok()?.owner;
+    Some(match crate::windows_security::account_name(&owner) {
+        Some(name) => format!("{name} ({owner})"),
+        None => owner,
+    })
+}
 
+/// The local API pipe's security descriptor, owned by `owner` (the daemon's
+/// account), which clients check. SYSTEM and Administrators have full
+/// access. On a system daemon, interactive users may read and write data
+/// (`FILE_GENERIC_READ | FILE_WRITE_DATA`) but not create instances of the
+/// pipe (`FILE_CREATE_PIPE_INSTANCE`, part of `GENERIC_WRITE`), which would
+/// let them serve its clients. A user-mode daemon serves the same pipe name,
+/// open to its own account only; a second account's user-mode daemon then
+/// cannot claim the name and does not start.
+#[cfg(any(windows, test))]
+fn pipe_sddl(owner: &str, user: bool) -> String {
+    const FULL: &str = "(A;;GA;;;SY)(A;;GA;;;BA)";
+    if user {
+        format!("O:{owner}D:P{FULL}(A;;GA;;;{owner})")
+    } else {
+        format!("O:{owner}D:P{FULL}(A;;0x12008b;;;IU)")
+    }
+}
+
+#[cfg(windows)]
+fn bind_named_pipe(
+    path: &std::path::Path,
+    sddl: &str,
+    first: bool,
+) -> anyhow::Result<NamedPipeServer> {
     let mut options = ServerOptions::new();
     options
         .first_pipe_instance(first)
         .reject_remote_clients(true);
-    let descriptor = SecurityDescriptor::from_sddl(PIPE_SDDL)?;
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.as_ptr(),
@@ -2436,6 +2495,26 @@ programs:
         .expect("valid local configuration");
         validate_dry_run(&local).expect("local dry run works");
     }
+    #[test]
+    fn the_pipe_lets_users_exchange_data_but_not_serve_it() {
+        // FILE_GENERIC_READ | FILE_WRITE_DATA, without FILE_APPEND_DATA
+        // (FILE_CREATE_PIPE_INSTANCE).
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_WRITE_DATA: u32 = 0x2;
+        const FILE_CREATE_PIPE_INSTANCE: u32 = 0x4;
+        assert_eq!(FILE_GENERIC_READ | FILE_WRITE_DATA, 0x0012_008b);
+        assert_eq!(0x0012_008b & FILE_CREATE_PIPE_INSTANCE, 0);
+        assert_eq!(
+            super::pipe_sddl("S-1-5-18", false),
+            "O:S-1-5-18D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;IU)"
+        );
+        assert_eq!(
+            super::pipe_sddl("S-1-5-21-1-1001", true),
+            "O:S-1-5-21-1-1001D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-1-5-21-1-1001)",
+            "only the account itself uses a user-mode daemon"
+        );
+    }
+
     fn daemon_args(user: bool) -> DaemonArgs {
         DaemonArgs {
             user,

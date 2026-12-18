@@ -1,5 +1,6 @@
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 
+use agentdesktop_core::windows::sid_string;
 use anyhow::{Context, bail};
 use windows_sys::Win32::{
     Foundation::LocalFree,
@@ -94,7 +95,8 @@ pub fn object_security(path: &std::path::Path) -> anyhow::Result<crate::secure_f
             .with_context(|| format!("read the security descriptor of {}", path.display()));
     }
     let descriptor = SecurityDescriptor(descriptor);
-    let owner = sid_string(owner)?;
+    // SAFETY: owner points into descriptor.
+    let owner = unsafe { sid_string(owner) }.context("format a SID")?;
     if dacl.is_null() {
         return Ok(ObjectSecurity {
             owner,
@@ -115,7 +117,8 @@ pub fn object_security(path: &std::path::Path) -> anyhow::Result<crate::secure_f
             match (*ace).Header.AceType {
                 ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
                     allowed.push(AllowedAce {
-                        sid: sid_string(std::ptr::addr_of_mut!((*ace).SidStart).cast())?,
+                        sid: sid_string(std::ptr::addr_of_mut!((*ace).SidStart).cast())
+                            .context("format a SID")?,
                         mask: (*ace).Mask,
                         flags: (*ace).Header.AceFlags,
                     });
@@ -138,43 +141,6 @@ pub fn object_security(path: &std::path::Path) -> anyhow::Result<crate::secure_f
     })
 }
 
-/// The string SID (`S-1-5-18`, ...) of the account this process runs as.
-pub fn current_user_sid() -> anyhow::Result<String> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: GetCurrentProcess returns a pseudo-handle that need not be
-    // closed; token receives a handle closed below.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("open the process token");
-    }
-    let mut buffer = vec![0u64; 64];
-    let mut length = 0;
-    // SAFETY: buffer is 8-byte aligned, large enough for a TOKEN_USER and its
-    // SID, and its length is passed in bytes.
-    let queried = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            (buffer.len() * std::mem::size_of::<u64>()) as u32,
-            &mut length,
-        )
-    };
-    let error = std::io::Error::last_os_error();
-    // SAFETY: token was opened above.
-    unsafe { CloseHandle(token) };
-    if queried == 0 {
-        return Err(error).context("read the process token user");
-    }
-    // SAFETY: GetTokenInformation filled buffer with a TOKEN_USER whose SID
-    // points into buffer.
-    sid_string(unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid })
-}
 /// The account at the client end of the connected named pipe `pipe`, and
 /// whether it administers this machine: it is SYSTEM, or its token is
 /// elevated with Administrators enabled. A filtered (not elevated)
@@ -203,7 +169,7 @@ pub fn pipe_client(pipe: std::os::windows::io::RawHandle) -> anyhow::Result<(Str
     let (sid, anonymous, system) = unsafe {
         let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         (
-            sid_string(sid)?,
+            sid_string(sid).context("format the pipe client's SID")?,
             IsWellKnownSid(sid, WinAnonymousSid) != 0,
             IsWellKnownSid(sid, WinLocalSystemSid) != 0,
         )
@@ -335,25 +301,6 @@ impl Drop for Token {
         // SAFETY: the token was opened by OpenThreadToken.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
     }
-}
-
-fn sid_string(sid: windows_sys::Win32::Security::PSID) -> anyhow::Result<String> {
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-
-    let mut text = std::ptr::null_mut();
-    // SAFETY: sid is a valid SID; on success text is LocalAlloc memory
-    // released below.
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("format a SID");
-    }
-    // SAFETY: text is a null-terminated UTF-16 string.
-    let value = unsafe {
-        let length = (0..).take_while(|&index| *text.add(index) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
-    };
-    // SAFETY: text was allocated by ConvertSidToStringSidW.
-    unsafe { LocalFree(text.cast()) };
-    Ok(value)
 }
 
 /// A binary SID parsed from its string form, freed on drop.

@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::net::windows::named_pipe::NamedPipeClient;
 
 #[cfg(unix)]
 type LocalStream = UnixStream;
@@ -38,8 +38,11 @@ async fn connect(endpoint: &Path) -> anyhow::Result<LocalStream> {
     // one of them, so follow the retry pattern recommended by Tokio.
     const ERROR_PIPE_BUSY: i32 = 231;
     loop {
-        match ClientOptions::new().open(endpoint.as_os_str()) {
-            Ok(client) => return Ok(client),
+        match open_pipe(endpoint) {
+            Ok(client) => {
+                verify_pipe_server(&client, endpoint)?;
+                return Ok(client);
+            }
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -48,6 +51,80 @@ async fn connect(endpoint: &Path) -> anyhow::Result<LocalStream> {
             }
         }
     }
+}
+
+/// Opens the pipe for reading and writing data only: `GENERIC_WRITE` would
+/// also ask for `FILE_CREATE_PIPE_INSTANCE`, which the daemon grants no
+/// client.
+#[cfg(windows)]
+fn open_pipe(endpoint: &Path) -> std::io::Result<NamedPipeClient> {
+    use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+
+    // FILE_GENERIC_READ | FILE_WRITE_DATA.
+    const ACCESS: u32 = 0x0012_008b;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    // Lets the daemon identify the client, but not act as it.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+    let pipe = std::fs::OpenOptions::new()
+        .access_mode(ACCESS)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(endpoint)?;
+    // SAFETY: pipe is an open, overlapped named pipe handle whose ownership
+    // passes to the client.
+    unsafe { NamedPipeClient::from_raw_handle(pipe.into_raw_handle()) }
+}
+
+/// Refuses a pipe that the daemon did not create: one owned by neither
+/// SYSTEM (the Windows service) nor this account (a user-mode daemon).
+/// Another account could otherwise serve the pipe and collect what clients
+/// send.
+#[cfg(windows)]
+fn verify_pipe_server(pipe: &NamedPipeClient, endpoint: &Path) -> anyhow::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    use agentdesktop_core::windows::{SYSTEM_SID, current_user_sid, sid_string};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_SUCCESS, LocalFree},
+        Security::{
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            OWNER_SECURITY_INFORMATION,
+        },
+    };
+
+    let mut owner = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: pipe is an open handle with READ_CONTROL; on success owner
+    // points into descriptor, which is LocalAlloc memory released below.
+    let status = unsafe {
+        GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32))
+            .with_context(|| format!("read the owner of {}", endpoint.display()));
+    }
+    // SAFETY: owner points into descriptor, released right after.
+    let owner = unsafe { sid_string(owner) };
+    // SAFETY: descriptor was allocated by GetSecurityInfo.
+    unsafe { LocalFree(descriptor) };
+    let owner = owner.with_context(|| format!("read the owner of {}", endpoint.display()))?;
+    if owner == SYSTEM_SID || owner == current_user_sid().context("read this account")? {
+        return Ok(());
+    }
+    bail!(
+        "refusing {}: it is owned by {owner}, not by the Agentdesktop service or this account; another program may be posing as the daemon",
+        endpoint.display()
+    )
 }
 
 pub async fn get<T>(endpoint: &Path, path: &str) -> anyhow::Result<T>

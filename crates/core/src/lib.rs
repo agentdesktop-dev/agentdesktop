@@ -4,6 +4,8 @@ pub mod model;
 pub mod serdes;
 pub mod telemetry;
 pub mod tls;
+#[cfg(windows)]
+pub mod windows;
 
 use std::{env, path::PathBuf};
 

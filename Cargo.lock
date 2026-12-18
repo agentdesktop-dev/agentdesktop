@@ -100,6 +100,7 @@ dependencies = [
 name = "agentdesktop-client"
 version = "0.1.1"
 dependencies = [
+ "agentdesktop-core",
  "anyhow",
  "bytes",
  "http-body-util",
@@ -109,6 +110,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -178,6 +180,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

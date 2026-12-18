@@ -12,7 +12,8 @@ pub fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(path)
         .with_context(|| format!("create private directory {}", path.display()))?;
     #[cfg(windows)]
-    let user = crate::windows_security::current_user_sid()?;
+    let user =
+        agentdesktop_core::windows::current_user_sid().context("read the process token user")?;
     #[cfg(windows)]
     let sddl = private_directory_sddl(&user);
     #[cfg(windows)]
@@ -331,7 +332,7 @@ fn create_protected_dir_all(dir: &Path) -> anyhow::Result<()> {
 pub(crate) fn running_as_system() -> bool {
     static SYSTEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYSTEM.get_or_init(|| {
-        crate::windows_security::current_user_sid().is_ok_and(|sid| sid == TRUSTED_SIDS[0])
+        agentdesktop_core::windows::current_user_sid().is_ok_and(|sid| sid == TRUSTED_SIDS[0])
     })
 }
 
@@ -760,7 +761,7 @@ mod windows_tests {
         let Some(root) = TrustedRoot::new() else {
             return;
         };
-        let user = crate::windows_security::current_user_sid().unwrap();
+        let user = agentdesktop_core::windows::current_user_sid().unwrap();
         let folder = root.join("AgentDesktop");
         create_windows_directory(
             &folder,
@@ -828,7 +829,7 @@ mod windows_tests {
         };
         let state = root.join("state");
         ensure_private_dir(&state).unwrap();
-        let user = crate::windows_security::current_user_sid().unwrap();
+        let user = agentdesktop_core::windows::current_user_sid().unwrap();
         let security = crate::windows_security::object_security(&state).unwrap();
         let grantees = security
             .allowed
