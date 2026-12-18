@@ -231,6 +231,20 @@ p {
   gap: 6px;
 }
 
+/* The bottom margin clears the sticky footer when the chip scrolls here. */
+.about-version {
+  scroll-margin: 16px 0 56px;
+}
+
+.about-version:focus {
+  outline: none;
+}
+
+.about-version:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .about-version-rows {
   width: 100%;
   margin: 0;
@@ -249,16 +263,19 @@ p {
   color: var(--muted);
 }
 
+/* A fixed button track keeps every value in one column, with or without a Copy button. */
 .about-version-row dd {
   min-width: 0;
   margin: 0;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, auto) 7.5rem;
   align-items: center;
-  gap: 10px;
+  column-gap: 10px;
 }
 
 .about-version-value {
   min-width: 0;
+  justify-self: end;
   color: var(--ink);
   font-weight: 600;
   overflow-wrap: anywhere;
@@ -1413,10 +1430,11 @@ p {
 
   .about-version-row dd {
     width: 100%;
-    justify-content: space-between;
+    grid-template-columns: minmax(0, 1fr) 7.5rem;
   }
 
   .about-version-value {
+    justify-self: start;
     word-break: break-all;
   }
 }

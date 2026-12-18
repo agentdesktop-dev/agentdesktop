@@ -61,7 +61,7 @@ export const VersionChip: Story = {
     await expect(chip).not.toHaveAttribute("aria-describedby");
     await expect(canvas.queryByRole("tooltip", { hidden: true })).toBeNull();
     await userEvent.click(chip);
-    await expect(args.onNavigate).toHaveBeenCalledWith("settings");
+    await expect(args.onNavigate).toHaveBeenCalledWith("settings", "about");
   },
 };
 

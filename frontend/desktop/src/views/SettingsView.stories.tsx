@@ -33,6 +33,8 @@ const meta = {
     savingPrograms: false,
     onProgramChoiceChange: fn(),
     version: parseProductVersion(bootstrap.version),
+    commit: bootstrap.commit,
+    commitDate: bootstrap.commitDate,
   },
 } satisfies Meta<typeof SettingsView>;
 
@@ -256,11 +258,60 @@ export const AboutRelease: Story = {
     await expect(card.getByText("Version Information")).toBeVisible();
     await expect(card.getByText("v0.8.0")).toBeVisible();
     await expect(card.queryByRole("link")).toBeNull();
+    await expect(card.getByText("50e84d1")).toBeVisible();
+    await expect(card.getByText("2026-12-03")).toBeVisible();
+    // Build Date has no button but sits in the same value column.
+    const valueEdges = ["v0.8.0", "50e84d1", "2026-12-03"].map((text) =>
+      Math.round(card.getByText(text).getBoundingClientRect().right),
+    );
+    await expect(new Set(valueEdges).size).toBe(1);
     await userEvent.click(card.getByRole("button", { name: "Copy version" }));
     await expect(writeText).toHaveBeenCalledWith("v0.8.0");
     await expect(card.getByRole("button", { name: "Copied" })).toBeVisible();
-    await expect(card.getByRole("status")).toHaveTextContent("version copied");
+    await expect(
+      card.getByText("version copied", { selector: "[role=status]" }),
+    ).toBeInTheDocument();
+    await userEvent.click(card.getByRole("button", { name: "Copy commit" }));
+    await expect(writeText).toHaveBeenLastCalledWith(
+      "50e84d1759eb8869f2e61d4b2a7a4a07a9af8473",
+    );
+    await expect(
+      card.getByText("commit copied", { selector: "[role=status]" }),
+    ).toBeInTheDocument();
     writeText.mockRestore();
+  },
+};
+
+export const ScrollsToAbout: Story = {
+  args: { aboutScrollRequest: 1 },
+  play: async ({ canvasElement }) => {
+    const section = within(canvasElement).getByRole("region", {
+      name: "About",
+    });
+    await expect(section).toHaveFocus();
+    await expect(section).toHaveAttribute("id", "about");
+    const footer = canvasElement.ownerDocument.querySelector(".desktop-footer");
+    const footerTop = footer?.getBoundingClientRect().top ?? window.innerHeight;
+    const card = section.getBoundingClientRect();
+    await expect(card.top).toBeGreaterThanOrEqual(0);
+    await expect(card.bottom).toBeLessThanOrEqual(footerTop);
+  },
+};
+
+export const AboutWithoutBuildInfo: Story = {
+  args: {
+    version: parseProductVersion("0.8.0"),
+    commit: "",
+    commitDate: "",
+  },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    await expect(card.getByText("v0.8.0")).toBeVisible();
+    await expect(card.queryByText("Commit")).toBeNull();
+    await expect(card.queryByText("Build Date")).toBeNull();
+    await expect(
+      card.queryByRole("button", { name: "Copy commit" }),
+    ).toBeNull();
   },
 };
 
@@ -276,7 +327,9 @@ export const AboutCopyFails: Story = {
     await expect(
       card.getByRole("button", { name: "Copy failed" }),
     ).toBeVisible();
-    await expect(card.getByRole("status")).toHaveTextContent("Copy failed");
+    await expect(
+      card.getByText("Copy failed", { selector: "[role=status]" }),
+    ).toBeInTheDocument();
     writeText.mockRestore();
     execCommand.mockRestore();
   },
@@ -291,7 +344,7 @@ export const AboutNightly: Story = {
 };
 
 export const AboutUnknown: Story = {
-  args: { version: parseProductVersion(undefined) },
+  args: { version: parseProductVersion(undefined), commit: "", commitDate: "" },
   play: async ({ canvasElement }) => {
     const card = about(canvasElement);
     await expect(card.getByText("Version unknown.")).toBeVisible();

@@ -296,6 +296,9 @@ export function SettingsView({
   savingPrograms,
   onProgramChoiceChange,
   version = null,
+  commit,
+  commitDate,
+  aboutScrollRequest,
 }: {
   settings: Settings;
   disabled: boolean;
@@ -306,6 +309,10 @@ export function SettingsView({
   onProgramChoiceChange: (choice: ProgramChoice) => void;
   /** The app version; `null` while it loads. */
   version?: ProductVersion | null;
+  commit?: string;
+  commitDate?: string;
+  /** Each new value scrolls to the About card. */
+  aboutScrollRequest?: number;
 }) {
   const startupId = useId();
   return (
@@ -352,7 +359,12 @@ export function SettingsView({
         saving={savingPrograms}
         onChoiceChange={onProgramChoiceChange}
       />
-      <AboutVersion version={version} />
+      <AboutVersion
+        version={version}
+        commit={commit}
+        commitDate={commitDate}
+        scrollRequest={aboutScrollRequest}
+      />
     </div>
   );
 }

@@ -20,7 +20,8 @@ export interface DesktopShellProps {
   fullWidth: boolean;
   isRefreshing: boolean;
   notice: Notice;
-  onNavigate: (view: View) => void;
+  /** `section` scrolls the new view to that section. */
+  onNavigate: (view: View, section?: "about") => void;
   onRefresh: () => void;
   pageTitle: string;
   refreshError: string | null;
@@ -149,7 +150,7 @@ export function DesktopShell({
         <footer className="desktop-footer">
           <FooterVersion
             version={version}
-            onOpen={() => onNavigate("settings")}
+            onOpen={() => onNavigate("settings", "about")}
           />
         </footer>
       </section>

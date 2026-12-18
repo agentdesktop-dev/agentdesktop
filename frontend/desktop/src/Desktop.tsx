@@ -57,6 +57,9 @@ export function Desktop() {
               savingPrograms={model.isChangingPrograms}
               onProgramChoiceChange={model.setProgramChoice}
               version={version}
+              commit={model.bootstrap?.commit}
+              commitDate={model.bootstrap?.commitDate}
+              aboutScrollRequest={model.sectionRequest?.key}
             />
           ) : !model.hasLoadedStatus ? (
             <StatusLoading view={model.view} />

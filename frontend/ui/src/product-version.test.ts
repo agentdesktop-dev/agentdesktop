@@ -33,6 +33,10 @@ const cases: Array<
     "v0.8.0-12-g3f9c2ab0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6",
     false,
   ],
+  // Exact `git describe` output embedded by the desktop build script.
+  ["0.8.0-3-g50e84d1", "local", "v0.8.0-3-g50e84d1", false],
+  ["0.8.0-0-g50e84d1", "local", "v0.8.0-0-g50e84d1", false],
+  ["0.0.0-50e84d1", "local", "v0.0.0-50e84d1", false],
   ["custom-build", "local", "custom-build", false],
   ["version", "local", "version", false],
   ["1.2", "local", "v1.2", false],

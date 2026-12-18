@@ -1,6 +1,6 @@
 import { CardHeader, copyText, type ProductVersion } from "@agentdesktop/ui";
 import { Check, Copy, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 type CopyState = "idle" | "copied" | "failed";
 
@@ -55,10 +55,40 @@ function CopyButton({ name, value }: { name: string; value: string }) {
   );
 }
 
-/** The About card in Settings. `null` keeps the card's space while loading. */
-export function AboutVersion({ version }: { version: ProductVersion | null }) {
+/**
+ * The About card in Settings. `null` keeps the card's space while loading.
+ * Rows with an empty value are hidden.
+ */
+export function AboutVersion({
+  version,
+  commit = "",
+  commitDate = "",
+  scrollRequest,
+}: {
+  version: ProductVersion | null;
+  commit?: string;
+  commitDate?: string;
+  /** Each new value scrolls the card into view and focuses it. */
+  scrollRequest?: number;
+}) {
+  const sectionRef = useRef<HTMLElement>(null);
+  const known = version !== null && version.kind !== "unknown";
+
+  useLayoutEffect(() => {
+    const section = sectionRef.current;
+    if (!scrollRequest || !section) return;
+    section.scrollIntoView({ block: "nearest", behavior: "instant" });
+    section.focus({ preventScroll: true });
+  }, [scrollRequest]);
+
   return (
-    <section className="card about-version">
+    <section
+      className="card about-version"
+      id="about"
+      aria-label="About"
+      tabIndex={-1}
+      ref={sectionRef}
+    >
       <CardHeader
         heading="h2"
         title="About"
@@ -66,18 +96,39 @@ export function AboutVersion({ version }: { version: ProductVersion | null }) {
       />
       {!version ? (
         <div className="about-version-body" aria-hidden="true" />
-      ) : version.kind === "unknown" ? (
+      ) : !known && !commit && !commitDate ? (
         <p className="about-version-unknown">Version unknown.</p>
       ) : (
         <div className="about-version-body">
           <dl className="about-version-rows">
-            <div className="about-version-row">
-              <dt>Version</dt>
-              <dd>
-                <span className="about-version-value">{version.label}</span>
-                <CopyButton name="version" value={version.label} />
-              </dd>
-            </div>
+            {known ? (
+              <div className="about-version-row">
+                <dt>Version</dt>
+                <dd>
+                  <span className="about-version-value">{version.label}</span>
+                  <CopyButton name="version" value={version.label} />
+                </dd>
+              </div>
+            ) : null}
+            {commit ? (
+              <div className="about-version-row">
+                <dt>Commit</dt>
+                <dd>
+                  <span className="about-version-value" title={commit}>
+                    {commit.slice(0, 7)}
+                  </span>
+                  <CopyButton name="commit" value={commit} />
+                </dd>
+              </div>
+            ) : null}
+            {commitDate ? (
+              <div className="about-version-row">
+                <dt>Build Date</dt>
+                <dd>
+                  <span className="about-version-value">{commitDate}</span>
+                </dd>
+              </div>
+            ) : null}
           </dl>
         </div>
       )}
