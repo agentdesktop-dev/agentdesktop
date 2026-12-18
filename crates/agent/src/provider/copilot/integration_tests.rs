@@ -84,12 +84,16 @@ async fn user_mode_providers_lifecycle() -> anyhow::Result<()> {
                 )
                 .await?;
             container
-                .wait_ready(&["agentdesktop", "--socket", SOCKET, "status"])
+                .wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"])
                 .await?;
 
             info!("Checking discovery and the written providers file");
             let discovered = container
-                .exec(&["agentdesktop", "--socket", SOCKET, "discover"])
+                .exec_as(
+                    "tester",
+                    &["agentdesktop", "--socket", SOCKET, "discover"],
+                    Duration::from_secs(15),
+                )
                 .await?;
             ensure!(
                 discovered.contains(&format!("copilot\t{VERSION}\t")),
@@ -176,7 +180,7 @@ async fn user_mode_providers_lifecycle() -> anyhow::Result<()> {
                 )
                 .await?;
             container
-                .wait_ready(&["agentdesktop", "--socket", SOCKET, "status"])
+                .wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"])
                 .await?;
             let remaining: Value = serde_json::from_str(&container.exec(&["cat", PROVIDERS]).await?)?;
             let providers = remaining["providers"].as_array().cloned().unwrap_or_default();

@@ -74,7 +74,7 @@ async fn managed_chatgpt_subscription_lifecycle() -> anyhow::Result<()> {
                 "runuser", "--preserve-environment", "-u", "tester", "--",
                 "agentdesktop", "daemon", "--user", "--config", CONFIG,
             ]).await?;
-            container.wait_ready(&["agentdesktop", "--socket", &socket, "status"]).await?;
+            container.wait_ready_as("tester", &["agentdesktop", "--socket", &socket, "status"]).await?;
             let managed = container.read(USER_SETTINGS).await?;
             let parsed: toml::Value = toml::from_str(&managed)?;
             let provider = &parsed["model_providers"]["agentdesktop"];

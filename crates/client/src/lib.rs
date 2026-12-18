@@ -26,9 +26,29 @@ fn connect_error(endpoint: &Path) -> String {
 
 #[cfg(unix)]
 async fn connect(endpoint: &Path) -> anyhow::Result<LocalStream> {
-    UnixStream::connect(endpoint)
+    let stream = UnixStream::connect(endpoint)
         .await
-        .with_context(|| connect_error(endpoint))
+        .with_context(|| connect_error(endpoint))?;
+    let server = stream
+        .peer_cred()
+        .with_context(|| format!("identify the server of {}", endpoint.display()))?
+        .uid();
+    // SAFETY: geteuid has no preconditions.
+    if !trusted_server(server, unsafe { libc::geteuid() }) {
+        bail!(
+            "refusing {}: it is served by user {server}, not by root or this account; another program may be posing as the daemon",
+            endpoint.display()
+        );
+    }
+    Ok(stream)
+}
+
+/// Whether a socket served by `server_uid` is the daemon's: a system daemon
+/// runs as root, a user-mode daemon as the account using it. Any other
+/// account could otherwise collect what clients send.
+#[cfg(unix)]
+fn trusted_server(server_uid: u32, own_uid: u32) -> bool {
+    server_uid == 0 || server_uid == own_uid
 }
 
 #[cfg(windows)]
@@ -242,6 +262,34 @@ mod tests {
     use std::path::Path;
 
     use super::connect_error;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_daemon_of_root_or_this_account_is_trusted() {
+        use super::trusted_server;
+
+        assert!(trusted_server(0, 1000));
+        assert!(trusted_server(1000, 1000));
+        assert!(!trusted_server(1001, 1000));
+        assert!(trusted_server(0, 0));
+        assert!(!trusted_server(1000, 0), "root trusts only root's daemon");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_served_by_this_account_is_accepted() {
+        let directory = std::env::temp_dir().join(format!(
+            "agentdesktop-client-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let socket = directory.join("s");
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let result = super::connect(&socket).await;
+        std::fs::remove_dir_all(&directory).unwrap();
+        result.unwrap();
+    }
 
     #[test]
     fn connection_error_suggests_checking_the_daemon() {

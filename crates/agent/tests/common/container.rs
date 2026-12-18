@@ -246,11 +246,18 @@ impl Container {
     }
 
     pub async fn wait_ready(&self, args: &[&str]) -> anyhow::Result<()> {
+        self.wait_ready_as("root", args).await
+    }
+
+    /// Waits until `args`, run as `user`, succeeds. Clients trust only a
+    /// daemon of root or their own account, so a user-mode daemon is probed
+    /// as its user.
+    pub async fn wait_ready_as(&self, user: &str, args: &[&str]) -> anyhow::Result<()> {
         let started = Instant::now();
         timeout(COMMAND_TIMEOUT, async {
             loop {
                 if self
-                    .exec_as("root", args, Duration::from_secs(3))
+                    .exec_as(user, args, Duration::from_secs(3))
                     .await
                     .is_ok()
                 {
