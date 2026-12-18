@@ -75,7 +75,13 @@ function ControllerFrame({
 }) {
   const { path } = location;
   const auth = useAuth();
-  const settings = useApi<ControllerSettings>("/api/v1/settings");
+  // Without settings.read the version stays unknown, so no page shows a 403 notice for it.
+  const canReadSettings = auth.session?.permissions
+    ? auth.session.permissions.includes("settings.read")
+    : true;
+  const settings = useApi<ControllerSettings>(
+    canReadSettings ? "/api/v1/settings" : null,
+  );
   const version = settings.loading
     ? null
     : parseProductVersion(settings.data?.version);
@@ -564,12 +570,17 @@ function SettingsPage({
   aboutScrollRequest?: number;
 }) {
   const { session } = useAuth();
+  // When the shared request was skipped, this page asks for itself and shows the error.
+  const own = useApi<ControllerSettings>(
+    query.path === null ? "/api/v1/settings" : null,
+  );
+  const settings = query.path === null ? own : query;
   return (
     <SettingsView
       authMode={session?.mode}
-      data={query.data}
-      loading={query.loading}
-      error={query.error}
+      data={settings.data}
+      loading={settings.loading}
+      error={settings.error}
       aboutScrollRequest={aboutScrollRequest}
     />
   );
