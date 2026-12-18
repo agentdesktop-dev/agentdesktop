@@ -67,11 +67,15 @@ export const AboutWithBuildInfo: Story = {
   play: async ({ canvasElement }) => {
     const card = about(canvasElement);
     await expect(card.getByText("v0.8.0-3-g50e84d1")).toBeVisible();
-    await expect(card.getByText("50e84d1")).toBeVisible();
+    const commit = "50e84d1759eb8869f2e61d4b2a7a4a07a9af8473";
+    await expect(card.getByText(commit)).toBeVisible();
     await expect(card.getByText("2026-12-03")).toBeVisible();
-    await expect(
-      card.getByRole("button", { name: "Copy commit" }),
-    ).toBeVisible();
+    const writeText = spyOn(navigator.clipboard, "writeText").mockResolvedValue(
+      undefined,
+    );
+    await userEvent.click(card.getByRole("button", { name: "Copy commit" }));
+    await expect(writeText).toHaveBeenCalledWith(commit);
+    writeText.mockRestore();
   },
 };
 

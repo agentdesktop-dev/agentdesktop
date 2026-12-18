@@ -1087,13 +1087,13 @@ p {
   }
 
   .desktop-sidebar {
-    position: static;
+    position: relative;
     width: 100%;
     min-height: 56px;
     padding: 8px 12px;
     flex-direction: row;
     align-items: center;
-    justify-content: space-between;
+    gap: 12px;
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
@@ -1137,10 +1137,20 @@ p {
     gap: 6px;
   }
 
-  /* The top bar has no room; Settings > About still shows the version.
+  /* The version sits at the right end of the top bar, with its tooltip below.
      Scoped to the sidebar to win over the shared stylesheet, which loads later. */
   .desktop-sidebar .sidebar-version {
-    display: none;
+    container-type: inline-size;
+    flex: 1 1 0;
+    padding: 0;
+    justify-content: flex-end;
+  }
+
+  .desktop-sidebar .version-tooltip {
+    top: calc(100% + 6px);
+    right: 0;
+    bottom: auto;
+    left: auto;
   }
 
   .desktop-main {

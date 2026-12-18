@@ -119,8 +119,8 @@ export function AboutVersion({
               <div className="about-version-row">
                 <dt>Commit</dt>
                 <dd>
-                  <span className="about-version-value" title={commit}>
-                    {commit.slice(0, 7)}
+                  <span className="about-version-value about-version-commit">
+                    {commit}
                   </span>
                   <CopyButton name="commit" value={commit} />
                 </dd>

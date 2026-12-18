@@ -258,10 +258,11 @@ export const AboutRelease: Story = {
     await expect(card.getByText("Version Information")).toBeVisible();
     await expect(card.getByText("v0.8.0")).toBeVisible();
     await expect(card.queryByRole("link")).toBeNull();
-    await expect(card.getByText("50e84d1")).toBeVisible();
+    const commit = "50e84d1759eb8869f2e61d4b2a7a4a07a9af8473";
+    await expect(card.getByText(commit)).toBeVisible();
     await expect(card.getByText("2026-12-03")).toBeVisible();
     // Build Date has no button but sits in the same value column.
-    const valueEdges = ["v0.8.0", "50e84d1", "2026-12-03"].map((text) =>
+    const valueEdges = ["v0.8.0", commit, "2026-12-03"].map((text) =>
       Math.round(card.getByText(text).getBoundingClientRect().right),
     );
     await expect(new Set(valueEdges).size).toBe(1);
@@ -272,9 +273,7 @@ export const AboutRelease: Story = {
       card.getByText("version copied", { selector: "[role=status]" }),
     ).toBeInTheDocument();
     await userEvent.click(card.getByRole("button", { name: "Copy commit" }));
-    await expect(writeText).toHaveBeenLastCalledWith(
-      "50e84d1759eb8869f2e61d4b2a7a4a07a9af8473",
-    );
+    await expect(writeText).toHaveBeenLastCalledWith(commit);
     await expect(
       card.getByText("commit copied", { selector: "[role=status]" }),
     ).toBeInTheDocument();

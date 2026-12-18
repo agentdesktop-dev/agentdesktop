@@ -81,6 +81,38 @@ export const TruncatedVersionChip: Story = {
   },
 };
 
+export const TopBarVersionChip: Story = {
+  args: { version: parseProductVersion("0.8.0-4-g3f9c2ab") },
+  globals: { viewport: { value: "compact", isRotated: false } },
+  play: async ({ canvas, canvasElement }) => {
+    const root = canvasElement.ownerDocument.documentElement;
+    const chip = canvas.getByRole("button", {
+      name: "Version v0.8.0-4-g3f9c2ab",
+    });
+    chip.focus();
+    const chipBox = chip.getBoundingClientRect();
+    const tipBox = canvas.getByRole("tooltip").getBoundingClientRect();
+    // In the top bar, with the tooltip below the chip and inside the window.
+    await expect(chipBox.bottom).toBeLessThan(60);
+    await expect(tipBox.top).toBeGreaterThan(chipBox.bottom);
+    await expect(tipBox.left).toBeGreaterThanOrEqual(0);
+    await expect(tipBox.right).toBeLessThanOrEqual(root.clientWidth);
+    await expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
+  },
+};
+
+export const TopBarHidesVersionWhenShort: Story = {
+  args: { version: parseProductVersion("0.8.0") },
+  globals: { viewport: { value: "mobile", isRotated: false } },
+  play: async ({ canvas, canvasElement }) => {
+    const root = canvasElement.ownerDocument.documentElement;
+    await expect(
+      canvas.getByRole("button", { name: "Version v0.8.0", hidden: true }),
+    ).not.toBeVisible();
+    await expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
+  },
+};
+
 export const UnknownVersion: Story = {
   args: { version: parseProductVersion("unknown") },
   play: async ({ canvas }) => {

@@ -740,7 +740,8 @@ button.usage-name:focus-visible {
   }
 }
 
-/* Version chip at the bottom of a sidebar; each app hides it on its narrow layout. */
+/* Version chip at the bottom of a sidebar. On a narrow top bar each app makes
+   .sidebar-version a size container, and the rules at the end of this block apply. */
 .sidebar-version {
   min-width: 0;
   flex: none;
@@ -831,6 +832,20 @@ button.usage-name:focus-visible {
   display: block;
 }
 
+/* Top bar only: drop the label when space is short, and the chip below 48px. */
+@container (max-width: 140px) {
+  .sidebar-version-label {
+    display: none;
+  }
+}
+
+@container (max-width: 47.98px) {
+  .version-chip-anchor,
+  .sidebar-version-loading .version-chip {
+    display: none;
+  }
+}
+
 .about-version-body {
   min-height: 52px;
   padding: 6px 17px 12px;
@@ -888,6 +903,11 @@ button.usage-name:focus-visible {
   font-weight: 600;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+.about-version-commit {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-weight: 500;
 }
 
 .about-copy-button {

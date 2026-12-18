@@ -82,6 +82,27 @@ export const LocalVersionChip: Story = {
   },
 };
 
+export const TopBarVersionChip: Story = {
+  args: { version: parseProductVersion("0.8.0-4-g3f9c2ab") },
+  globals: { viewport: { value: "reflow", isRotated: false } },
+  play: async ({ canvas, canvasElement }) => {
+    const root = canvasElement.ownerDocument.documentElement;
+    const chip = canvas.getByRole("button", {
+      name: "Version v0.8.0-4-g3f9c2ab",
+    });
+    chip.focus();
+    const chipBox = chip.getBoundingClientRect();
+    const tipBox = canvas.getByRole("tooltip").getBoundingClientRect();
+    // In the top bar, with the tooltip below the chip and inside the window.
+    await expect(chipBox.width).toBeGreaterThan(40);
+    await expect(chipBox.bottom).toBeLessThan(60);
+    await expect(tipBox.top).toBeGreaterThan(chipBox.bottom);
+    await expect(tipBox.left).toBeGreaterThanOrEqual(0);
+    await expect(tipBox.right).toBeLessThanOrEqual(root.clientWidth);
+    await expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
+  },
+};
+
 export const TruncatedVersionChip: Story = {
   args: { version: parseProductVersion("1.0.0-rc.1+build.20261218.abcdef") },
   play: async ({ canvas }) => {
