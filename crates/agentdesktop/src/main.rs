@@ -118,7 +118,20 @@ impl Default for Settings {
 struct Bootstrap {
     settings: Settings,
     version: String,
+    /// Full commit sha, or empty when the build had no git.
+    commit: &'static str,
+    /// Commit date as `YYYY-MM-DD`, or empty when the build had no git.
+    commit_date: &'static str,
     platform: &'static str,
+}
+
+/// Build info embedded by build.rs; `unknown` counts as missing.
+fn build_info(value: &'static str) -> &'static str {
+    if value.eq_ignore_ascii_case("unknown") {
+        ""
+    } else {
+        value
+    }
 }
 
 #[derive(Serialize)]
@@ -533,7 +546,9 @@ fn desktop_ready(app: AppHandle, startup: tauri::State<'_, StartupWindow>) {
 fn get_bootstrap(app: AppHandle) -> Result<Bootstrap, String> {
     Ok(Bootstrap {
         settings: load_settings(&app)?,
-        version: app.package_info().version.to_string(),
+        version: build_info(env!("AGENTDESKTOP_BUILD_VERSION")).to_owned(),
+        commit: build_info(env!("AGENTDESKTOP_GIT_COMMIT")),
+        commit_date: build_info(env!("AGENTDESKTOP_COMMIT_DATE")),
         platform: match env::consts::OS {
             "macos" => "macOS",
             "windows" => "Windows",
@@ -880,6 +895,31 @@ mod connector_tests {
                     .starts_with("Cannot read daemon state:")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod build_info_tests {
+    use super::build_info;
+
+    #[test]
+    fn embeds_well_formed_build_info() {
+        let commit = build_info(env!("AGENTDESKTOP_GIT_COMMIT"));
+        let date = build_info(env!("AGENTDESKTOP_COMMIT_DATE"));
+        let version = build_info(env!("AGENTDESKTOP_BUILD_VERSION"));
+        println!("version={version} commit={commit} commit_date={date}");
+
+        assert!(!version.is_empty());
+        assert!(!version.contains('+'));
+        assert!(commit.is_empty() || commit.len() == 40);
+        assert!(commit.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(date.is_empty() || (date.len() == 10 && date.as_bytes()[4] == b'-'));
+    }
+
+    #[test]
+    fn treats_unknown_as_missing() {
+        assert_eq!(build_info("unknown"), "");
+        assert_eq!(build_info("abc1234"), "abc1234");
     }
 }
 

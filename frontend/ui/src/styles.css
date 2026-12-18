@@ -739,3 +739,250 @@ button.usage-name:focus-visible {
     width: 76px;
   }
 }
+
+/* Version chip at the bottom of a sidebar. On a narrow top bar each app makes
+   .sidebar-version a size container, and the rules at the end of this block apply. */
+.sidebar-version {
+  min-width: 0;
+  flex: none;
+  padding: 12px 9px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.sidebar-version-loading {
+  visibility: hidden;
+}
+
+.sidebar-version-label {
+  flex: none;
+  color: var(--muted);
+}
+
+.version-chip-anchor {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+}
+
+.version-chip {
+  min-width: 0;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--foreground-muted);
+  background: var(--surface);
+  border: 0;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--border);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.version-chip-text {
+  min-width: 0;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-chip:hover {
+  color: var(--chip-hover-text);
+  background: var(--chip-hover);
+}
+
+.version-chip:active {
+  color: var(--ink);
+  background: var(--nav-active);
+}
+
+.version-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Anchored to the chip's left edge; it may extend past the sidebar into the page. */
+.version-tooltip {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 10;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 40px));
+  padding: 5px 8px;
+  display: none;
+  color: var(--canvas);
+  background: var(--ink);
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.version-chip-anchor:hover > .version-tooltip:not([hidden]),
+.version-chip:focus-visible + .version-tooltip:not([hidden]) {
+  display: block;
+}
+
+/* Top bar only: drop the label when space is short, and the chip below 48px. */
+@container (max-width: 140px) {
+  .sidebar-version-label {
+    display: none;
+  }
+}
+
+@container (max-width: 47.98px) {
+  .version-chip-anchor,
+  .sidebar-version-loading .version-chip {
+    display: none;
+  }
+}
+
+.about-version-body {
+  min-height: 52px;
+  padding: 6px 17px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.about-version {
+  scroll-margin: 16px;
+}
+
+.about-version:focus {
+  outline: none;
+}
+
+.about-version:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.about-version-rows {
+  width: 100%;
+  margin: 0;
+}
+
+.about-version-row {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 12px;
+}
+
+.about-version-row dt {
+  color: var(--muted);
+}
+
+/* A fixed button track keeps every value in one column, with or without a Copy button. */
+.about-version-row dd {
+  min-width: 0;
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(0, auto) 7.5rem;
+  align-items: center;
+  column-gap: 10px;
+}
+
+.about-version-value {
+  min-width: 0;
+  justify-self: end;
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.about-version-commit {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-weight: 500;
+}
+
+.about-copy-button {
+  width: 7.5rem;
+  height: 28px;
+  flex: none;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--foreground-secondary);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.about-copy-button.copied {
+  color: var(--success-strong);
+}
+
+.about-copy-button.failed {
+  color: var(--danger-strong);
+}
+
+.about-copy-button:hover {
+  background: var(--card-hover-half);
+}
+
+.about-copy-button:active {
+  background: var(--nav-active);
+}
+
+.about-copy-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.about-version-unknown {
+  margin: 0;
+  padding: 14px 17px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.about-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 430px) {
+  .about-version-row {
+    padding: 6px 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .about-version-row dd {
+    width: 100%;
+    grid-template-columns: minmax(0, 1fr) 7.5rem;
+  }
+
+  .about-version-value {
+    justify-self: start;
+    word-break: break-all;
+  }
+}
