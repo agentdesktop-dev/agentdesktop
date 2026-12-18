@@ -1,5 +1,8 @@
 use std::{env, path::PathBuf};
 
+#[path = "../build-info.rs"]
+mod build_info;
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let ui_dir = manifest_dir.join("../../frontend/controller");
@@ -24,4 +27,5 @@ fn main() {
         !embeds_ui || ui_dir.join("dist/index.html").is_file(),
         "controller UI is not built; run `make frontend` first"
     );
+    build_info::embed();
 }

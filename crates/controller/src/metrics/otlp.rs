@@ -42,7 +42,7 @@ pub(super) fn resource(
 ) -> Resource {
     let mut builder = Resource::builder_empty()
         .with_attribute(KeyValue::new("service.name", "agentdesktop-controller"))
-        .with_attribute(KeyValue::new("service.version", agentdesktop_core::VERSION))
+        .with_attribute(KeyValue::new("service.version", crate::BUILD_VERSION))
         .with_detectors(detectors);
     if let Some(name) = service_name_env.filter(|name| !name.is_empty()) {
         builder = builder.with_attribute(KeyValue::new("service.name", name));
@@ -286,7 +286,7 @@ mod tests {
         );
         assert_eq!(
             attribute(&defaults, "service.version").as_deref(),
-            Some(agentdesktop_core::VERSION)
+            Some(crate::BUILD_VERSION)
         );
 
         // OTEL_RESOURCE_ATTRIBUTES (a detector) replaces the default name...

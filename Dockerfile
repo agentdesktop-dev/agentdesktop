@@ -19,6 +19,8 @@ FROM docker.io/library/rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb
 ARG TARGETARCH
 ARG BUILD_PROFILE=release
 ARG AGENTDESKTOP_VERSION
+ARG AGENTDESKTOP_SOURCE_COMMIT
+ARG AGENTDESKTOP_SOURCE_DATE
 WORKDIR /app
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
@@ -27,6 +29,8 @@ RUN --mount=type=cache,id=agentdesktop-target-${TARGETARCH},target=/app/target \
     --mount=type=cache,id=agentdesktop-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=agentdesktop-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     if [ -n "${AGENTDESKTOP_VERSION}" ]; then export AGENTDESKTOP_VERSION; else unset AGENTDESKTOP_VERSION; fi && \
+    if [ -n "${AGENTDESKTOP_SOURCE_COMMIT}" ]; then export AGENTDESKTOP_SOURCE_COMMIT; else unset AGENTDESKTOP_SOURCE_COMMIT; fi && \
+    if [ -n "${AGENTDESKTOP_SOURCE_DATE}" ]; then export AGENTDESKTOP_SOURCE_DATE; else unset AGENTDESKTOP_SOURCE_DATE; fi && \
     case "${BUILD_PROFILE}" in \
       release) cargo build --locked --release --package agentdesktop-controller ;; \
       debug) cargo build --locked --package agentdesktop-controller ;; \

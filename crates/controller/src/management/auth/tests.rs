@@ -287,10 +287,18 @@ async fn settings_include_controller_version() {
     assert_eq!(response.status(), StatusCode::OK);
     let settings: serde_json::Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(
-        settings["version"],
-        option_env!("AGENTDESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(settings["version"], crate::BUILD_VERSION);
+    assert!(!crate::BUILD_VERSION.contains('+'));
+    // Commit and date are absent when the build had no git and no env value.
+    let commit = settings["commit"].as_str().unwrap_or_default();
+    assert!(commit.is_empty() || commit.len() == 40);
+    assert!(commit.chars().all(|c| c.is_ascii_hexdigit()));
+    let date = settings["commit_date"].as_str().unwrap_or_default();
+    let date_shape = |(i, c): (usize, char)| match i {
+        4 | 7 => c == '-',
+        _ => c.is_ascii_digit(),
+    };
+    assert!(date.is_empty() || (date.len() == 10 && date.char_indices().all(date_shape)));
     assert_eq!(settings["fleet_listen"], "127.0.0.1:8443");
     std::fs::remove_file(path).unwrap();
 }
