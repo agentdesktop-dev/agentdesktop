@@ -92,6 +92,54 @@ export const ShowsTheEnrollmentToken: Story = {
   },
 };
 
+export const ShowsTheEnrollmentTokenClaims: Story = {
+  args: {
+    device: {
+      ...deviceDetail,
+      enrolled_by_issuer: "",
+      enrolled_by_subject: "",
+      enrolled_by_name: null,
+      enrollment_token_issuer: "jamf",
+      enrollment_token_id: "engineering-2026-12",
+      enrollment_token_claims: {
+        iss: "jamf",
+        jti: "engineering-2026-12",
+        team: "Mobile",
+        rings: ["canary", "pilot"],
+      },
+    },
+  },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("Enrollment token claims")).toBeVisible();
+    await expect(canvas.getByText("team")).toBeVisible();
+    await expect(canvas.getByText("Mobile")).toBeVisible();
+    await expect(canvas.getByText('["canary","pilot"]')).toBeVisible();
+  },
+};
+
+export const ShowsNoClaimsForATokenEnrolledBeforeTheyWereKept: Story = {
+  args: {
+    device: {
+      ...deviceDetail,
+      enrollment_token_issuer: "jamf",
+      enrollment_token_id: "batch-2026-11",
+      enrollment_token_claims: null,
+    },
+  },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText(/No claims were stored/)).toBeVisible();
+  },
+};
+
+export const ShowsNoTokenClaimsForAUserEnrolledDevice: Story = {
+  args: { device: deviceDetail },
+  play: async ({ canvas }) => {
+    await expect(
+      canvas.queryByText("Enrollment token claims"),
+    ).not.toBeInTheDocument();
+  },
+};
+
 export const ShowsTheUserSignedInOnATokenEnrolledDevice: Story = {
   args: {
     device: {

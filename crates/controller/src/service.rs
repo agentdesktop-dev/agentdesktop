@@ -172,7 +172,7 @@ impl FleetAgent for FleetAgentService {
                     Err(rejected) => {
                         // An unavailable identity provider rejected nothing; the
                         // agent retries with the same sign-in.
-                        if let Some((verified, reason)) = &rejected.verified
+                        if let Some((verified, reason)) = rejected.verified.as_deref()
                             && !identity_provider_unavailable(&rejected.error)
                         {
                             self.record_enrollment_denied(verified, reason, &info).await;
@@ -1421,6 +1421,7 @@ mod tests {
             credential: EnrollmentCredential::Token(crate::enrollment_token::EnrollmentToken {
                 issuer: "ops".into(),
                 id: "token-7".into(),
+                claims: serde_json::Map::new(),
             }),
         };
         service
@@ -1834,6 +1835,10 @@ mod tests {
         assert_eq!(
             (token.issuer.as_str(), token.id.as_str()),
             ("jamf", "batch-1")
+        );
+        assert_eq!(
+            token.claims["jti"], "batch-1",
+            "the token's claims are stored"
         );
 
         let revoked = service(&["batch-1"]);

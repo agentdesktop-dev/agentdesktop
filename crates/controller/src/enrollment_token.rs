@@ -12,6 +12,11 @@ use serde::Deserialize;
 pub struct EnrollmentToken {
     pub issuer: String,
     pub id: String,
+    /// Every claim of the token, including `iss` and `jti`. Operators can add
+    /// their own claims when they sign a token; the controller stores them
+    /// with the device at enrollment. Empty for devices enrolled before the
+    /// controller kept them.
+    pub claims: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Verifies operator-signed enrollment tokens.
@@ -122,11 +127,15 @@ impl EnrollmentTokens {
         };
         let mut errors = Vec::new();
         let claims = candidates.into_iter().find_map(|key| {
-            decode::<Claims>(token, &key.key, &self.validation(issuer, &key.key))
-                .map_err(|error| errors.push(error))
-                .ok()
+            decode::<serde_json::Map<String, serde_json::Value>>(
+                token,
+                &key.key,
+                &self.validation(issuer, &key.key),
+            )
+            .map_err(|error| errors.push(error))
+            .ok()
         });
-        let Some(claims) = claims.map(|data| data.claims) else {
+        let Some(all_claims) = claims.map(|data| data.claims) else {
             // Prefer the error of a key whose signature matched: it names the
             // claim that failed.
             let error = match errors
@@ -142,6 +151,8 @@ impl EnrollmentTokens {
             );
             return Err(error.context("validate enrollment token"));
         };
+        let claims: Claims = serde_json::from_value(all_claims.clone().into())
+            .context("decode enrollment token claims")?;
         if claims.jti.is_empty() {
             bail!("enrollment token has an empty jti");
         }
@@ -151,6 +162,7 @@ impl EnrollmentTokens {
         Ok(EnrollmentToken {
             issuer: claims.iss,
             id: claims.jti,
+            claims: all_claims,
         })
     }
 
@@ -330,8 +342,34 @@ pub(crate) mod tests {
             EnrollmentToken {
                 issuer: "jamf".to_owned(),
                 id: "batch-1".to_owned(),
+                claims: claims(json!({"iss": "jamf", "aud": "fleet", "jti": "batch-1", "iat": 1})),
             }
         );
+    }
+
+    #[test]
+    fn keeps_the_claims_the_operator_added() {
+        let issuer = Issuer::new();
+        let token = issuer.sign(json!({
+            "iss": "jamf",
+            "aud": "fleet",
+            "jti": "engineering",
+            "iat": 1,
+            "department": "Engineering",
+            "groups": ["platform", "pilot"],
+        }));
+        let token = issuer.tokens(&[]).verify(&token).unwrap();
+        assert_eq!(token.id, "engineering");
+        assert_eq!(token.claims["department"], "Engineering");
+        assert_eq!(token.claims["groups"], json!(["platform", "pilot"]));
+        assert_eq!(token.claims["jti"], "engineering");
+    }
+
+    pub(crate) fn claims(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        match value {
+            serde_json::Value::Object(claims) => claims,
+            _ => panic!("claims must be an object"),
+        }
     }
 
     #[test]
@@ -426,6 +464,7 @@ pub(crate) mod tests {
         let token = |issuer: &str, id: &str| EnrollmentToken {
             issuer: issuer.to_owned(),
             id: id.to_owned(),
+            claims: serde_json::Map::new(),
         };
         let tokens = issuer.tokens(&["revoked"]);
         assert!(tokens.accepts(&token("jamf", "batch-1")));

@@ -77,6 +77,10 @@ pub struct DeviceSummary {
     pub enrollment_token_issuer: Option<String>,
     /// ID (`jti`) of the enrollment token the device enrolled with, if any.
     pub enrollment_token_id: Option<String>,
+    /// Every claim of the enrollment token the device enrolled with, as
+    /// verified at enrollment. `None` for a device enrolled without a token,
+    /// or before the controller kept the claims.
+    pub enrollment_token_claims: Option<serde_json::Map<String, serde_json::Value>>,
     /// Labels the device reported in its last hello (`controller.labels` in
     /// its local configuration file). As trustworthy as that file.
     pub labels: BTreeMap<String, String>,
@@ -102,6 +106,7 @@ struct DeviceRow {
     idp_claims_json: Option<String>,
     enrollment_token_issuer: Option<String>,
     enrollment_token_id: Option<String>,
+    enrollment_token_claims_json: Option<String>,
     labels_json: Option<String>,
     config_revision: Option<i64>,
     config_state: Option<i64>,
@@ -191,6 +196,10 @@ impl From<DeviceRow> for DeviceSummary {
             enrolled_by_name: row.idp_claims_json.as_deref().and_then(readable_name),
             enrollment_token_issuer: row.enrollment_token_issuer,
             enrollment_token_id: row.enrollment_token_id,
+            enrollment_token_claims: row
+                .enrollment_token_claims_json
+                .as_deref()
+                .and_then(|claims| serde_json::from_str(claims).ok()),
             labels: row
                 .labels_json
                 .as_deref()
@@ -642,6 +651,10 @@ impl Database {
             .map(|user| serde_json::to_string(&user.idp_claims))
             .transpose()
             .context("encode verified IdP claims")?;
+        let token_claims = token
+            .map(|token| serde_json::to_string(&token.claims))
+            .transpose()
+            .context("encode verified enrollment token claims")?;
         let receipt = serde_json::to_string(&(
             &response.device_id,
             &response.client_certificate_pem,
@@ -652,8 +665,8 @@ impl Database {
             "INSERT INTO devices
                 (id, hostname, created_at, last_seen_at, enrolled_by_issuer,
                  enrolled_by_subject, idp_claims_json, enrollment_token_issuer,
-                 enrollment_token_id)
-             VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8)
+                 enrollment_token_id, enrollment_token_claims_json)
+             VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&response.device_id)
@@ -664,6 +677,7 @@ impl Database {
         .bind(idp_claims)
         .bind(token.map(|token| token.issuer.as_str()))
         .bind(token.map(|token| token.id.as_str()))
+        .bind(token_claims)
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
@@ -689,16 +703,19 @@ impl Database {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
-        let (issuer, subject, idp_claims_json, token_issuer, token_id): Row = sqlx::query_as(
-            "SELECT enrolled_by_issuer, enrolled_by_subject, idp_claims_json,
-                    enrollment_token_issuer, enrollment_token_id
-             FROM devices WHERE id = $1",
-        )
-        .bind(device_id)
-        .fetch_one(&self.pool)
-        .await
-        .context("load device enrollment principal")?;
+        let (issuer, subject, idp_claims_json, token_issuer, token_id, token_claims_json): Row =
+            sqlx::query_as(
+                "SELECT enrolled_by_issuer, enrolled_by_subject, idp_claims_json,
+                        enrollment_token_issuer, enrollment_token_id,
+                        enrollment_token_claims_json
+                 FROM devices WHERE id = $1",
+            )
+            .bind(device_id)
+            .fetch_one(&self.pool)
+            .await
+            .context("load device enrollment principal")?;
         let user = if issuer.is_empty() || subject.is_empty() {
             None
         } else {
@@ -712,11 +729,23 @@ impl Database {
                 idp_claims,
             })
         };
+        let enrollment_token = match token_issuer.zip(token_id) {
+            Some((issuer, id)) => Some(EnrollmentToken {
+                issuer,
+                id,
+                claims: token_claims_json
+                    .map(|claims| {
+                        serde_json::from_str(&claims)
+                            .context("decode verified enrollment token claims")
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
+            }),
+            None => None,
+        };
         Ok(DevicePrincipal {
             user,
-            enrollment_token: token_issuer
-                .zip(token_id)
-                .map(|(issuer, id)| EnrollmentToken { issuer, id }),
+            enrollment_token,
         })
     }
 
@@ -754,7 +783,7 @@ impl Database {
             "SELECT d.id, d.hostname, d.os, d.architecture, d.agent_version,
                     d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                     d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                    d.enrollment_token_id, d.labels_json, cs.revision AS config_revision,
+                    d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision AS config_revision,
                     cs.state AS config_state, cs.error AS config_error,
                     cs.updated_at AS config_updated_at, COUNT(x.kind) AS discovery_count
              FROM devices d
@@ -763,7 +792,7 @@ impl Database {
              GROUP BY d.id, d.hostname, d.os, d.architecture, d.agent_version,
                       d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                       d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                      d.enrollment_token_id, d.labels_json, cs.revision, cs.state,
+                      d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision, cs.state,
                       cs.error, cs.updated_at
              ORDER BY d.last_seen_at DESC, d.hostname ASC",
         )
@@ -791,7 +820,7 @@ impl Database {
             "SELECT d.id, d.hostname, d.os, d.architecture, d.agent_version,
                     d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                     d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                    d.enrollment_token_id, d.labels_json, cs.revision AS config_revision,
+                    d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision AS config_revision,
                     cs.state AS config_state, cs.error AS config_error,
                     cs.updated_at AS config_updated_at, COUNT(x.kind) AS discovery_count
              FROM devices d
@@ -801,7 +830,7 @@ impl Database {
              GROUP BY d.id, d.hostname, d.os, d.architecture, d.agent_version,
                       d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                       d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                      d.enrollment_token_id, d.labels_json, cs.revision, cs.state,
+                      d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision, cs.state,
                       cs.error, cs.updated_at",
         )
         .bind(device_id)
@@ -1645,6 +1674,11 @@ mod tests {
         };
 
         let (database, path) = test_database("enrollment-token").await;
+        let claims = crate::enrollment_token::tests::claims(serde_json::json!({
+            "iss": "jamf",
+            "jti": "batch-1",
+            "department": "Engineering",
+        }));
         Database::finish_enrollment(
             &mut database.pool().acquire().await.unwrap(),
             &CompletedEnrollment {
@@ -1652,6 +1686,7 @@ mod tests {
                 credential: EnrollmentCredential::Token(EnrollmentToken {
                     issuer: "jamf".to_owned(),
                     id: "batch-1".to_owned(),
+                    claims: claims.clone(),
                 }),
             },
             &agentdesktop_proto::fleet::EnrollResponse {
@@ -1679,6 +1714,7 @@ mod tests {
             .expect("user-enrolled device");
         assert_eq!(user_device.enrollment_token_issuer, None);
         assert_eq!(user_device.enrollment_token_id, None);
+        assert_eq!(user_device.enrollment_token_claims, None);
 
         let detail = database
             .get_device("token-device")
@@ -1693,6 +1729,31 @@ mod tests {
             detail.device.enrollment_token_id.as_deref(),
             Some("batch-1")
         );
+        assert_eq!(
+            detail.device.enrollment_token_claims.as_ref(),
+            Some(&claims)
+        );
+        let json = serde_json::to_value(&detail).expect("serialize");
+        assert_eq!(json["enrollment_token_claims"]["department"], "Engineering");
+
+        let principal = database
+            .device_principal("token-device")
+            .await
+            .expect("load principal");
+        assert_eq!(principal.enrollment_token.expect("token").claims, claims);
+
+        // A device enrolled before the claims were kept has none.
+        sqlx::query(
+            "UPDATE devices SET enrollment_token_claims_json = NULL WHERE id = 'token-device'",
+        )
+        .execute(database.pool())
+        .await
+        .expect("clear the claims");
+        let principal = database
+            .device_principal("token-device")
+            .await
+            .expect("load principal");
+        assert!(principal.enrollment_token.expect("token").claims.is_empty());
 
         drop(database);
         let _ = std::fs::remove_file(path);
