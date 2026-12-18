@@ -1,6 +1,6 @@
-import { SYSTEM_THEME_QUERY } from "@agentdesktop/ui";
+import { parseProductVersion, SYSTEM_THEME_QUERY } from "@agentdesktop/ui";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, spyOn, userEvent, within } from "storybook/test";
 
 import { DesktopStoryFrame } from "../stories/DesktopStoryFrame";
 import {
@@ -32,6 +32,7 @@ const meta = {
     programsLoading: false,
     savingPrograms: false,
     onProgramChoiceChange: fn(),
+    version: parseProductVersion(bootstrap.version),
   },
 } satisfies Meta<typeof SettingsView>;
 
@@ -233,6 +234,76 @@ export const ManagedToolsUnavailable: Story = {
   play: async ({ canvasElement }) => {
     const card = managedTools(canvasElement);
     await expect(card.getByText("Managed tools are unavailable")).toBeVisible();
+  },
+};
+
+function about(canvasElement: HTMLElement) {
+  const heading = within(canvasElement).getByRole("heading", {
+    name: "About",
+  });
+  const card = heading.closest("section");
+  if (!card) throw new Error("About card not found");
+  return within(card);
+}
+
+export const AboutRelease: Story = {
+  args: { version: parseProductVersion("0.8.0") },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    const writeText = spyOn(navigator.clipboard, "writeText").mockResolvedValue(
+      undefined,
+    );
+    await expect(card.getByText("Version Information")).toBeVisible();
+    await expect(card.getByText("v0.8.0")).toBeVisible();
+    await expect(card.queryByRole("link")).toBeNull();
+    await userEvent.click(card.getByRole("button", { name: "Copy version" }));
+    await expect(writeText).toHaveBeenCalledWith("v0.8.0");
+    await expect(card.getByRole("button", { name: "Copied" })).toBeVisible();
+    await expect(card.getByRole("status")).toHaveTextContent("version copied");
+    writeText.mockRestore();
+  },
+};
+
+export const AboutCopyFails: Story = {
+  args: { version: parseProductVersion("0.8.0") },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    const writeText = spyOn(navigator.clipboard, "writeText").mockRejectedValue(
+      new Error("denied"),
+    );
+    const execCommand = spyOn(document, "execCommand").mockReturnValue(false);
+    await userEvent.click(card.getByRole("button", { name: "Copy version" }));
+    await expect(
+      card.getByRole("button", { name: "Copy failed" }),
+    ).toBeVisible();
+    await expect(card.getByRole("status")).toHaveTextContent("Copy failed");
+    writeText.mockRestore();
+    execCommand.mockRestore();
+  },
+};
+
+export const AboutNightly: Story = {
+  args: { version: parseProductVersion("0.0.0-alpha.3f9c2ab") },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    await expect(card.getByText("v0.0.0-alpha.3f9c2ab")).toBeVisible();
+  },
+};
+
+export const AboutUnknown: Story = {
+  args: { version: parseProductVersion(undefined) },
+  play: async ({ canvasElement }) => {
+    const card = about(canvasElement);
+    await expect(card.getByText("Version unknown.")).toBeVisible();
+    await expect(card.queryByRole("button")).toBeNull();
+  },
+};
+
+export const AboutDarkReflow: Story = {
+  args: { version: parseProductVersion("0.8.0-12-g3f9c2ab0e1d2c3b4a5f6") },
+  globals: {
+    colorMode: "dark",
+    viewport: { value: "reflow", isRotated: false },
   },
 };
 

@@ -1,4 +1,4 @@
-import { useTheme } from "@agentdesktop/ui";
+import { type ProductVersion, useTheme } from "@agentdesktop/ui";
 import agentdesktopLogo from "@brand/logo.svg";
 import agentdesktopLogoLight from "@brand/logo-light.svg";
 import agentdesktopMark from "@brand/mark.svg";
@@ -13,6 +13,7 @@ import {
 import type { ReactNode } from "react";
 
 import type { Notice, View } from "../useDesktopModel";
+import { FooterVersion } from "./FooterVersion";
 
 export interface DesktopShellProps {
   children: ReactNode;
@@ -25,6 +26,8 @@ export interface DesktopShellProps {
   refreshError: string | null;
   /** Whether this device has controller usage to show. */
   showUsage?: boolean;
+  /** The app version; `null` while it loads. */
+  version?: ProductVersion | null;
   view: View;
 }
 
@@ -38,6 +41,7 @@ export function DesktopShell({
   pageTitle,
   refreshError,
   showUsage = false,
+  version = null,
   view,
 }: DesktopShellProps) {
   const { theme } = useTheme();
@@ -142,6 +146,12 @@ export function DesktopShell({
           ) : null}
           {children}
         </main>
+        <footer className="desktop-footer">
+          <FooterVersion
+            version={version}
+            onOpen={() => onNavigate("settings")}
+          />
+        </footer>
       </section>
     </div>
   );

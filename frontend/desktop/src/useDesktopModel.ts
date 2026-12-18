@@ -455,6 +455,7 @@ export function useDesktopModel() {
     copyDiagnostics,
     discovery,
     enroll,
+    hasLoadedBootstrap,
     hasLoadedStatus,
     isChangingPrograms,
     isLoggingOut,

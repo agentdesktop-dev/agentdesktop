@@ -13,6 +13,7 @@
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build",
     "test-storybook": "vitest run --project=storybook",
+    "test": "vitest run --project=unit",
     "start": "node scripts/tauri.mjs dev",
     "tauri": "node scripts/tauri.mjs",
     "test:package-macos": "node --test scripts/package-macos.test.mjs",

@@ -1,4 +1,4 @@
-import { ThemeProvider } from "@agentdesktop/ui";
+import { parseProductVersion, ThemeProvider } from "@agentdesktop/ui";
 
 import { DesktopShell } from "./components/DesktopShell";
 import { PageBoundary } from "./components/PageBoundary";
@@ -16,6 +16,13 @@ export function Desktop() {
   const showingUsage =
     model.view === "usage" && model.showUsage && !model.needsEnrollment;
   const deviceUsage = useDeviceUsage(showingUsage);
+  // The app's own version, or the daemon's when the app could not report one.
+  const rawVersion =
+    model.bootstrap?.version || model.connector?.runtime?.daemon.version;
+  const version =
+    rawVersion || model.hasLoadedBootstrap
+      ? parseProductVersion(rawVersion)
+      : null;
 
   return (
     <ThemeProvider
@@ -34,6 +41,7 @@ export function Desktop() {
         pageTitle={model.pageTitle}
         refreshError={model.refreshError}
         showUsage={model.showUsage}
+        version={version}
         view={model.view}
       >
         <PageBoundary
@@ -48,6 +56,7 @@ export function Desktop() {
               programsLoading={!model.hasLoadedStatus}
               savingPrograms={model.isChangingPrograms}
               onProgramChoiceChange={model.setProgramChoice}
+              version={version}
             />
           ) : !model.hasLoadedStatus ? (
             <StatusLoading view={model.view} />

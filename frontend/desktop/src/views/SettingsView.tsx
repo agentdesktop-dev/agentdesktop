@@ -2,10 +2,13 @@ import {
   AppearancePreference,
   CardHeader,
   friendlyTool,
+  type ProductVersion,
   ToolIcon,
 } from "@agentdesktop/ui";
 import { AlertCircle, Box, LoaderCircle } from "lucide-react";
 import { type ReactNode, useId } from "react";
+
+import { AboutVersion } from "../components/AboutVersion";
 
 import type {
   ManagedProgram,
@@ -292,6 +295,7 @@ export function SettingsView({
   programsLoading,
   savingPrograms,
   onProgramChoiceChange,
+  version = null,
 }: {
   settings: Settings;
   disabled: boolean;
@@ -300,6 +304,8 @@ export function SettingsView({
   programsLoading: boolean;
   savingPrograms: boolean;
   onProgramChoiceChange: (choice: ProgramChoice) => void;
+  /** The app version; `null` while it loads. */
+  version?: ProductVersion | null;
 }) {
   const startupId = useId();
   return (
@@ -346,6 +352,7 @@ export function SettingsView({
         saving={savingPrograms}
         onChoiceChange={onProgramChoiceChange}
       />
+      <AboutVersion version={version} />
     </div>
   );
 }

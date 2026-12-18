@@ -1,7 +1,9 @@
+import { parseProductVersion } from "@agentdesktop/ui";
 import type { ReactNode } from "react";
 
 import { DesktopShell } from "../components/DesktopShell";
 import type { View } from "../useDesktopModel";
+import { bootstrap } from "./fixtures";
 
 export function DesktopStoryFrame({
   children,
@@ -26,6 +28,7 @@ export function DesktopStoryFrame({
       pageTitle={pageTitle}
       refreshError={null}
       showUsage={showUsage}
+      version={parseProductVersion(bootstrap.version)}
       view={view}
     >
       {children}
