@@ -1,5 +1,6 @@
-import type { ProductVersion } from "@agentdesktop/ui";
 import { useId, useLayoutEffect, useRef, useState } from "react";
+
+import type { ProductVersion } from "./product-version";
 
 /**
  * The version chip at the bottom of the sidebar. `null` holds the space while

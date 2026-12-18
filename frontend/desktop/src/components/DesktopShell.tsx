@@ -1,4 +1,8 @@
-import { type ProductVersion, useTheme } from "@agentdesktop/ui";
+import {
+  type ProductVersion,
+  SidebarVersion,
+  useTheme,
+} from "@agentdesktop/ui";
 import agentdesktopLogo from "@brand/logo.svg";
 import agentdesktopLogoLight from "@brand/logo-light.svg";
 import agentdesktopMark from "@brand/mark.svg";
@@ -13,7 +17,6 @@ import {
 import type { ReactNode } from "react";
 
 import type { Notice, View } from "../useDesktopModel";
-import { SidebarVersion } from "./SidebarVersion";
 
 export interface DesktopShellProps {
   children: ReactNode;

@@ -1,4 +1,5 @@
 import {
+  AboutVersion,
   AppearancePreference,
   CardHeader,
   friendlyTool,
@@ -7,8 +8,6 @@ import {
 } from "@agentdesktop/ui";
 import { AlertCircle, Box, LoaderCircle } from "lucide-react";
 import { type ReactNode, useId } from "react";
-
-import { AboutVersion } from "../components/AboutVersion";
 
 import type {
   ManagedProgram,

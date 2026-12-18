@@ -1,6 +1,9 @@
-import { CardHeader, copyText, type ProductVersion } from "@agentdesktop/ui";
 import { Check, Copy, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+
+import { copyText } from "./copy-text";
+import { CardHeader } from "./primitives";
+import type { ProductVersion } from "./product-version";
 
 type CopyState = "idle" | "copied" | "failed";
 
@@ -72,14 +75,16 @@ export function AboutVersion({
   scrollRequest?: number;
 }) {
   const sectionRef = useRef<HTMLElement>(null);
-  const known = version !== null && version.kind !== "unknown";
+  const loaded = version !== null;
+  const known = loaded && version.kind !== "unknown";
 
+  // Waits until loaded, since content above may still change height.
   useLayoutEffect(() => {
     const section = sectionRef.current;
-    if (!scrollRequest || !section) return;
+    if (!scrollRequest || !section || !loaded) return;
     section.scrollIntoView({ block: "nearest", behavior: "instant" });
     section.focus({ preventScroll: true });
-  }, [scrollRequest]);
+  }, [scrollRequest, loaded]);
 
   return (
     <section
