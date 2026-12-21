@@ -75,12 +75,8 @@ impl Provider for ClaudeCode {
     }
 
     async fn discover(&self) -> Discovery {
-        Discovery {
-            agents: discovery::discover(&self.settings_path)
-                .into_iter()
-                .collect(),
-            model_runtimes: Vec::new(),
-        }
+        let settings_path = self.settings_path.clone();
+        super::discover_agent_blocking(move || discovery::discover(&settings_path)).await
     }
 
     fn plan(&self, ctx: &ReconcileContext, config: &DaemonConfig) -> anyhow::Result<ReconcilePlan> {
