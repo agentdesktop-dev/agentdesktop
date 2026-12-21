@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use agentdesktop_core::{
     config::DaemonConfig,
-    model::{DaemonScope, Discovery},
+    model::{Agent, DaemonScope, Discovery},
 };
 
 use crate::reconcile::ReconcilePlan;
@@ -43,6 +43,28 @@ pub trait Provider: Send + Sync {
         _config: &DaemonConfig,
     ) -> anyhow::Result<ReconcilePlan> {
         Ok(ReconcilePlan::default())
+    }
+}
+
+/// Runs a program's synchronous discovery scan on the blocking thread pool.
+///
+/// The scan reads files from every user's home, which can be slow (network
+/// homes) or stall outright (a stuck NFS mount), so it must not hold one of
+/// the runtime's workers, which also serve the local API and the controller
+/// stream. The whole scan is one blocking task rather than one per file.
+async fn discover_agent_blocking(
+    scan: impl FnOnce() -> Option<Agent> + Send + 'static,
+) -> Discovery {
+    let agents = match tokio::task::spawn_blocking(scan).await {
+        Ok(agent) => agent.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(%error, "program discovery failed");
+            Vec::new()
+        }
+    };
+    Discovery {
+        agents,
+        model_runtimes: Vec::new(),
     }
 }
 

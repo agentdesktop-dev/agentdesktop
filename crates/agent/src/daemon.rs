@@ -37,8 +37,8 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 #[cfg(windows)]
 use crate::windows_security::SecurityDescriptor;
 use crate::{
-    api, enrollment::EnrollmentState, gateway_oidc, inventory_watch::InventoryWatch, llm_proxy,
-    reconcile, remote, secure_fs, session::SignIn,
+    api, enrollment::EnrollmentState, gateway_oidc, inventory::InventoryHistory,
+    inventory_watch::InventoryWatch, llm_proxy, reconcile, remote, secure_fs, session::SignIn,
 };
 
 #[cfg(unix)]
@@ -633,11 +633,16 @@ where
             reapply_statuses,
         ));
     }
-    let discovery = reconciler.discover().await;
+    // An incomplete startup scan is still published, so a stuck read leaves
+    // the device with a partial inventory rather than a daemon that never
+    // starts; the refresh fills in the rest once that program's scan returns.
+    let mut inventory_history = InventoryHistory::default();
+    let discovery = inventory_history.update(reconciler.discover().await);
     log_discovery(&discovery);
     let (inventory_sender, inventory) = watch::channel(Arc::new(discovery));
     tokio::spawn(refresh_inventory(
         inventory_sender,
+        inventory_history,
         config.inventory_interval,
         reconciler.clone(),
     ));
@@ -952,9 +957,12 @@ fn log_discovery(discovery: &agentdesktop_core::model::Discovery) {
 /// removed, or reconfigured after the daemon started.
 ///
 /// The snapshot is published only when it differs from the previous one, so
-/// idle devices neither log nor wake the controller stream.
+/// idle devices neither log nor wake the controller stream. A program whose
+/// scan does not finish keeps its entries from its last finished scan (see
+/// [`InventoryHistory`]); the others are updated.
 async fn refresh_inventory(
     sender: watch::Sender<Arc<agentdesktop_core::model::Discovery>>,
+    history: InventoryHistory,
     interval: Duration,
     reconciler: reconcile::Reconciler,
 ) {
@@ -971,18 +979,22 @@ async fn refresh_inventory(
             (None, mpsc::channel(1).1)
         }
     };
-    refresh_inventory_with(sender, interval, changes, watch, || reconciler.discover()).await;
+    refresh_inventory_with(sender, history, interval, changes, watch, || async {
+        reconciler.discover().await
+    })
+    .await;
 }
 
 async fn refresh_inventory_with<F, Fut>(
     sender: watch::Sender<Arc<agentdesktop_core::model::Discovery>>,
+    mut history: InventoryHistory,
     interval: Duration,
     mut changes: mpsc::Receiver<()>,
     mut watch: Option<InventoryWatch>,
     mut discover: F,
 ) where
     F: FnMut() -> Fut,
-    Fut: Future<Output = agentdesktop_core::model::Discovery>,
+    Fut: Future<Output = reconcile::DiscoveryScan>,
 {
     // Configuration rejects a zero interval, but `interval_at` panics on one,
     // so refuse it here too rather than leaving a landmine for another caller.
@@ -1005,7 +1017,7 @@ async fn refresh_inventory_with<F, Fut>(
         if sender.is_closed() {
             return;
         }
-        let discovery = discover().await;
+        let discovery = history.update(discover().await);
         if **sender.borrow() == discovery {
             continue;
         }
@@ -1457,7 +1469,7 @@ mod tests {
         time::Duration,
     };
 
-    use super::{DaemonArgs, bind_llm_proxy};
+    use super::{DaemonArgs, InventoryHistory, bind_llm_proxy};
     use agentdesktop_core::DEFAULT_SOCKET_PATH;
     use agentdesktop_core::config::{self, parse_daemon};
     use agentdesktop_core::model::{Agent, Discovery, LlmProxyInfo};
@@ -1524,13 +1536,38 @@ mod tests {
         }
     }
 
+    /// A scan in which each of `kinds` finished and found itself.
+    fn finished(kinds: &[&'static str]) -> crate::reconcile::DiscoveryScan {
+        crate::inventory::tests::scan(kinds.iter().map(|kind| (*kind, Ok(discovery(&[kind])))))
+    }
+
+    /// The history behind a published inventory of `kinds`.
+    fn history(kinds: &[&'static str]) -> InventoryHistory {
+        let mut history = InventoryHistory::default();
+        history.update(finished(kinds));
+        history
+    }
+
+    fn kinds(discovery: &Discovery) -> Vec<&str> {
+        discovery
+            .agents
+            .iter()
+            .map(|agent| agent.kind.as_str())
+            .collect()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refuses_to_schedule_a_zero_interval() {
         let (sender, receiver) = watch::channel(Arc::new(discovery(&["codex"])));
         let (_changes_sender, changes) = mpsc::channel(1);
-        super::refresh_inventory_with(sender, Duration::ZERO, changes, None, || async {
-            panic!("a zero interval must not schedule a scan")
-        })
+        super::refresh_inventory_with(
+            sender,
+            history(&["codex"]),
+            Duration::ZERO,
+            changes,
+            None,
+            || async { panic!("a zero interval must not schedule a scan") },
+        )
         .await;
         assert_eq!(receiver.borrow().agents.len(), 1);
     }
@@ -1544,6 +1581,7 @@ mod tests {
             let scans = Arc::clone(&scans);
             super::refresh_inventory_with(
                 sender,
+                history(&["codex"]),
                 Duration::from_secs(60),
                 changes,
                 None,
@@ -1553,9 +1591,9 @@ mod tests {
                     // reports a newly installed tool.
                     async move {
                         if scan == 0 {
-                            discovery(&["codex"])
+                            finished(&["codex"])
                         } else {
-                            discovery(&["codex", "cursor"])
+                            finished(&["codex", "cursor"])
                         }
                     }
                 },
@@ -1588,10 +1626,11 @@ mod tests {
         let (changes_sender, changes) = mpsc::channel(1);
         let refresher = tokio::spawn(super::refresh_inventory_with(
             sender,
+            history(&["codex"]),
             Duration::from_secs(3600),
             changes,
             None,
-            || async { discovery(&["codex", "cursor"]) },
+            || async { finished(&["codex", "cursor"]) },
         ));
 
         changes_sender.try_send(()).expect("refresher is listening");
@@ -1605,15 +1644,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_program_that_did_not_finish_keeps_only_its_own_entries() {
+        let (sender, mut receiver) = watch::channel(Arc::new(discovery(&["codex", "cursor"])));
+        let scans = Arc::new(AtomicUsize::new(0));
+        let (_changes_sender, changes) = mpsc::channel(1);
+        let refresher = tokio::spawn({
+            let scans = Arc::clone(&scans);
+            super::refresh_inventory_with(
+                sender,
+                history(&["codex", "cursor"]),
+                Duration::from_secs(60),
+                changes,
+                None,
+                move || {
+                    scans.fetch_add(1, Ordering::SeqCst);
+                    // Codex was uninstalled; Cursor's scan keeps timing out.
+                    async {
+                        crate::inventory::tests::scan([
+                            ("codex", Ok(discovery(&[]))),
+                            (
+                                "cursor",
+                                Err(crate::reconcile::ScanFailure::TimedOut(
+                                    Duration::from_secs(60),
+                                )),
+                            ),
+                        ])
+                    }
+                },
+            )
+        });
+
+        // Codex's removal is published although Cursor's scan did not finish,
+        // and Cursor keeps the entries of its last finished scan.
+        receiver.changed().await.unwrap();
+        assert_eq!(kinds(&receiver.borrow_and_update()), ["cursor"]);
+
+        // Repeating that state does not republish it.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(600), receiver.changed())
+                .await
+                .is_err()
+        );
+        assert!(scans.load(Ordering::SeqCst) >= 2);
+        refresher.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stops_refreshing_once_every_reader_is_gone() {
         let (sender, receiver) = watch::channel(Arc::new(discovery(&["codex"])));
         let (_changes_sender, changes) = mpsc::channel(1);
         let refresher = tokio::spawn(super::refresh_inventory_with(
             sender,
+            history(&["codex"]),
             Duration::from_secs(60),
             changes,
             None,
-            || async { discovery(&["codex", "cursor"]) },
+            || async { finished(&["codex", "cursor"]) },
         ));
         drop(receiver);
 
