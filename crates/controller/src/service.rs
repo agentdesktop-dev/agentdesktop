@@ -674,6 +674,7 @@ impl ConnectSession {
             &self.database,
             &self.fleet_metrics,
             self.telemetry.as_ref(),
+            || self.stream.admit_telemetry(),
             &self.device_id,
             message,
         )
@@ -1287,6 +1288,7 @@ async fn handle_agent_message(
     database: &Database,
     fleet_metrics: &FleetMetrics,
     telemetry: Option<&TelemetryConfig>,
+    admit_telemetry: impl FnOnce() -> bool,
     device_id: &str,
     message: AgentMessage,
 ) -> anyhow::Result<()> {
@@ -1351,6 +1353,11 @@ async fn handle_agent_message(
                     device_id,
                     "dropped telemetry event the configuration does not collect"
                 );
+                return Ok(());
+            }
+            // Counted after the filter, so only events that would be stored
+            // spend the device's telemetry budget.
+            if !admit_telemetry() {
                 return Ok(());
             }
             let event_type = database.insert_telemetry(device_id, &event).await?;
@@ -2712,6 +2719,7 @@ mod tests {
             &database,
             &FleetMetrics::disabled(),
             None,
+            || true,
             "device",
             message,
         )
