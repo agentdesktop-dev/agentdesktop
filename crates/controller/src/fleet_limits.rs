@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use agentdesktop_core::config::ControllerFleetLimitsConfig;
+use agentdesktop_core::config::{ControllerFleetLimitsConfig, ControllerTelemetryRateLimit};
 use agentdesktop_proto::fleet::{
     AgentMessage,
     fleet_agent_server::{FleetAgent, FleetAgentServer, SERVICE_NAME},
@@ -108,6 +108,11 @@ pub struct FleetLimits {
     /// Each open checks the access token with the identity provider.
     pub stream_open_burst: u32,
     pub stream_open_refill: Duration,
+    /// Telemetry events stored from one device, set by the controller
+    /// configuration (`telemetry.deviceRateLimit`, see
+    /// `FleetLimits::with_telemetry_rate_limit`). `None`, the default, stores
+    /// every event.
+    pub device_telemetry: Option<ControllerTelemetryRateLimit>,
 }
 
 /// Default limits. The controller configuration replaces `configured` (see
@@ -127,6 +132,7 @@ const FLEET_LIMITS: FleetLimits = FleetLimits {
     enrollment_completion_wait: Duration::from_secs(10),
     stream_open_burst: 20,
     stream_open_refill: Duration::from_secs(60),
+    device_telemetry: None,
 };
 
 impl FleetLimits {
@@ -144,6 +150,17 @@ impl FleetLimits {
             configured: *config,
             ..FLEET_LIMITS
         })
+    }
+
+    /// Limits the telemetry events stored from each device to `limit`; `None`
+    /// stores every event.
+    #[must_use]
+    pub fn with_telemetry_rate_limit(
+        mut self,
+        limit: Option<ControllerTelemetryRateLimit>,
+    ) -> Self {
+        self.device_telemetry = limit;
+        self
     }
 
     /// Binds the fleet listener on `address`, over TLS when `tls` is given,
@@ -685,8 +702,9 @@ impl EnrollmentLimiter {
 /// `Connect` state by device. A device has at most one open stream: opening a
 /// new stream tells the device's previous one to close, so a device that
 /// reconnects (after sleep, for example) is never blocked by a stream the
-/// controller has not yet noticed is dead. The device's message budget and its
-/// budget for opening streams live here too, so reconnecting does not reset them.
+/// controller has not yet noticed is dead. The device's message budget, its
+/// telemetry budget and its budget for opening streams live here too, so
+/// reconnecting does not reset them.
 #[derive(Clone)]
 pub(crate) struct DeviceStreams {
     devices: Arc<Mutex<HashMap<String, DeviceState>>>,
@@ -701,6 +719,9 @@ struct DeviceState {
     /// Shared with the device's open stream, which spends it per message
     /// without taking the registry lock.
     messages: Arc<Mutex<Bucket>>,
+    /// Shared with the device's open stream like `messages`; `None` when
+    /// telemetry is not limited.
+    telemetry: Option<Arc<Mutex<Bucket>>>,
     opens: Bucket,
 }
 
@@ -714,6 +735,9 @@ impl DeviceState {
                 configured.device_message_refill,
                 now,
             ))),
+            telemetry: limits
+                .device_telemetry
+                .map(|limit| Arc::new(Mutex::new(Bucket::full(limit.burst, limit.refill, now)))),
             opens: Bucket::full(limits.stream_open_burst, limits.stream_open_refill, now),
         }
     }
@@ -792,10 +816,11 @@ impl StreamPermit {
         let busy = SessionBusy::release_for(&request);
         let generation = self.streams.next.fetch_add(1, Ordering::Relaxed);
         let (replace, superseded) = oneshot::channel();
-        let (previous, messages) = self.streams.with_device(&self.device_id, |device| {
+        let (previous, messages, telemetry) = self.streams.with_device(&self.device_id, |device| {
             (
                 device.current.replace((generation, replace)),
                 device.messages.clone(),
+                device.telemetry.clone(),
             )
         });
         if let Some((_, previous)) = previous {
@@ -809,6 +834,7 @@ impl StreamPermit {
                 device_id: self.device_id,
                 generation,
                 messages,
+                telemetry,
             },
             _busy: busy,
         }
@@ -916,6 +942,12 @@ impl<S> DeviceStream<S> {
     pub(crate) fn metrics(&self) -> &ListenerMetrics {
         &self.registration.streams.metrics
     }
+
+    /// Spends one telemetry event from the device's telemetry budget. Returns
+    /// whether to store the event: always when telemetry is not limited.
+    pub(crate) fn admit_telemetry(&self) -> bool {
+        self.registration.admit_telemetry(Instant::now())
+    }
 }
 
 /// A stream's place as its device's registered stream, with the device's
@@ -925,6 +957,7 @@ struct Registration {
     device_id: String,
     generation: u64,
     messages: Arc<Mutex<Bucket>>,
+    telemetry: Option<Arc<Mutex<Bucket>>>,
 }
 
 impl Registration {
@@ -938,6 +971,32 @@ impl Registration {
     /// allows the next one: `None` when it allows it now.
     fn spend_message(&self, now: Instant) -> Option<Instant> {
         self.bucket().spend(now)
+    }
+
+    /// Spends one telemetry event from the device's telemetry budget, or
+    /// counts and warns about a dropped one.
+    fn admit_telemetry(&self, now: Instant) -> bool {
+        let Some(telemetry) = &self.telemetry else {
+            return true;
+        };
+        if telemetry
+            .lock()
+            .expect("device telemetry budget lock poisoned")
+            .take(now)
+        {
+            return true;
+        }
+        self.streams
+            .metrics
+            .hit(Limit::DeviceTelemetryRate, Outcome::Dropped);
+        if let Some(dropped) = DEVICE_TELEMETRY.event(now) {
+            tracing::warn!(
+                latest_device_id = %self.device_id,
+                dropped_since_last_warning = dropped,
+                "dropped telemetry events from devices over telemetry.deviceRateLimit"
+            );
+        }
+        false
     }
 
     /// Counts a message that was read only once the device's budget refilled.
@@ -1022,6 +1081,7 @@ static ENROLLMENT_RATE: ThrottledWarning = ThrottledWarning::new();
 static ENROLLMENT_IN_FLIGHT: ThrottledWarning = ThrottledWarning::new();
 static STREAM_OPENS: ThrottledWarning = ThrottledWarning::new();
 static DEVICE_MESSAGES: ThrottledWarning = ThrottledWarning::new();
+static DEVICE_TELEMETRY: ThrottledWarning = ThrottledWarning::new();
 
 #[cfg(test)]
 mod tests;

@@ -2086,6 +2086,83 @@ mod device_streams {
         );
     }
 
+    /// Limits that store `burst` telemetry events per device, refilled at one
+    /// per `refill`.
+    fn telemetry_budget(burst: u32, refill: Duration) -> FleetLimits {
+        FLEET_LIMITS.with_telemetry_rate_limit(Some(
+            agentdesktop_core::config::ControllerTelemetryRateLimit { burst, refill },
+        ))
+    }
+
+    #[test]
+    fn telemetry_is_not_limited_by_default() {
+        let telemetry = Telemetry::new().unwrap();
+        let streams = DeviceStreams::new(&FLEET_LIMITS, &telemetry.limits());
+        let stream = open_silent(&streams, "device-a");
+        let now = Instant::now();
+
+        assert!((0..10_000).all(|_| stream.registration.admit_telemetry(now)));
+        assert_eq!(
+            telemetry.hits("fleet", Limit::DeviceTelemetryRate, Outcome::Dropped),
+            0
+        );
+    }
+
+    #[test]
+    fn telemetry_past_the_burst_is_dropped_until_the_budget_refills() {
+        let telemetry = Telemetry::new().unwrap();
+        let streams = DeviceStreams::new(
+            &telemetry_budget(2, Duration::from_secs(1)),
+            &telemetry.limits(),
+        );
+        let stream = open_silent(&streams, "device-a");
+        let other = open_silent(&streams, "device-b");
+        let budget = &stream.registration;
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+
+        assert!(budget.admit_telemetry(start));
+        assert!(budget.admit_telemetry(start));
+        assert!(!budget.admit_telemetry(start), "the burst is spent");
+        assert!(!budget.admit_telemetry(start + second / 2));
+        assert!(
+            other.registration.admit_telemetry(start),
+            "other devices have their own budget"
+        );
+
+        assert!(budget.admit_telemetry(start + second), "one event refilled");
+        assert!(!budget.admit_telemetry(start + second));
+        assert!(budget.admit_telemetry(start + 10 * second));
+        assert!(
+            budget.admit_telemetry(start + 10 * second),
+            "the budget refills up to the burst"
+        );
+        assert!(!budget.admit_telemetry(start + 10 * second));
+        assert_eq!(
+            telemetry.hits("fleet", Limit::DeviceTelemetryRate, Outcome::Dropped),
+            4
+        );
+    }
+
+    #[test]
+    fn reconnecting_does_not_reset_the_telemetry_budget() {
+        let streams = DeviceStreams::new(
+            &telemetry_budget(1, Duration::from_secs(3600)),
+            &LimitMetrics::disabled(),
+        );
+        let now = Instant::now();
+        let first = open_silent(&streams, "device-a");
+        assert!(first.registration.admit_telemetry(now));
+        drop(first);
+
+        let second = open_silent(&streams, "device-a");
+
+        assert!(
+            !second.registration.admit_telemetry(now),
+            "a new stream got a fresh telemetry budget"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn messages_past_the_burst_are_read_at_the_refill_rate() {
         let telemetry = Telemetry::new().unwrap();

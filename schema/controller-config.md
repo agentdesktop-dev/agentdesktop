@@ -66,6 +66,10 @@
 |`oidc.clientId`|string|Public OpenID Connect client identifier.|
 |`oidc.issuer`|string|Exact OpenID Connect issuer URL.|
 |`oidc.redirectUri`|string|Redirect URI registered for the native enrollment client.|
+|`telemetry`|object|How the controller stores the telemetry events devices send (`telemetry.events` in the daemon configuration).<br><br>With every setting here unset (the default), an enrolled device can store events as fast as its `Connect` stream allows (`fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`), and they are kept forever, so a device can grow the telemetry table without bound.|
+|`telemetry.deviceRateLimit`|object|Telemetry events the controller stores from one device: up to `burst` at once, then one more every `refill`. Events over the limit are dropped, and a warning says how many. Not limited when unset (the default).<br><br>Only events the controller would otherwise store count: those the configuration it sent the device collects. A device's budget survives reconnects, but each controller replica keeps its own: with several replicas, a device that reconnects to another one can store up to that many times the limit.|
+|`telemetry.deviceRateLimit.burst`|integer|Telemetry events one device may send in a burst, after which it may send one more every `refill`.|
+|`telemetry.deviceRateLimit.refill`|string|Time for a device to get back one telemetry event, such as `1s`.|
 |`tls`|string|TLS identities used by the device-facing fleet API.<br><br>A string selects a directory containing `controller.pem`,<br>`controller-key.pem`, `device-ca.pem`, and `device-ca-key.pem`.|
 |`tls.certificate`|string|Path to the PEM-encoded TLS certificate chain.<br><br>Relative paths are resolved from the controller configuration directory.|
 |`tls.clientCaCertificate`|string|PEM CA roots used to verify issued device client certificates.|

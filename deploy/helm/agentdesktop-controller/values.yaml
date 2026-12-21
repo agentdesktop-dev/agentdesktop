@@ -33,6 +33,11 @@ gatewayJwt: {}
 # to forward to a SIEM) or none; see schema/controller-config.md.
 audit: {}
 
+# How the controller stores device telemetry, such as
+# telemetry.deviceRateLimit (burst and refill). Off by default; see
+# schema/controller-config.md.
+telemetry: {}
+
 # Each listener's limits, such as maxConnections or connectionsPerAddress, are
 # passed to the controller configuration. Unset fields keep the controller
 # defaults; see schema/controller-config.md.

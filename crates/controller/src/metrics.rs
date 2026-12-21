@@ -324,6 +324,8 @@ pub(crate) enum Limit {
     StreamOpenRate,
     /// `fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`.
     DeviceMessageRate,
+    /// `telemetry.deviceRateLimit`.
+    DeviceTelemetryRate,
     /// `fleetListener.limits.maxMessageBytes`, for a message from a device.
     MaxMessageBytes,
     /// The message limit for callers without a device certificate.
@@ -336,7 +338,7 @@ pub(crate) enum Limit {
 }
 
 impl Limit {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::MaxConnections,
         Self::ConnectionsPerAddress,
         Self::FirstRequest,
@@ -345,6 +347,7 @@ impl Limit {
         Self::EnrollmentInFlight,
         Self::StreamOpenRate,
         Self::DeviceMessageRate,
+        Self::DeviceTelemetryRate,
         Self::MaxMessageBytes,
         Self::UnauthenticatedMessageBytes,
         Self::RequestTimeout,
@@ -377,6 +380,7 @@ impl Limit {
             | Self::MaxMessageBytes
             | Self::UnauthenticatedMessageBytes => &[Outcome::Rejected],
             Self::DeviceMessageRate => &[Outcome::Throttled],
+            Self::DeviceTelemetryRate => &[Outcome::Dropped],
             Self::ConnectResponseBuffer => &[Outcome::Closed],
         }
     }
@@ -391,6 +395,7 @@ impl Limit {
             Self::EnrollmentInFlight => "enrollment_in_flight",
             Self::StreamOpenRate => "stream_open_rate",
             Self::DeviceMessageRate => "device_message_rate",
+            Self::DeviceTelemetryRate => "device_telemetry_rate",
             Self::MaxMessageBytes => "max_message_bytes",
             Self::UnauthenticatedMessageBytes => "unauthenticated_message_bytes",
             Self::RequestTimeout => "request_timeout",
@@ -412,6 +417,8 @@ pub(crate) enum Outcome {
     Throttled,
     /// An open stream was closed.
     Closed,
+    /// A device's message was read and dropped without being stored.
+    Dropped,
 }
 
 impl Outcome {
@@ -422,6 +429,7 @@ impl Outcome {
             Self::TimedOut => "timed_out",
             Self::Throttled => "throttled",
             Self::Closed => "closed",
+            Self::Dropped => "dropped",
         }
     }
 }
@@ -480,7 +488,7 @@ mod tests {
         // The connection limits on every listener, and the fleet API's own on
         // the fleet listener.
         assert_eq!(hits("admin"), vec!["0"; 6], "{body}");
-        assert_eq!(hits(FLEET_LISTENER), vec!["0"; 14], "{body}");
+        assert_eq!(hits(FLEET_LISTENER), vec!["0"; 15], "{body}");
         for listener in ["admin", FLEET_LISTENER] {
             assert_eq!(
                 telemetry.sample("agentdesktop_connections", &[(LISTENER, listener)]),
