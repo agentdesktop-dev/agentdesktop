@@ -32,7 +32,7 @@ impl Enrollment {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Identity {
     pub device_id: String,
     pub client_certificate_pem: String,
@@ -42,6 +42,24 @@ pub struct Identity {
     /// SHA-256 (base64url) of the enrollment token the device enrolled with,
     /// so a changed token file can be detected. `None` for a user sign-in.
     pub enrollment_token_sha256: Option<String>,
+}
+
+/// Redacts the device private key, so a `{:?}` in a log or error cannot leak it.
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Identity")
+            .field("device_id", &self.device_id)
+            .field("client_certificate_pem", &self.client_certificate_pem)
+            .field("client_private_key_pem", &"<redacted>")
+            .field(
+                "client_certificate_expires_at_unix_seconds",
+                &self.client_certificate_expires_at_unix_seconds,
+            )
+            .field("enrollment", &self.enrollment)
+            .field("enrollment_token_sha256", &self.enrollment_token_sha256)
+            .finish()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -371,6 +389,13 @@ mod tests {
             enrollment: Enrollment::UserSignIn,
             enrollment_token_sha256: None,
         }
+    }
+
+    #[test]
+    fn debug_output_redacts_the_private_key() {
+        let debug = format!("{:?}", test_identity());
+        assert!(!debug.contains("private-key"), "{debug}");
+        assert!(debug.contains("device-1"), "{debug}");
     }
 
     fn secret_count(directory: &std::path::Path) -> usize {
