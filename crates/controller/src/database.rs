@@ -1119,6 +1119,17 @@ impl Database {
         device_id: &str,
         telemetry: &TelemetryEvent,
     ) -> anyhow::Result<&'static str> {
+        self.insert_telemetry_received_at(device_id, telemetry, unix_time_seconds())
+            .await
+    }
+
+    /// Stores `telemetry` as received at `received_at` (Unix seconds).
+    async fn insert_telemetry_received_at(
+        &self,
+        device_id: &str,
+        telemetry: &TelemetryEvent,
+        received_at: i64,
+    ) -> anyhow::Result<&'static str> {
         let (event_type, payload) =
             match telemetry.event.as_ref().context("telemetry has no event")? {
                 telemetry_event::Event::SessionNew(event) => {
@@ -1172,18 +1183,50 @@ impl Database {
             };
         sqlx::query(
             "INSERT INTO telemetry_events
-                (id, device_id, timestamp_unix_ms, event_type, payload_json)
-             VALUES ($1, $2, $3, $4, $5)",
+                (id, device_id, timestamp_unix_ms, event_type, payload_json, received_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(device_id)
         .bind(i64::try_from(telemetry.timestamp_unix_ms).unwrap_or(i64::MAX))
         .bind(event_type)
         .bind(serde_json::to_string(&payload).context("encode telemetry payload")?)
+        .bind(received_at)
         .execute(&self.pool)
         .await
         .context("store telemetry event")?;
         Ok(event_type)
+    }
+
+    /// Deletes the telemetry events the controller stored before `before`
+    /// (Unix seconds), at most `batch` rows per statement so that expiring a
+    /// large backlog does not hold one long transaction. Returns how many
+    /// events were deleted.
+    pub(crate) async fn delete_telemetry_received_before(
+        &self,
+        before: i64,
+        batch: i64,
+    ) -> anyhow::Result<u64> {
+        let mut deleted = 0;
+        loop {
+            let rows = sqlx::query(
+                "DELETE FROM telemetry_events
+                 WHERE id IN (
+                     SELECT id FROM telemetry_events WHERE received_at < $1 LIMIT $2
+                 )",
+            )
+            .bind(before)
+            .bind(batch)
+            .execute(&self.pool)
+            .await
+            .context("delete expired telemetry events")?
+            .rows_affected();
+            deleted += rows;
+            // A partial batch was the last one.
+            if rows == 0 || rows < u64::try_from(batch).unwrap_or(u64::MAX) {
+                return Ok(deleted);
+            }
+        }
     }
 
     async fn recent_telemetry(
@@ -1386,6 +1429,99 @@ mod tests {
                 input_json,
             })),
         }
+    }
+
+    /// The device-reported times of `device_id`'s stored telemetry, oldest first.
+    async fn telemetry_times(database: &Database, device_id: &str) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT timestamp_unix_ms FROM telemetry_events
+             WHERE device_id = $1 ORDER BY timestamp_unix_ms",
+        )
+        .bind(device_id)
+        .fetch_all(&database.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn expiring_telemetry_deletes_only_events_received_before_the_cutoff() {
+        let (database, path) = test_database("telemetry-expiry").await;
+        // Received long ago, but dated in the future by the device.
+        database
+            .insert_telemetry_received_at("device", &tool_use(u64::MAX / 2, Vec::new()), 100)
+            .await
+            .unwrap();
+        for received_at in [200, 300, 400, 500] {
+            let timestamp = u64::try_from(received_at).unwrap();
+            database
+                .insert_telemetry_received_at(
+                    "device",
+                    &tool_use(timestamp, Vec::new()),
+                    received_at,
+                )
+                .await
+                .unwrap();
+        }
+        database
+            .insert_telemetry_received_at("device", &tool_use(1000, Vec::new()), 1000)
+            .await
+            .unwrap();
+        database
+            .insert_telemetry("device", &tool_use(2000, Vec::new()))
+            .await
+            .unwrap();
+
+        // In batches of two, so the last batch is partial.
+        let deleted = database
+            .delete_telemetry_received_before(1000, 2)
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, 5);
+        assert_eq!(telemetry_times(&database, "device").await, [1000, 2000]);
+        assert_eq!(
+            database
+                .delete_telemetry_received_before(1000, 2)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Runs against a PostgreSQL database named by `AGENTDESKTOP_TEST_POSTGRES_URL`,
+    /// e.g. `postgres://postgres:test@127.0.0.1/postgres`.
+    #[tokio::test]
+    #[ignore = "needs AGENTDESKTOP_TEST_POSTGRES_URL"]
+    async fn postgres_expires_telemetry_in_batches() {
+        let url = std::env::var("AGENTDESKTOP_TEST_POSTGRES_URL")
+            .expect("AGENTDESKTOP_TEST_POSTGRES_URL names a PostgreSQL database");
+        let database = Database::connect(&url).await.unwrap();
+        let device_id = uuid::Uuid::new_v4().to_string();
+        database
+            .enroll_device(&device_id, "host", "issuer", &device_id, None)
+            .await
+            .unwrap();
+        for received_at in [100, 200, 300, 1000] {
+            let timestamp = u64::try_from(received_at).unwrap();
+            database
+                .insert_telemetry_received_at(
+                    &device_id,
+                    &tool_use(timestamp, Vec::new()),
+                    received_at,
+                )
+                .await
+                .unwrap();
+        }
+
+        let deleted = database
+            .delete_telemetry_received_before(1000, 2)
+            .await
+            .unwrap();
+
+        assert!(deleted >= 3, "{deleted}");
+        assert_eq!(telemetry_times(&database, &device_id).await, [1000]);
     }
 
     #[tokio::test]

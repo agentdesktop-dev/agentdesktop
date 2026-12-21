@@ -11,6 +11,7 @@ pub mod management;
 pub mod metrics;
 pub mod oidc;
 pub mod service;
+mod telemetry_retention;
 pub mod usage;
 
 /// Makes aws-lc-rs rustls's process-wide crypto provider, unless one is

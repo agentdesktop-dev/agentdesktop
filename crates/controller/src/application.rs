@@ -117,6 +117,7 @@ pub async fn run(
         tracing::info!("usage collection enabled");
     }
     agentdesktop_usage::spawn_maintenance(database.usage());
+    crate::telemetry_retention::spawn(database.clone(), config.telemetry.retention);
     let admin_state = State::new(
         database.clone(),
         daemon_config.clone(),

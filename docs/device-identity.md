@@ -519,7 +519,8 @@ The session itself is the bidirectional `Connect` stream:
   Once the controller has sent a configuration, it drops telemetry events
   that configuration does not collect, and removes tool input unless it
   collects `tool.use.input`. With `telemetry.deviceRateLimit` set in the
-  controller configuration, it also drops events over that per-device rate.
+  controller configuration, it also drops events over that per-device rate,
+  and with `telemetry.retention` it deletes events older than that.
 - The bearer token is fixed for the life of the stream, so the controller
   re-checks it with UserInfo every 5 minutes. It closes the stream if the IdP
   rejects the token or reports a different subject, for example after the

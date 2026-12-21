@@ -273,6 +273,7 @@ These remain even when the goals above are met:
   only the events its configuration collects, and tool inputs of up to
   64 KiB.
 - **A device can grow the telemetry table.** Unless the controller
-  configuration sets `telemetry.deviceRateLimit` (off by default), an
-  enrolled device can store collected telemetry events as fast as its
-  `Connect` stream allows, so it can grow the telemetry table without bound.
+  configuration sets `telemetry.deviceRateLimit`, an enrolled device can
+  store collected telemetry events as fast as its `Connect` stream allows,
+  and unless it sets `telemetry.retention`, they are kept forever. Both are
+  off by default, so a device can grow the telemetry table without bound.

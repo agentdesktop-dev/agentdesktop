@@ -113,7 +113,7 @@
       "$ref": "#/$defs/ControllerOidcConfig"
     },
     "telemetry": {
-      "description": "How the controller stores the telemetry events devices send (`telemetry.events` in the daemon configuration).\n\nWith every setting here unset (the default), an enrolled device can store events as fast as its `Connect` stream allows (`fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`), and they are kept forever, so a device can grow the telemetry table without bound.",
+      "description": "How the controller stores the telemetry events devices send (`telemetry.events` in the daemon configuration).\n\nWith both `deviceRateLimit` and `retention` unset (the default), an enrolled device can store events as fast as its `Connect` stream allows (`fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`), and they are kept forever, so a device can grow the telemetry table without bound.",
       "$ref": "#/$defs/ControllerTelemetryConfig",
       "default": {}
     },
@@ -669,6 +669,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "retention": {
+          "description": "How long the controller keeps a telemetry event after storing it, such as `90days`. An hourly task deletes older events. Kept forever when unset (the default).\n\nAge counts from when the controller stored the event, not the time the device reported. Events stored before the controller recorded that time count as stored when the controller was upgraded.",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },

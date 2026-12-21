@@ -708,7 +708,7 @@ pub struct ControllerConfig {
     pub audit: ControllerAuditConfig,
     /// How the controller stores the telemetry events devices send (`telemetry.events` in the daemon configuration).
     ///
-    /// With every setting here unset (the default), an enrolled device can store events as fast as its `Connect` stream allows (`fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`), and they are kept forever, so a device can grow the telemetry table without bound.
+    /// With both `deviceRateLimit` and `retention` unset (the default), an enrolled device can store events as fast as its `Connect` stream allows (`fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`), and they are kept forever, so a device can grow the telemetry table without bound.
     #[serde(default)]
     pub telemetry: ControllerTelemetryConfig,
     /// TLS identities used by the device-facing fleet API.
@@ -1213,6 +1213,16 @@ pub struct ControllerTelemetryConfig {
     /// Only events the controller would otherwise store count: those the configuration it sent the device collects. A device's budget survives reconnects, but each controller replica keeps its own: with several replicas, a device that reconnects to another one can store up to that many times the limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_rate_limit: Option<ControllerTelemetryRateLimit>,
+    /// How long the controller keeps a telemetry event after storing it, such as `90days`. An hourly task deletes older events. Kept forever when unset (the default).
+    ///
+    /// Age counts from when the controller stored the event, not the time the device reported. Events stored before the controller recorded that time count as stored when the controller was upgraded.
+    #[serde(
+        default,
+        with = "crate::serdes::duration::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub retention: Option<Duration>,
 }
 
 /// A per-device token bucket for telemetry events.
@@ -1230,8 +1240,9 @@ pub struct ControllerTelemetryRateLimit {
 }
 
 impl ControllerTelemetryConfig {
-    /// Fails when a setting is zero: a zero burst would drop every event, and
-    /// a zero refill would turn the limit off.
+    /// Fails when a setting is zero: a zero burst would drop every event, a
+    /// zero refill would turn the limit off, and a zero retention would delete
+    /// every event.
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(limit) = &self.device_rate_limit {
             if limit.burst == 0 {
@@ -1240,6 +1251,9 @@ impl ControllerTelemetryConfig {
             if limit.refill.is_zero() {
                 anyhow::bail!("telemetry.deviceRateLimit.refill must be greater than zero");
             }
+        }
+        if self.retention.is_some_and(|retention| retention.is_zero()) {
+            anyhow::bail!("telemetry.retention must be greater than zero");
         }
         Ok(())
     }
@@ -4081,6 +4095,29 @@ oidc:
             ))
             .is_err(),
             "a burst needs a refill"
+        );
+    }
+
+    #[test]
+    fn controller_telemetry_retention_is_off_by_default_and_rejects_zero() {
+        let base = r#"
+tls: /etc/agentdesktop/tls
+oidc:
+  issuer: https://idp.example.com
+  clientId: agentdesktop
+"#;
+        assert_eq!(parse_controller(base).unwrap().telemetry.retention, None);
+        assert_eq!(
+            parse_controller(&format!("{base}telemetry:\n  retention: 90days\n"))
+                .unwrap()
+                .telemetry
+                .retention,
+            Some(std::time::Duration::from_secs(90 * 24 * 60 * 60))
+        );
+        let error = parse_controller(&format!("{base}telemetry:\n  retention: 0s\n")).unwrap_err();
+        assert!(
+            error.to_string().contains("telemetry.retention "),
+            "{error}"
         );
     }
 
