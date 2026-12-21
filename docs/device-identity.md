@@ -568,7 +568,8 @@ The session itself is the bidirectional `Connect` stream:
   Once the controller has sent a configuration, it drops telemetry events
   that configuration does not collect, and removes tool input unless it
   collects `tool.use.input`. With `telemetry.deviceRateLimit` set in the
-  controller configuration, it also drops events over that per-device rate.
+  controller configuration, it also drops events over that per-device rate,
+  and with `telemetry.retention` it deletes events older than that.
 - After the `Hello`, the controller pushes the `DaemonConfig` assigned to the
   device (see [Configuration assignments](../README.md#configuration-assignments)),
   and pushes it again whenever the assigned document changes.
