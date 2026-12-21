@@ -16,6 +16,7 @@ import {
   CircleAlert,
   Code2,
   Cpu,
+  KeyRound,
   Tag,
   Trash2,
 } from "lucide-react";
@@ -78,6 +79,14 @@ export function DeviceView({
       ]
     : [];
   const labels = Object.entries(device.labels ?? {});
+  const tokenClaims = device.enrollment_token_claims
+    ? Object.entries(device.enrollment_token_claims).map(
+        ([name, value]): [string, string] => [
+          name,
+          typeof value === "string" ? value : JSON.stringify(value),
+        ],
+      )
+    : null;
   // A rejected configuration was not applied: the programs are those of the
   // configuration still in effect.
   const rejected = device.config_state === 3;
@@ -279,6 +288,25 @@ export function DeviceView({
           </div>
         )}
       </section>
+      {tokenIssuer && (
+        <section className="card detail-card">
+          <CardHeader
+            title="Enrollment token claims"
+            description="Signed by the token's issuer, stored when the device enrolled"
+          />
+          {tokenClaims?.length ? (
+            <DefinitionList entries={tokenClaims} />
+          ) : (
+            <div className="empty-inline">
+              <KeyRound size={20} />
+              <span>
+                No claims were stored: the device enrolled before the controller
+                kept them.
+              </span>
+            </div>
+          )}
+        </section>
+      )}
       <section className="card detail-card">
         <CardHeader
           title="Enrollment identity"

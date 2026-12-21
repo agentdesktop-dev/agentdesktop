@@ -291,6 +291,26 @@ bits. Its claims are:
 | `iat` | When the token was issued. |
 | `exp`, `nbf` | Optional. Checked when present. |
 
+The token can carry any other claims, for example a team or a department:
+
+```json
+{
+  "iss": "mdm",
+  "aud": "agentdesktop-fleet",
+  "jti": "engineering-2026-12",
+  "iat": 1797465600,
+  "department": "Engineering"
+}
+```
+
+The controller stores every claim of the verified token with the device and
+shows them in the device view. They describe every device that enrolls with
+the token, so a token with its own claims is needed for each group of
+devices. The claims are stored once, at enrollment: signing a new token or
+revoking the old one does not change the claims of devices that already
+enrolled. To give a device other claims, enroll it again with another token.
+Devices enrolled before the controller kept the claims have none stored.
+
 The controller lists the issuers it trusts:
 
 ```yaml
@@ -337,7 +357,7 @@ With `enrollmentTokenPath` set, the daemon skips `GetLoginConfiguration` and
 sign-in. It generates the device key and calls `EnrollDevice` with the token
 instead of an ID token, and sends no access token. The controller verifies the
 CSR and the token, derives the device UUID from the token's issuer, its ID,
-and the CSR, and stores the issuer and ID with the device. One token enrolls
+and the CSR, and stores the issuer, ID and claims with the device. One token enrolls
 any number of devices.
 
 Afterwards the device calls `Connect`, `RenewDeviceCertificate`, and
@@ -539,7 +559,7 @@ the device reports:
 | Device ID | The device certificate, signed by the controller's device CA | The device key, which stays on the device |
 | Enrolled user (user-enrolled device) | The IdP, checked at enrollment and on every authenticated call | The IdP |
 | Signed-in user (token-enrolled device) | The IdP at `AttachUser`; rechecked for `GetLlmGatewayCredential`, not for `Connect`, certificate renewal or usage | The IdP at sign-in; the stored association does not prove a currently valid session |
-| Enrollment token issuer and ID | The token, checked against `enrollmentTokens` | Whoever can sign tokens for that issuer |
+| Enrollment token issuer, ID and claims | The token, checked against `enrollmentTokens` at enrollment | Whoever can sign tokens for that issuer, and whoever can read a token: anyone who can read one can enroll a device with its claims |
 | Hostname | `Hello` | The device's hostname: anyone who can rename the device can change it |
 | Labels | `Hello`, from `controller.labels` in the local configuration file | The local configuration file |
 | OS, architecture, agent version | `Hello` | The daemon binary |

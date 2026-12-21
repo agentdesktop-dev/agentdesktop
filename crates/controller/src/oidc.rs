@@ -64,8 +64,8 @@ pub struct CompletedEnrollment {
 pub struct EnrollmentRejected<T = CompletedEnrollment> {
     /// The sign-in and a stable reason code for the audit log, once the ID token
     /// was verified. `None` when the attempt failed before that, so nobody
-    /// verified can be named.
-    pub verified: Option<(T, &'static str)>,
+    /// verified can be named. Boxed, because errors are passed by value.
+    pub verified: Option<Box<(T, &'static str)>>,
     pub error: anyhow::Error,
 }
 
@@ -224,9 +224,10 @@ impl OidcProvider {
             .await
             .map(enrollment)
             .map_err(|rejected| EnrollmentRejected {
-                verified: rejected
-                    .verified
-                    .map(|(user, reason)| (enrollment(user), reason)),
+                verified: rejected.verified.map(|verified| {
+                    let (user, reason) = *verified;
+                    Box::new((enrollment(user), reason))
+                }),
                 error: rejected.error,
             })
     }
@@ -263,7 +264,7 @@ impl OidcProvider {
             idp_claims: idp_claims.clone(),
         };
         let reject = |reason, error| EnrollmentRejected {
-            verified: Some((verified.clone(), reason)),
+            verified: Some(Box::new((verified.clone(), reason))),
             error,
         };
         // A browser sign-in carries the nonce the agent derived from the device
