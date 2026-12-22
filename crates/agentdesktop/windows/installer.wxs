@@ -71,4 +71,23 @@
       </Component>
     </DirectoryRef>
   </Fragment>
+
+  <Fragment>
+    <!--
+      msiexec /i agentdesktop.msi ALLOW_UNTRUSTED_CONFIG_OWNER=1 turns off the
+      daemon's check of who owns and may modify its configuration file, for
+      device management systems that cannot deploy it as SYSTEM or set its
+      owner. The daemon logs a warning on every start while it is off. Pass
+      the property again on upgrades: the value is removed with the product.
+    -->
+    <Property Id="ALLOW_UNTRUSTED_CONFIG_OWNER" Secure="yes" />
+    <DirectoryRef Id="TARGETDIR">
+      <Component Id="AgentDesktopAllowUntrustedConfigOwner" Guid="f924b373-0f0c-4f2b-83ea-7b25e513b035" Win64="yes">
+        <Condition><![CDATA[ALLOW_UNTRUSTED_CONFIG_OWNER = "1"]]></Condition>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\AgentDesktop">
+          <RegistryValue Id="AgentDesktopAllowUntrustedConfigOwnerValue" Name="AllowUntrustedConfigOwner" Type="integer" Value="1" KeyPath="yes" />
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+  </Fragment>
 </Wix>

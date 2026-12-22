@@ -14,7 +14,8 @@
         "componentRefs": [
           "AgentDesktopService",
           "AgentDesktopConfig",
-          "AgentDesktopStartup"
+          "AgentDesktopStartup",
+          "AgentDesktopAllowUntrustedConfigOwner"
         ]
       }
     }

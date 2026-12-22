@@ -208,7 +208,35 @@ fn untrusted_message(
 /// A standard user can create folders under `%ProgramData%` and owns them, so
 /// anything SYSTEM reads from or writes to there must be checked before it is
 /// trusted.
-pub fn verify_system_trusted(_path: &Path, _usage: TrustedUse) -> anyhow::Result<()> {
+pub fn verify_system_trusted(path: &Path, usage: TrustedUse) -> anyhow::Result<()> {
+    verify_system_path(path, usage, true)
+}
+
+/// Like [`verify_system_trusted`], but checks only that neither `path` nor an
+/// ancestor is a symbolic link or junction, not who owns or may modify them.
+/// For the configuration file when an administrator turned its owner check
+/// off (see [`untrusted_config_owner_allowed`]).
+pub fn verify_system_no_links(path: &Path, usage: TrustedUse) -> anyhow::Result<()> {
+    verify_system_path(path, usage, false)
+}
+
+/// Whether an administrator turned off the owner and writer check on the
+/// SYSTEM service's configuration file, with the DWORD
+/// `HKLM\SOFTWARE\AgentDesktop\AllowUntrustedConfigOwner` = 1. Always
+/// `Ok(false)` unless this process runs as SYSTEM on Windows. An error means
+/// the value could not be read, and callers keep the check on.
+///
+/// Only the registry, which standard users cannot write there, turns it off:
+/// the configuration file cannot vouch for itself.
+pub fn untrusted_config_owner_allowed() -> std::io::Result<bool> {
+    #[cfg(windows)]
+    if running_as_system() {
+        return crate::windows_security::untrusted_config_owner_allowed();
+    }
+    Ok(false)
+}
+
+fn verify_system_path(_path: &Path, _usage: TrustedUse, _check_access: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         if !running_as_system() {
@@ -232,6 +260,9 @@ pub fn verify_system_trusted(_path: &Path, _usage: TrustedUse) -> anyhow::Result
                         path.display()
                     )),
                 });
+            }
+            if !_check_access {
+                continue;
             }
             let rights = if index == 0 && !metadata.is_dir() {
                 MODIFY_RIGHTS

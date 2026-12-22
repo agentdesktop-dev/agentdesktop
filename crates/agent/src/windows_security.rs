@@ -280,3 +280,50 @@ pub fn account_name(sid: &str) -> Option<String> {
         format!("{domain}\\{name}")
     })
 }
+
+/// The registry key and DWORD value with which an administrator turns off
+/// the owner and writer check on the SYSTEM service's configuration file.
+pub const ALLOW_UNTRUSTED_CONFIG_OWNER_KEY: &str = r"SOFTWARE\AgentDesktop";
+pub const ALLOW_UNTRUSTED_CONFIG_OWNER_VALUE: &str = "AllowUntrustedConfigOwner";
+
+/// Whether `HKLM\SOFTWARE\AgentDesktop\AllowUntrustedConfigOwner` is a DWORD
+/// set to 1. Only administrators can write under `HKLM\SOFTWARE`. A missing
+/// key or value is `Ok(false)`; a value of another type, or any other failure
+/// to read it, is an error, which callers treat as no.
+pub fn untrusted_config_owner_allowed() -> std::io::Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+        },
+    };
+
+    let key = OsStr::new(ALLOW_UNTRUSTED_CONFIG_OWNER_KEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let value = OsStr::new(ALLOW_UNTRUSTED_CONFIG_OWNER_VALUE)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: key and value are null-terminated; data holds the `size` bytes
+    // a REG_DWORD needs, and RRF_RT_REG_DWORD rejects any other type.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            std::ptr::addr_of_mut!(data).cast(),
+            &mut size,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => Ok(data == 1),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        status => Err(std::io::Error::from_raw_os_error(status as i32)),
+    }
+}
