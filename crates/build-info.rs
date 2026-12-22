@@ -100,6 +100,7 @@ fn watch_git_state() {
         git_dir.join("logs/HEAD"),
         common_dir.join("packed-refs"),
         common_dir.join("refs/tags"),
+        common_dir.join("reftable"),
     ];
     if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
         watched.push(common_dir.join(Path::new(&branch)));
