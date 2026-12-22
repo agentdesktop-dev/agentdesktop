@@ -171,8 +171,8 @@ pub(super) async fn settings(
     Ok(Json(SettingsResponse {
         settings: state.settings,
         version: crate::BUILD_VERSION,
-        commit: crate::build_info(env!("AGENTDESKTOP_GIT_COMMIT")),
-        commit_date: crate::build_info(env!("AGENTDESKTOP_COMMIT_DATE")),
+        commit: env!("AGENTDESKTOP_GIT_COMMIT"),
+        commit_date: env!("AGENTDESKTOP_COMMIT_DATE"),
     }))
 }
 

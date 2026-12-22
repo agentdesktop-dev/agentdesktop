@@ -17,12 +17,13 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Reads a build input; empty and `unknown` count as unset.
 fn env_value(name: &str) -> Option<String> {
     println!("cargo:rerun-if-env-changed={name}");
     env::var(name)
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
 }
 
 /// Each value comes from its env var first, then git. Without either the
