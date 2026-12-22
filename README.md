@@ -1125,15 +1125,18 @@ Paths are resolved from the assignments file's directory. The controller
 watches the assignments file and every configuration it names; on any change
 it loads and validates all of them again, and keeps serving the last good set
 when one fails (the error shows on the Configuration page, as for
-`daemon.yaml`). Every configuration is sent under `daemonConfig.revision`, so
-the device list compares revisions as before.
+`daemon.yaml`). A failed load is retried every 15 seconds, so a configuration
+named before its directory exists is picked up once it does. Every
+configuration is sent under `daemonConfig.revision`, so the device list
+compares revisions as before.
 
 The controller sends a device its configuration after the device's `Hello`,
 and sends it again only when the configuration assigned to it changes: after a
 change to that document or to the assignments, a new `Hello`, or a sign-in or
 sign-out on the device. A sign-in handled by another controller replica is
 seen within 5 minutes. The device list and the device page show the name of
-the configuration last sent to each device.
+the configuration last sent to each device, and an LLM gateway credential
+follows the gateway settings of that configuration.
 
 Widening a rollout, promoting it (the candidate becomes the stable document
 and its assignment is removed) and rolling it back (the assignment is removed)

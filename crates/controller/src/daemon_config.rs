@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -75,6 +75,17 @@ impl DaemonConfigSet {
         self.assignments
             .iter()
             .any(|assignment| assignment.selector.reads_user())
+    }
+
+    /// The configuration sent under `name`: the default's, or an
+    /// assignment's. The default when no assignment has that name any more.
+    pub fn named(&self, name: Option<&str>) -> &DaemonConfig {
+        name.and_then(|name| {
+            self.assignments
+                .iter()
+                .find(|assignment| assignment.name == name)
+        })
+        .map_or(&self.default, |assignment| &assignment.config)
     }
 
     /// The name and configuration of the first assignment that matches the
@@ -248,6 +259,12 @@ fn load_set_from(source: &FileSource, files: &mut Vec<PathBuf>) -> anyhow::Resul
     Ok(DaemonConfigSet::new(default, loaded))
 }
 
+/// How often the watcher checks that it still watches the directories it
+/// should, and retries a failed load. Events cover the common changes; this
+/// covers what produces no event in a watched directory, such as a directory
+/// created later or one replaced by another.
+const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
+
 /// Watches the files of a [`FileSource`] and publishes validated changes.
 ///
 /// The parent directory of each file is always watched so atomic replacement
@@ -261,51 +278,80 @@ pub fn watch(source: FileSource, store: DaemonConfigStore) -> anyhow::Result<()>
             let _ = event_sender.send(result);
         })
         .context("create daemon configuration watcher")?;
-    let mut watch_directory = move |directory: &Path| {
-        watcher
-            .watch(directory, RecursiveMode::NonRecursive)
-            .with_context(|| {
-                format!(
-                    "watch daemon configuration directory {}",
-                    directory.display()
-                )
-            })
-    };
     let mut watched = WatchedFiles::default();
     // The files may have changed since they were loaded at startup, so load
     // them again once they are watched.
-    let mut files = Vec::new();
-    let loaded = load_set_from(&source, &mut files);
-    watched.update(&mut watch_directory, &files)?;
-    reloaded(&source, &store, loaded);
+    let (loaded, watching) = load_watched(&source, &mut watched, &mut watcher);
+    watching?;
+    reloaded(&source, &store, loaded, false);
     info!(path = %source.path.display(), assignments = ?source.assignments_path, "watching daemon configuration");
     tokio::spawn(async move {
-        while let Some(result) = events.recv().await {
-            let batch = match result {
-                Ok(batch) => batch,
-                Err(errors) => {
-                    warn!(?errors, "daemon configuration watch error");
-                    continue;
+        let mut resync = tokio::time::interval(RESYNC_INTERVAL);
+        resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        resync.reset();
+        loop {
+            let retry = tokio::select! {
+                result = events.recv() => {
+                    let Some(result) = result else { break };
+                    let batch = match result {
+                        Ok(batch) => batch,
+                        Err(errors) => {
+                            warn!(?errors, "daemon configuration watch error");
+                            continue;
+                        }
+                    };
+                    if !watched.changed_by(&batch) {
+                        continue;
+                    }
+                    false
+                }
+                _ = resync.tick() => {
+                    if !watched.stale() && store.reload_error().is_none() {
+                        continue;
+                    }
+                    true
                 }
             };
-            if !watched.changed_by(&batch) {
-                continue;
-            }
-            let mut files = Vec::new();
-            let loaded = load_set_from(&source, &mut files);
-            if let Err(error) = watched.update(&mut watch_directory, &files) {
+            let (loaded, watching) = load_watched(&source, &mut watched, &mut watcher);
+            if let Err(error) = watching {
                 warn!(error = %format!("{error:#}"), "could not watch a daemon configuration directory");
             }
-            reloaded(&source, &store, loaded);
+            reloaded(&source, &store, loaded, retry);
         }
     });
     Ok(())
 }
 
+/// Loads the files and watches their directories. A file changed in a
+/// directory before it was watched produced no event, so the files are
+/// loaded again while that adds directories. Returns the load, and whether
+/// every directory is watched.
+fn load_watched(
+    source: &FileSource,
+    watched: &mut WatchedFiles,
+    watcher: &mut impl DirectoryWatcher,
+) -> (anyhow::Result<DaemonConfigSet>, anyhow::Result<()>) {
+    const ATTEMPTS: usize = 4;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut files = Vec::new();
+        let loaded = load_set_from(source, &mut files);
+        match watched.update(watcher, &files) {
+            Ok(true) if attempt < ATTEMPTS => continue,
+            Ok(_) => return (loaded, Ok(())),
+            Err(error) => return (loaded, Err(error)),
+        }
+    }
+}
+
+/// Publishes a load, or records its failure. A retry logs only a failure
+/// that differs from the last one.
 fn reloaded(
     source: &FileSource,
     store: &DaemonConfigStore,
     loaded: anyhow::Result<DaemonConfigSet>,
+    retry: bool,
 ) {
     match loaded {
         Ok(set) => {
@@ -315,64 +361,125 @@ fn reloaded(
             }
         }
         Err(error) => {
-            store.record_error(&error);
-            error!(
-                path = %source.path.display(),
-                error = %format!("{error:#}"),
-                "failed to reload daemon configuration; retaining last good configuration"
-            );
+            if store.record_error(&error) || !retry {
+                error!(
+                    path = %source.path.display(),
+                    error = %format!("{error:#}"),
+                    "failed to reload daemon configuration; retaining last good configuration"
+                );
+            }
         }
     }
+}
+
+/// Watches and unwatches directories; the debouncer, or a fake in tests.
+trait DirectoryWatcher {
+    fn watch(&mut self, directory: &Path) -> anyhow::Result<()>;
+    fn unwatch(&mut self, directory: &Path);
+}
+
+impl<T: notify::Watcher, C: notify_debouncer_full::FileIdCache> DirectoryWatcher
+    for notify_debouncer_full::Debouncer<T, C>
+{
+    fn watch(&mut self, directory: &Path) -> anyhow::Result<()> {
+        notify_debouncer_full::Debouncer::watch(self, directory, RecursiveMode::NonRecursive)
+            .with_context(|| {
+                format!(
+                    "watch daemon configuration directory {}",
+                    directory.display()
+                )
+            })
+    }
+
+    fn unwatch(&mut self, directory: &Path) {
+        // A directory that was removed may no longer be watched.
+        let _ = notify_debouncer_full::Debouncer::unwatch(self, directory);
+    }
+}
+
+/// Which directory a path names: replacing a directory with another under
+/// the same name changes it.
+type DirectoryIdentity = (u64, u64);
+
+#[cfg(unix)]
+fn directory_identity(directory: &Path) -> Option<DirectoryIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(directory)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn directory_identity(directory: &Path) -> Option<DirectoryIdentity> {
+    std::fs::metadata(directory).ok().map(|_| (0, 0))
 }
 
 /// The files a watcher follows, with the target each resolved to, and the
 /// directories it watches.
 #[derive(Default)]
 struct WatchedFiles {
+    /// The files as the configuration names them.
+    requested: Vec<PathBuf>,
     files: Vec<(PathBuf, Option<PathBuf>)>,
-    directories: HashSet<PathBuf>,
+    directories: HashMap<PathBuf, Option<DirectoryIdentity>>,
 }
 
 impl WatchedFiles {
-    /// Follows `files` from now on, watching the directories not yet
-    /// watched. Fails on the first directory that cannot be watched; a file
-    /// whose directory does not exist is skipped.
+    /// Follows `files` from now on. Watches each file's directory or, while
+    /// that does not exist, its nearest existing ancestor, so creating the
+    /// directory is seen. A directory replaced since it was watched is
+    /// watched again, and one no longer needed is unwatched. Fails on the
+    /// first directory that cannot be watched, after trying the others;
+    /// otherwise returns whether it started watching a directory.
     fn update(
         &mut self,
-        watch_directory: &mut impl FnMut(&Path) -> anyhow::Result<()>,
+        watcher: &mut impl DirectoryWatcher,
         files: &[PathBuf],
-    ) -> anyhow::Result<()> {
-        let mut followed = Vec::with_capacity(files.len());
+    ) -> anyhow::Result<bool> {
+        let wanted = watched_directories(files)?;
+        self.directories.retain(|directory, identity| {
+            let keep = wanted.get(directory) == Some(identity);
+            if !keep {
+                watcher.unwatch(directory);
+            }
+            keep
+        });
         let mut first_error = None;
-        for (index, file) in files.iter().enumerate() {
-            let path = match normalize_watch_path(file) {
-                Ok(path) => path,
-                // The default configuration's directory has to exist.
-                Err(error) if index == 0 => return Err(error),
-                Err(_) => continue,
+        let mut added = false;
+        for (directory, identity) in wanted {
+            if self.directories.contains_key(&directory) {
+                continue;
+            }
+            match watcher.watch(&directory) {
+                Ok(()) => {
+                    self.directories.insert(directory, identity);
+                    added = true;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let mut followed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(files.len());
+        for file in files {
+            let Ok(path) = normalize_watch_path(file) else {
+                continue;
             };
             if followed.iter().any(|(known, _)| known == &path) {
                 continue;
             }
-            let parent = path
-                .parent()
-                .context("daemon configuration path has no parent")?
-                .to_path_buf();
-            if !self.directories.contains(&parent) {
-                match watch_directory(&parent) {
-                    Ok(()) => {
-                        self.directories.insert(parent);
-                    }
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                    }
-                }
-            }
             let target = resolve_target(&path);
             followed.push((path, target));
         }
+        self.requested = files.to_vec();
         self.files = followed;
-        first_error.map_or(Ok(()), Err)
+        first_error.map_or(Ok(added), Err)
+    }
+
+    /// Whether the directories to watch are no longer the ones watched: one
+    /// was created, replaced or removed, or could not be watched.
+    fn stale(&self) -> bool {
+        watched_directories(&self.requested).map_or(true, |wanted| wanted != self.directories)
     }
 
     /// Whether `batch` may have changed one of the files, and resolves each
@@ -380,7 +487,7 @@ impl WatchedFiles {
     fn changed_by(&mut self, batch: &[notify_debouncer_full::DebouncedEvent]) -> bool {
         let mut changed = batch.iter().any(|event| {
             self.directories
-                .iter()
+                .keys()
                 .any(|directory| directory_structure_changed(&event.event, directory))
         });
         for (path, target) in &mut self.files {
@@ -397,8 +504,45 @@ impl WatchedFiles {
                 });
             *target = next_target;
         }
-        changed
+        changed || self.stale()
     }
+}
+
+/// The directory to watch for each of `files`, with its identity: the
+/// file's directory, or its nearest existing ancestor. The default
+/// configuration's directory, the first file, has to exist.
+fn watched_directories(
+    files: &[PathBuf],
+) -> anyhow::Result<HashMap<PathBuf, Option<DirectoryIdentity>>> {
+    let mut directories = HashMap::new();
+    for (index, file) in files.iter().enumerate() {
+        let directory = match normalize_watch_path(file) {
+            Ok(path) => path
+                .parent()
+                .context("daemon configuration path has no parent")?
+                .to_path_buf(),
+            Err(error) if index == 0 => return Err(error),
+            Err(_) => match nearest_existing_ancestor(file) {
+                Some(ancestor) => ancestor,
+                None => continue,
+            },
+        };
+        let identity = directory_identity(&directory);
+        directories.insert(directory, identity);
+    }
+    Ok(directories)
+}
+
+fn nearest_existing_ancestor(file: &Path) -> Option<PathBuf> {
+    let absolute = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(file)
+    };
+    absolute
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())
 }
 
 pub fn load(path: &Path, revision: u64) -> anyhow::Result<DaemonConfig> {
@@ -685,6 +829,112 @@ assignments:
             .await
             .expect("reload after a configuration in the new directory changed")
             .unwrap();
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn watches_for_a_directory_created_after_an_assignment_named_it() {
+        let directory = temporary_directory("config-set-new-directory");
+        let default = directory.join("controller/daemon.yaml");
+        let assignments = directory.join("controller/assignments.yaml");
+        std::fs::create_dir(directory.join("controller")).unwrap();
+        write(&default, "programs: {}\n");
+        write(&assignments, "assignments: []\n");
+        let source = FileSource {
+            path: default,
+            revision: 2,
+            assignments_path: Some(assignments.clone()),
+        };
+        let store = DaemonConfigStore::with_set(Some(load_set(&source).expect("initial set")));
+        watch(source, store.clone()).expect("start watcher");
+        sleep(Duration::from_millis(50)).await;
+
+        // The assignment names a configuration in a directory that does not
+        // exist yet: the last good set is kept.
+        write(
+            &assignments,
+            "assignments:\n  - name: pilot\n    match: 'device.bucket < 10'\n    path: ../new-team/pilot.yaml\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store.reload_error().is_none() && Instant::now() < deadline {
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(store.reload_error().is_some());
+        assert!(names(&store.current_set().unwrap()).is_empty());
+
+        // Creating it, and nothing else, is seen.
+        let mut updates = store.subscribe();
+        updates.borrow_and_update();
+        std::fs::create_dir(directory.join("new-team")).unwrap();
+        write(&directory.join("new-team/pilot.yaml"), "programs: {}\n");
+        timeout(Duration::from_secs(3), updates.changed())
+            .await
+            .expect("reload after the directory was created")
+            .unwrap();
+        assert_eq!(names(&store.current_set().unwrap()), ["pilot"]);
+        assert!(store.reload_error().is_none());
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[derive(Default)]
+    struct RecordingWatcher {
+        watched: Vec<PathBuf>,
+        unwatched: Vec<PathBuf>,
+    }
+
+    impl DirectoryWatcher for RecordingWatcher {
+        fn watch(&mut self, directory: &Path) -> anyhow::Result<()> {
+            self.watched.push(directory.to_path_buf());
+            Ok(())
+        }
+
+        fn unwatch(&mut self, directory: &Path) {
+            self.unwatched.push(directory.to_path_buf());
+        }
+    }
+
+    #[test]
+    fn watches_again_a_directory_replaced_or_created_since_it_was_watched() {
+        let directory = temporary_directory("config-set-watched-directories");
+        let default = directory.join("daemon.yaml");
+        let pilot = directory.join("groups/pilot.yaml");
+        let later = directory.join("later/sales.yaml");
+        write(&default, "programs: {}\n");
+        write(&pilot, "programs: {}\n");
+        let root = std::fs::canonicalize(&directory).unwrap();
+        let groups = root.join("groups");
+        let files = [default, pilot.clone(), later.clone()];
+        let mut watcher = RecordingWatcher::default();
+        let mut watched = WatchedFiles::default();
+
+        // A missing directory is watched through its nearest ancestor.
+        assert!(watched.update(&mut watcher, &files).unwrap());
+        watcher.watched.sort();
+        assert_eq!(watcher.watched, [root.clone(), groups.clone()]);
+        assert!(!watched.stale());
+        assert!(!watched.update(&mut watcher, &files).unwrap());
+
+        // A directory replaced by another under the same name.
+        std::fs::rename(&groups, root.join("groups.old")).unwrap();
+        std::fs::create_dir(&groups).unwrap();
+        write(&pilot, "programs:\n  codex: {}\n");
+        assert!(watched.stale());
+        watcher.watched.clear();
+        assert!(watched.update(&mut watcher, &files).unwrap());
+        assert_eq!(watcher.unwatched, std::slice::from_ref(&groups));
+        assert_eq!(watcher.watched, [groups]);
+        assert!(!watched.stale());
+
+        // A directory created after it was named.
+        std::fs::create_dir(root.join("later")).unwrap();
+        write(&later, "programs: {}\n");
+        assert!(watched.stale());
+        watcher.watched.clear();
+        assert!(watched.update(&mut watcher, &files).unwrap());
+        assert_eq!(watcher.watched, [root.join("later")]);
+        assert!(!watched.stale());
 
         let _ = std::fs::remove_dir_all(directory);
     }

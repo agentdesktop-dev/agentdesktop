@@ -2438,6 +2438,14 @@ mod fleet_service {
         }
 
         async fn start_with(limits: FleetLimits, daemon_config: DaemonConfigStore) -> Self {
+            Self::start_with_gateway(limits, daemon_config, None).await
+        }
+
+        async fn start_with_gateway(
+            limits: FleetLimits,
+            daemon_config: DaemonConfigStore,
+            gateway_jwt_issuer: Option<crate::gateway_jwt::GatewayJwtIssuer>,
+        ) -> Self {
             let idp = IdentityProvider::start().await;
             let database = std::env::temp_dir().join(format!(
                 "agentdesktop-fleet-service-{}-{}.db",
@@ -2456,7 +2464,7 @@ mod fleet_service {
                 Some(idp.client().await),
                 devices.clone(),
                 daemon_config,
-                None,
+                gateway_jwt_issuer,
                 None,
                 &limits,
                 &telemetry.limits(),
@@ -2494,6 +2502,19 @@ mod fleet_service {
 
         fn service_database(&self) -> &Database {
             &self.devices
+        }
+
+        /// Removes `DEVICE_ID`'s row, so loading its principal fails.
+        async fn forget_device(&self) {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.database.display()))
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM devices WHERE id = $1")
+                .bind(DEVICE_ID)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
         }
 
         /// Replaces the identity provider claims stored for `DEVICE_ID`'s
@@ -2723,6 +2744,95 @@ mod fleet_service {
             .unwrap()
             .device
             .daemon_config_name
+    }
+
+    /// When the device's principal cannot be loaded again, it keeps the
+    /// configuration last assigned from one that could: never the one of the
+    /// user it connected with, who may have signed out since.
+    #[tokio::test]
+    async fn a_failed_principal_reload_never_restores_the_user_the_device_connected_with() {
+        const ENGINEERING: &str = r#""engineering" in user.claims.?groups.orValue([])"#;
+        let store = DaemonConfigStore::with_set(Some(assigned(
+            "default",
+            &[("engineering", ENGINEERING, "eng")],
+        )));
+        let controller = Controller::start_with(FLEET_LIMITS, store).await;
+        controller
+            .set_idp_claims(r#"{"groups": ["engineering"]}"#)
+            .await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+        let (_outbound, session) = connect_with(address, &pki, Some(hello())).await;
+        let mut session = session.expect("open the session");
+        assert_eq!(next_configuration(&mut session).await, "eng");
+
+        controller.set_idp_claims("{}").await;
+        controller.service.user_changed(DEVICE_ID);
+        assert_eq!(next_configuration(&mut session).await, "default");
+
+        controller.forget_device().await;
+        controller.service.user_changed(DEVICE_ID);
+        assert!(
+            nothing_sent(&mut session).await,
+            "assigned from the principal loaded at connect"
+        );
+    }
+
+    /// The LLM gateway credential follows the policy of the configuration
+    /// the device was sent, not the default's.
+    #[tokio::test]
+    async fn a_gateway_credential_follows_the_configuration_assigned_to_the_device() {
+        const PILOT: &str = r#"device.labels.?ring.orValue("") == "pilot""#;
+        const GATEWAY: &str = "llmGateway:\n  url: https://gateway.example.com\n  authentication:\n    type: controllerJwt\n    audience: gateway\n    allowedClientIds: [claude-code]\nprograms: {}\n";
+        let store = DaemonConfigStore::with_set(Some(assigned(
+            "programs: {}\n",
+            &[("pilot", PILOT, GATEWAY)],
+        )));
+        let controller = Controller::start_with_gateway(
+            FLEET_LIMITS,
+            store,
+            Some(crate::gateway_jwt::tests::test_issuer()),
+        )
+        .await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+        let credential = || async {
+            let mut request = Request::new(super::LlmGatewayCredentialRequest {
+                client_id: "claude-code".to_owned(),
+                subscription: false,
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", AUTHORIZATION.parse().unwrap());
+            bounded(
+                tls_client(address, &pki, true)
+                    .await
+                    .get_llm_gateway_credential(request),
+            )
+            .await
+        };
+
+        // Nothing sent yet: the default, which has no gateway.
+        let error = credential().await.expect_err("no gateway in the default");
+        assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
+
+        let (outbound, session) = connect_with(address, &pki, None).await;
+        let mut session = session.expect("open the session");
+        outbound
+            .send(hello_with_labels(&[("ring", "pilot")]))
+            .await
+            .unwrap();
+        assert_eq!(next_configuration(&mut session).await, GATEWAY);
+        let issued = credential()
+            .await
+            .expect("a credential under the pilot's gateway");
+        assert!(!issued.into_inner().credential.is_empty());
+
+        // Back on the default.
+        outbound.send(hello_with_labels(&[])).await.unwrap();
+        assert_eq!(next_configuration(&mut session).await, "programs: {}\n");
+        let error = credential().await.expect_err("no gateway in the default");
+        assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
     }
 
     /// A device gets nothing before its hello, then the configuration of the

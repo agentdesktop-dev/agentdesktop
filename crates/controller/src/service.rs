@@ -232,10 +232,18 @@ impl FleetAgent for FleetAgentService {
         if !agentdesktop_core::config::valid_client_id(&client_id) {
             return Err(Status::invalid_argument("invalid client_id"));
         }
-        let daemon = self
+        let set = self
             .daemon_config
-            .current()
+            .current_set()
             .ok_or_else(|| Status::failed_precondition("no daemon configuration is active"))?;
+        // The policy of the configuration the device was sent, which may be
+        // an assignment's rather than the default.
+        let sent = self
+            .database
+            .device_daemon_config_name(&device_id)
+            .await
+            .map_err(internal)?;
+        let daemon = set.named(sent.as_deref());
         let yaml = std::str::from_utf8(&daemon.yaml)
             .map_err(|_| Status::internal("daemon configuration is not UTF-8"))?;
         let config = agentdesktop_core::config::parse_daemon(yaml).map_err(internal)?;
@@ -474,25 +482,31 @@ impl ConnectSession {
 
     /// Reloads the device's user and enrollment, then sends the device its
     /// configuration if its assignment changed. Nothing before the `Hello`.
+    /// When the principal cannot be loaded, the device keeps what it was
+    /// sent and the next recheck or user change tries again.
     async fn reassign(&mut self) -> ControlFlow<()> {
-        let Some((hello, _)) = self.facts.take() else {
+        let Some((hello, _)) = &self.facts else {
             return ControlFlow::Continue(());
         };
-        self.facts = Some(self.device_facts(hello).await);
+        let Some(facts) = self.device_facts(hello).await else {
+            return ControlFlow::Continue(());
+        };
+        self.facts = Some((hello.clone(), facts));
         self.send_assigned_config().await
     }
 
     /// What selectors see of the device. The principal is loaded again,
-    /// since the device's user may have changed since the stream opened.
-    async fn device_facts(&self, hello: Hello) -> (Hello, DeviceFacts) {
-        let facts = match self.database.device_principal(&self.device_id).await {
-            Ok(principal) => DeviceFacts::new(&self.device_id, &hello, &principal),
+    /// since the device's user may have changed since the stream opened;
+    /// none when it cannot be, so a user who signed out is never assigned
+    /// from an older principal.
+    async fn device_facts(&self, hello: &Hello) -> Option<DeviceFacts> {
+        match self.database.device_principal(&self.device_id).await {
+            Ok(principal) => Some(DeviceFacts::new(&self.device_id, hello, &principal)),
             Err(error) => {
-                warn!(%error, device_id = %self.device_id, "could not reload the device principal; assigning the configuration from the one loaded at connect");
-                DeviceFacts::new(&self.device_id, &hello, &self.enrolled)
+                warn!(%error, device_id = %self.device_id, "could not reload the device principal");
+                None
             }
-        };
-        (hello, facts)
+        }
     }
 
     /// Sends the device the configuration assigned to it, unless it was the
@@ -620,7 +634,14 @@ impl ConnectSession {
             return ControlFlow::Break(());
         }
         if let Some(hello) = hello {
-            self.facts = Some(self.device_facts(hello).await);
+            // Without its principal the device cannot be assigned a
+            // configuration; it reconnects and says hello again.
+            let Some(facts) = self.device_facts(&hello).await else {
+                return self.close(Status::unavailable(
+                    "could not load the device's enrollment",
+                ));
+            };
+            self.facts = Some((hello, facts));
             return self.send_assigned_config().await;
         }
         ControlFlow::Continue(())

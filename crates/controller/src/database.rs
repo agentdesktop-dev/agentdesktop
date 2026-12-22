@@ -771,6 +771,20 @@ impl Database {
         Ok(())
     }
 
+    /// The name of the daemon configuration last sent to the device, if any.
+    pub async fn device_daemon_config_name(
+        &self,
+        device_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let name: Option<Option<String>> =
+            sqlx::query_scalar("SELECT daemon_config_name FROM devices WHERE id = $1")
+                .bind(device_id)
+                .fetch_optional(&self.pool)
+                .await
+                .context("load the daemon configuration sent to the device")?;
+        Ok(name.flatten())
+    }
+
     pub async fn set_device_user(
         &self,
         device_id: &str,
