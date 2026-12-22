@@ -103,6 +103,8 @@ a {
   color: var(--foreground-secondary);
   background: var(--sidebar);
   border-right: 1px solid var(--border);
+  /* Above the page so the version tooltip is never hidden behind it. */
+  z-index: 10;
 }
 
 .brand {
@@ -123,11 +125,15 @@ a {
   display: none;
 }
 
+/* Fills the space above the version chip and scrolls on short windows. */
 .primary-nav {
+  min-height: 0;
   margin-top: 22px;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
 }
 
 .nav-item {
@@ -151,6 +157,12 @@ a {
   color: var(--ink);
   background: var(--nav-active);
   font-weight: 600;
+}
+
+/* Inset, because the scrolling nav clips anything drawn outside an item. */
+.nav-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .status-dot,
@@ -2309,13 +2321,14 @@ code {
     display: block;
   }
 
+  /* Relative and visible so the version tooltip shows over the page below. */
   .sidebar {
-    position: static;
+    position: relative;
     width: auto;
     padding: 10px 14px;
     flex-direction: row;
     align-items: center;
-    overflow-x: auto;
+    overflow: visible;
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
@@ -2349,9 +2362,31 @@ code {
     transform: scale(1.35);
   }
 
+  /* Scrolls when extensions add more items than the bar fits. */
   .primary-nav {
+    min-width: 0;
     margin: 0;
+    flex: 0 1 auto;
     flex-direction: row;
+    overflow-x: auto;
+  }
+
+  /* The version sits at the right end of the top bar, with its tooltip below.
+     Scoped to the sidebar to win over the shared stylesheet, which loads later. */
+  /* Keeps 48px for the chip plus the padding, so the nav scrolls before the chip hides. */
+  .sidebar .sidebar-version {
+    container-type: inline-size;
+    min-width: 60px;
+    flex: 1 0 0;
+    padding: 0 0 0 12px;
+    justify-content: flex-end;
+  }
+
+  .sidebar .version-tooltip {
+    top: calc(100% + 6px);
+    right: 0;
+    bottom: auto;
+    left: auto;
   }
 
   .nav-item {

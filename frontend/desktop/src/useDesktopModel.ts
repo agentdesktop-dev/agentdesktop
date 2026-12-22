@@ -34,6 +34,8 @@ import type {
 
 export type View = "home" | "tools" | "usage" | "settings";
 export type Notice = { tone: "success" | "error"; message: string } | null;
+/** A section to scroll to; `key` changes on every request so repeats still scroll. */
+export type SectionRequest = { section: "about"; key: number } | null;
 
 type StatusSource = "connector" | "managedDevice" | "discovery" | "programs";
 type StatusErrors = Partial<Record<StatusSource, string>>;
@@ -79,6 +81,7 @@ function statusErrorMessage(errors: StatusErrors): string | null {
 
 export function useDesktopModel() {
   const [view, setView] = useState<View>("home");
+  const [sectionRequest, setSectionRequest] = useState<SectionRequest>(null);
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [hasLoadedBootstrap, setHasLoadedBootstrap] = useState(false);
   const [settings, setSettings] = useState<Settings>(loadingSettings);
@@ -433,9 +436,14 @@ export function useDesktopModel() {
     }
   }
 
-  function navigate(nextView: View) {
+  function navigate(nextView: View, section?: "about") {
     setView(nextView);
     setNotice(null);
+    setSectionRequest((current) =>
+      section ? { section, key: (current?.key ?? 0) + 1 } : null,
+    );
+    // Without a section, every page opens at the top.
+    if (!section) window.scrollTo({ top: 0, behavior: "instant" });
   }
 
   const pageTitle =
@@ -455,6 +463,7 @@ export function useDesktopModel() {
     copyDiagnostics,
     discovery,
     enroll,
+    hasLoadedBootstrap,
     hasLoadedStatus,
     isChangingPrograms,
     isLoggingOut,
@@ -470,6 +479,7 @@ export function useDesktopModel() {
     programManagement: shownProgramManagement,
     refresh,
     refreshError: statusErrorMessage(statusErrors),
+    sectionRequest,
     setColorMode,
     setOpenOnStartup,
     setProgramChoice,

@@ -118,6 +118,10 @@ impl Default for Settings {
 struct Bootstrap {
     settings: Settings,
     version: String,
+    /// Full commit sha, or empty when the build had no git.
+    commit: &'static str,
+    /// Commit date as `YYYY-MM-DD`, or empty when the build had no git.
+    commit_date: &'static str,
     platform: &'static str,
 }
 
@@ -533,7 +537,9 @@ fn desktop_ready(app: AppHandle, startup: tauri::State<'_, StartupWindow>) {
 fn get_bootstrap(app: AppHandle) -> Result<Bootstrap, String> {
     Ok(Bootstrap {
         settings: load_settings(&app)?,
-        version: app.package_info().version.to_string(),
+        version: env!("AGENTDESKTOP_BUILD_VERSION").to_owned(),
+        commit: env!("AGENTDESKTOP_GIT_COMMIT"),
+        commit_date: env!("AGENTDESKTOP_COMMIT_DATE"),
         platform: match env::consts::OS {
             "macos" => "macOS",
             "windows" => "Windows",
@@ -880,6 +886,23 @@ mod connector_tests {
                     .starts_with("Cannot read daemon state:")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod build_info_tests {
+    #[test]
+    fn embeds_well_formed_build_info() {
+        let commit = env!("AGENTDESKTOP_GIT_COMMIT");
+        let date = env!("AGENTDESKTOP_COMMIT_DATE");
+        let version = env!("AGENTDESKTOP_BUILD_VERSION");
+        println!("version={version} commit={commit} commit_date={date}");
+
+        assert!(!version.is_empty());
+        assert!(!version.contains('+'));
+        assert!(commit.is_empty() || commit.len() == 40);
+        assert!(commit.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(date.is_empty() || (date.len() == 10 && date.as_bytes()[4] == b'-'));
     }
 }
 

@@ -119,6 +119,10 @@ export type Overview = {
 
 export type ControllerSettings = {
   version: string;
+  /** Full commit sha, when the controller reports one. */
+  commit?: string;
+  /** Commit date as `YYYY-MM-DD`, when the controller reports one. */
+  commit_date?: string;
   fleet_listen: string;
   admin_listen: string;
   oidc_enabled: boolean;

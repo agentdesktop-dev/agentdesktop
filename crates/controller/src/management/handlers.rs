@@ -152,6 +152,10 @@ pub(super) struct SettingsResponse {
     #[serde(flatten)]
     settings: Settings,
     version: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    commit: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    commit_date: &'static str,
 }
 
 pub(super) async fn settings(
@@ -166,7 +170,9 @@ pub(super) async fn settings(
     .await?;
     Ok(Json(SettingsResponse {
         settings: state.settings,
-        version: agentdesktop_core::VERSION,
+        version: crate::BUILD_VERSION,
+        commit: env!("AGENTDESKTOP_GIT_COMMIT"),
+        commit_date: env!("AGENTDESKTOP_COMMIT_DATE"),
     }))
 }
 
