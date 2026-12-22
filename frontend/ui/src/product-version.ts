@@ -1,6 +1,3 @@
-export const RELEASES_URL =
-  "https://github.com/agentdesktop-dev/agentdesktop/releases";
-
 export type ProductVersionKind = "unknown" | "local" | "nightly" | "release";
 
 export interface ProductVersion {
@@ -9,8 +6,6 @@ export interface ProductVersion {
   version: string;
   /** Text to show, with a `v` before a numeric version. */
   label: string;
-  /** Release notes for a published release; null otherwise. */
-  releaseNotesUrl: string | null;
 }
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -23,7 +18,7 @@ export function parseProductVersion(
 ): ProductVersion {
   const trimmed = raw?.trim() ?? "";
   if (!trimmed || trimmed.toLowerCase() === "unknown") {
-    return { kind: "unknown", version: "", label: "", releaseNotesUrl: null };
+    return { kind: "unknown", version: "", label: "" };
   }
   const version = /^v\d/i.test(trimmed) ? trimmed.slice(1) : trimmed;
   const label = /^\d/.test(version) ? `v${version}` : version;
@@ -32,11 +27,5 @@ export function parseProductVersion(
     : !SEMVER.test(version) || LOCAL.test(version)
       ? "local"
       : "release";
-  return {
-    kind,
-    version,
-    label,
-    releaseNotesUrl:
-      kind === "release" ? `${RELEASES_URL}/tag/v${version}` : null,
-  };
+  return { kind, version, label };
 }
