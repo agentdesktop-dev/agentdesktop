@@ -1,9 +1,11 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
 };
 
+use agentdesktop_core::config::ControllerDaemonConfig;
 use agentdesktop_proto::fleet::DaemonConfig;
 use anyhow::Context;
 use notify::{Event, EventKind, RecursiveMode};
@@ -11,27 +13,112 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
+use crate::assignments::{self, DEFAULT_NAME, DeviceFacts, Selector};
+
+/// The daemon configurations the controller serves under one revision: the
+/// default one, and the named ones assigned to devices by selectors.
+pub struct DaemonConfigSet {
+    default: DaemonConfig,
+    assignments: Vec<Assignment>,
+    /// Identifies the whole set, so an unchanged reload is not published.
+    fingerprint: Vec<u8>,
+}
+
+/// A named configuration and the devices it is assigned to.
+pub struct Assignment {
+    pub name: String,
+    pub selector: Selector,
+    pub config: DaemonConfig,
+}
+
+impl DaemonConfigSet {
+    /// One configuration for every device.
+    pub fn single(default: DaemonConfig) -> Self {
+        Self::new(default, Vec::new())
+    }
+
+    /// `assignments` must carry the revision of `default`.
+    pub fn new(default: DaemonConfig, assignments: Vec<Assignment>) -> Self {
+        let mut hasher = Sha256::new();
+        let mut part = |bytes: &[u8]| {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        };
+        part(&default.sha256);
+        for assignment in &assignments {
+            part(assignment.name.as_bytes());
+            part(assignment.selector.source().as_bytes());
+            part(&assignment.config.sha256);
+        }
+        let fingerprint = hasher.finalize().to_vec();
+        Self {
+            default,
+            assignments,
+            fingerprint,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.default.revision
+    }
+
+    pub fn default_config(&self) -> &DaemonConfig {
+        &self.default
+    }
+
+    pub fn assignments(&self) -> &[Assignment] {
+        &self.assignments
+    }
+
+    /// Whether a device's assignment can depend on the user signed in on it.
+    pub fn reads_user(&self) -> bool {
+        self.assignments
+            .iter()
+            .any(|assignment| assignment.selector.reads_user())
+    }
+
+    /// The name and configuration of the first assignment that matches the
+    /// device, else the default configuration.
+    pub fn assign(&self, facts: &DeviceFacts) -> (&str, &DaemonConfig) {
+        self.assignments
+            .iter()
+            .find(|assignment| assignment.selector.matches(facts))
+            .map_or((DEFAULT_NAME, &self.default), |assignment| {
+                (assignment.name.as_str(), &assignment.config)
+            })
+    }
+}
+
 /// Live, last-known-good daemon configuration shared by controller surfaces.
 #[derive(Clone)]
 pub struct DaemonConfigStore {
-    sender: watch::Sender<Option<DaemonConfig>>,
+    sender: watch::Sender<Option<Arc<DaemonConfigSet>>>,
     reload_error: Arc<RwLock<Option<String>>>,
 }
 
 impl DaemonConfigStore {
     pub fn new(initial: Option<DaemonConfig>) -> Self {
-        let (sender, _) = watch::channel(initial);
+        Self::with_set(initial.map(DaemonConfigSet::single))
+    }
+
+    pub fn with_set(initial: Option<DaemonConfigSet>) -> Self {
+        let (sender, _) = watch::channel(initial.map(Arc::new));
         Self {
             sender,
             reload_error: Arc::new(RwLock::new(None)),
         }
     }
 
+    /// The default configuration: the one for devices no assignment matches.
     pub fn current(&self) -> Option<DaemonConfig> {
+        self.sender.borrow().as_ref().map(|set| set.default.clone())
+    }
+
+    pub fn current_set(&self) -> Option<Arc<DaemonConfigSet>> {
         self.sender.borrow().clone()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<Option<DaemonConfig>> {
+    pub fn subscribe(&self) -> watch::Receiver<Option<Arc<DaemonConfigSet>>> {
         self.sender.subscribe()
     }
 
@@ -43,15 +130,20 @@ impl DaemonConfigStore {
     }
 
     pub(crate) fn publish(&self, next: DaemonConfig) -> bool {
+        self.publish_set(DaemonConfigSet::single(next))
+    }
+
+    pub(crate) fn publish_set(&self, next: DaemonConfigSet) -> bool {
         self.clear_error();
         self.sender.send_if_modified(|current| {
             if current.as_ref().is_some_and(|current| {
-                current.revision > next.revision
-                    || (current.revision == next.revision && current.sha256 == next.sha256)
+                current.revision() > next.revision()
+                    || (current.revision() == next.revision()
+                        && current.fingerprint == next.fingerprint)
             }) {
                 return false;
             }
-            *current = Some(next);
+            *current = Some(Arc::new(next));
             true
         })
     }
@@ -92,30 +184,102 @@ pub(crate) fn from_database(revision: i64, yaml: String) -> anyhow::Result<Daemo
     })
 }
 
-/// Watches a daemon-configuration file and publishes validated changes.
+/// The files a file-mode controller serves daemon configurations from.
+#[derive(Clone, Debug)]
+pub struct FileSource {
+    /// The default configuration.
+    pub path: PathBuf,
+    pub revision: u64,
+    /// The assignments file, if any. Configuration paths in it are resolved
+    /// from its directory.
+    pub assignments_path: Option<PathBuf>,
+}
+
+impl FileSource {
+    pub fn new(config: &ControllerDaemonConfig) -> Option<Self> {
+        Some(Self {
+            path: config.path.clone()?,
+            revision: config.file_revision(),
+            assignments_path: config.assignments_path.clone(),
+        })
+    }
+}
+
+/// Loads and validates the default configuration, the assignments file and
+/// every configuration it names. All of them, or none, are served.
+pub fn load_set(source: &FileSource) -> anyhow::Result<DaemonConfigSet> {
+    load_set_from(source, &mut Vec::new())
+}
+
+/// [`load_set`], adding to `files` each file it reads, also when one of them
+/// fails, so the watcher can follow the files it may have to read again.
+fn load_set_from(source: &FileSource, files: &mut Vec<PathBuf>) -> anyhow::Result<DaemonConfigSet> {
+    files.push(source.path.clone());
+    let default = load(&source.path, source.revision)?;
+    let Some(assignments_path) = &source.assignments_path else {
+        return Ok(DaemonConfigSet::single(default));
+    };
+    files.push(assignments_path.clone());
+    let contents = std::fs::read_to_string(assignments_path).with_context(|| {
+        format!(
+            "read daemon configuration assignments from {}",
+            assignments_path.display()
+        )
+    })?;
+    let specs = assignments::parse(&contents).with_context(|| {
+        format!(
+            "load daemon configuration assignments from {}",
+            assignments_path.display()
+        )
+    })?;
+    let directory = assignments_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut loaded = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let path = directory.join(&spec.path);
+        files.push(path.clone());
+        let config = load(&path, source.revision)
+            .with_context(|| format!("load the configuration of assignment {:?}", spec.name))?;
+        loaded.push(Assignment {
+            name: spec.name,
+            selector: spec.selector,
+            config,
+        });
+    }
+    Ok(DaemonConfigSet::new(default, loaded))
+}
+
+/// Watches the files of a [`FileSource`] and publishes validated changes.
 ///
-/// The parent directory is always watched so atomic replacement continues to
-/// work after an inode watch is invalidated. Each debounced batch also
-/// re-resolves symlinks, covering Kubernetes projected-volume rotations.
-pub fn watch(path: PathBuf, revision: u64, store: DaemonConfigStore) -> anyhow::Result<()> {
-    let path = normalize_watch_path(&path)?;
-    let parent = path
-        .parent()
-        .context("daemon configuration path has no parent")?
-        .to_path_buf();
+/// The parent directory of each file is always watched so atomic replacement
+/// continues to work after an inode watch is invalidated. Each debounced batch
+/// also re-resolves symlinks, covering Kubernetes projected-volume rotations.
+/// A change to any of the files reloads all of them.
+pub fn watch(source: FileSource, store: DaemonConfigStore) -> anyhow::Result<()> {
     let (event_sender, mut events) = mpsc::unbounded_channel();
     let mut watcher =
         notify_debouncer_full::new_debouncer(Duration::from_millis(250), None, move |result| {
             let _ = event_sender.send(result);
         })
         .context("create daemon configuration watcher")?;
-
-    watcher
-        .watch(&parent, RecursiveMode::NonRecursive)
-        .with_context(|| format!("watch daemon configuration directory {}", parent.display()))?;
-    info!(path = %path.display(), "watching daemon configuration");
+    let mut watch_directory = move |directory: &Path| {
+        watcher
+            .watch(directory, RecursiveMode::NonRecursive)
+            .with_context(|| {
+                format!(
+                    "watch daemon configuration directory {}",
+                    directory.display()
+                )
+            })
+    };
+    let mut watched = WatchedFiles::default();
+    // The files may have changed since they were loaded at startup, so load
+    // them again once they are watched.
+    let mut files = Vec::new();
+    let loaded = load_set_from(&source, &mut files);
+    watched.update(&mut watch_directory, &files)?;
+    reloaded(&source, &store, loaded);
+    info!(path = %source.path.display(), assignments = ?source.assignments_path, "watching daemon configuration");
     tokio::spawn(async move {
-        let mut target = resolve_target(&path);
         while let Some(result) = events.recv().await {
             let batch = match result {
                 Ok(batch) => batch,
@@ -124,44 +288,117 @@ pub fn watch(path: PathBuf, revision: u64, store: DaemonConfigStore) -> anyhow::
                     continue;
                 }
             };
-            let next_target = resolve_target(&path);
-            let target_rotated = target != next_target;
-            let relevant = target_rotated
+            if !watched.changed_by(&batch) {
+                continue;
+            }
+            let mut files = Vec::new();
+            let loaded = load_set_from(&source, &mut files);
+            if let Err(error) = watched.update(&mut watch_directory, &files) {
+                warn!(error = %format!("{error:#}"), "could not watch a daemon configuration directory");
+            }
+            reloaded(&source, &store, loaded);
+        }
+    });
+    Ok(())
+}
+
+fn reloaded(
+    source: &FileSource,
+    store: &DaemonConfigStore,
+    loaded: anyhow::Result<DaemonConfigSet>,
+) {
+    match loaded {
+        Ok(set) => {
+            let assignments = set.assignments().len();
+            if store.publish_set(set) {
+                info!(path = %source.path.display(), revision = source.revision, assignments, "reloaded daemon configuration");
+            }
+        }
+        Err(error) => {
+            store.record_error(&error);
+            error!(
+                path = %source.path.display(),
+                error = %format!("{error:#}"),
+                "failed to reload daemon configuration; retaining last good configuration"
+            );
+        }
+    }
+}
+
+/// The files a watcher follows, with the target each resolved to, and the
+/// directories it watches.
+#[derive(Default)]
+struct WatchedFiles {
+    files: Vec<(PathBuf, Option<PathBuf>)>,
+    directories: HashSet<PathBuf>,
+}
+
+impl WatchedFiles {
+    /// Follows `files` from now on, watching the directories not yet
+    /// watched. Fails on the first directory that cannot be watched; a file
+    /// whose directory does not exist is skipped.
+    fn update(
+        &mut self,
+        watch_directory: &mut impl FnMut(&Path) -> anyhow::Result<()>,
+        files: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let mut followed = Vec::with_capacity(files.len());
+        let mut first_error = None;
+        for (index, file) in files.iter().enumerate() {
+            let path = match normalize_watch_path(file) {
+                Ok(path) => path,
+                // The default configuration's directory has to exist.
+                Err(error) if index == 0 => return Err(error),
+                Err(_) => continue,
+            };
+            if followed.iter().any(|(known, _)| known == &path) {
+                continue;
+            }
+            let parent = path
+                .parent()
+                .context("daemon configuration path has no parent")?
+                .to_path_buf();
+            if !self.directories.contains(&parent) {
+                match watch_directory(&parent) {
+                    Ok(()) => {
+                        self.directories.insert(parent);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            let target = resolve_target(&path);
+            followed.push((path, target));
+        }
+        self.files = followed;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Whether `batch` may have changed one of the files, and resolves each
+    /// file's target again.
+    fn changed_by(&mut self, batch: &[notify_debouncer_full::DebouncedEvent]) -> bool {
+        let mut changed = batch.iter().any(|event| {
+            self.directories
+                .iter()
+                .any(|directory| directory_structure_changed(&event.event, directory))
+        });
+        for (path, target) in &mut self.files {
+            let next_target = resolve_target(path);
+            changed = changed
+                || *target != next_target
                 || batch.iter().any(|event| {
                     event_triggers_reload(
                         &event.event,
-                        &path,
+                        path,
                         target.as_deref(),
                         next_target.as_deref(),
                     )
-                })
-                || batch
-                    .iter()
-                    .any(|event| directory_structure_changed(&event.event, &parent));
-            target = next_target;
-            if !relevant {
-                continue;
-            }
-
-            match load(&path, revision) {
-                Ok(config) => {
-                    if store.publish(config) {
-                        info!(path = %path.display(), revision, "reloaded daemon configuration");
-                    }
-                }
-                Err(error) => {
-                    store.record_error(&error);
-                    error!(
-                        path = %path.display(),
-                        error = %format!("{error:#}"),
-                        "failed to reload daemon configuration; retaining last good configuration"
-                    );
-                }
-            }
+                });
+            *target = next_target;
         }
-        drop(watcher);
-    });
-    Ok(())
+        changed
+    }
 }
 
 pub fn load(path: &Path, revision: u64) -> anyhow::Result<DaemonConfig> {
@@ -283,6 +520,175 @@ mod tests {
         }
     }
 
+    fn temporary_directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "agentdesktop-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(directory.join("groups")).expect("create test directory");
+        // Watch events name canonical paths (/private/var on macOS).
+        std::fs::canonicalize(directory).expect("canonical test directory")
+    }
+
+    fn write(path: &Path, contents: &str) {
+        let staged = path.with_extension("tmp");
+        std::fs::write(&staged, contents).expect("write staged file");
+        std::fs::rename(&staged, path).expect("replace file");
+    }
+
+    fn names(set: &DaemonConfigSet) -> Vec<&str> {
+        set.assignments()
+            .iter()
+            .map(|assignment| assignment.name.as_str())
+            .collect()
+    }
+
+    const ASSIGNMENTS: &str = r#"
+assignments:
+  - name: pilot
+    match: device.labels.?ring.orValue("") == "pilot"
+    path: groups/pilot.yaml
+  - name: next
+    match: device.bucket < 10
+    path: /ABSOLUTE/next.yaml
+"#;
+
+    #[test]
+    fn loads_the_default_the_assignments_and_their_configurations() {
+        let directory = temporary_directory("config-set");
+        let default = directory.join("daemon.yaml");
+        let assignments = directory.join("assignments.yaml");
+        write(&default, "programs: {}\n");
+        write(
+            &directory.join("groups/pilot.yaml"),
+            "programs:\n  claudeCode: {}\n",
+        );
+        write(&directory.join("next.yaml"), "programs:\n  codex: {}\n");
+        let contents = ASSIGNMENTS.replace("/ABSOLUTE", &directory.display().to_string());
+        write(&assignments, &contents);
+        let source = FileSource {
+            path: default.clone(),
+            revision: 4,
+            assignments_path: Some(assignments.clone()),
+        };
+
+        let set = load_set(&source).expect("load the set");
+        assert_eq!(set.revision(), 4);
+        assert_eq!(names(&set), ["pilot", "next"]);
+        assert!(set.assignments().iter().all(|a| a.config.revision == 4));
+        assert_eq!(
+            set.assignments()[0].config.yaml,
+            b"programs:\n  claudeCode: {}\n"
+        );
+        assert!(!set.reads_user());
+
+        // Without an assignments file, one configuration for every device.
+        let single = load_set(&FileSource {
+            assignments_path: None,
+            ..source.clone()
+        })
+        .expect("load the default alone");
+        assert!(single.assignments().is_empty());
+
+        // Every configuration is validated; any failure fails the whole set.
+        let error = |source: &FileSource| format!("{:#}", load_set(source).err().expect("fails"));
+        write(&directory.join("groups/pilot.yaml"), "programs: [");
+        assert!(error(&source).contains(r#"assignment "pilot""#));
+        write(&directory.join("groups/pilot.yaml"), "programs: {}\n");
+        std::fs::remove_file(directory.join("next.yaml")).unwrap();
+        assert!(error(&source).contains(r#"assignment "next""#));
+        write(
+            &assignments,
+            "assignments:\n  - name: default\n    match: 'true'\n    path: daemon.yaml\n",
+        );
+        assert!(error(&source).contains("reserved"));
+        std::fs::remove_file(&assignments).unwrap();
+        assert!(error(&source).contains("read daemon configuration assignments"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn watches_the_assignments_and_their_configurations() {
+        let directory = temporary_directory("config-set-watch");
+        let default = directory.join("daemon.yaml");
+        let assignments = directory.join("assignments.yaml");
+        let pilot = directory.join("groups/pilot.yaml");
+        write(&default, "programs: {}\n");
+        write(&pilot, "programs:\n  claudeCode: {}\n");
+        write(
+            &assignments,
+            "assignments:\n  - name: pilot\n    match: 'device.bucket < 10'\n    path: groups/pilot.yaml\n",
+        );
+        let source = FileSource {
+            path: default.clone(),
+            revision: 2,
+            assignments_path: Some(assignments.clone()),
+        };
+        let store = DaemonConfigStore::with_set(Some(load_set(&source).expect("initial set")));
+        watch(source, store.clone()).expect("start watcher");
+        sleep(Duration::from_millis(50)).await;
+        let pilot_sha = |store: &DaemonConfigStore| {
+            store.current_set().unwrap().assignments()[0]
+                .config
+                .sha256
+                .clone()
+        };
+        let initial = pilot_sha(&store);
+
+        // A change to an assigned configuration, in a subdirectory.
+        let mut updates = store.subscribe();
+        write(&pilot, "programs:\n  codex: {}\n");
+        timeout(Duration::from_secs(3), updates.changed())
+            .await
+            .expect("reload after the assigned configuration changed")
+            .unwrap();
+        assert_ne!(pilot_sha(&store), initial);
+
+        // A broken assignments file keeps the last good set.
+        write(
+            &assignments,
+            "assignments:\n  - name: pilot\n    match: 'device.'\n    path: groups/pilot.yaml\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store.reload_error().is_none() && Instant::now() < deadline {
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(store.reload_error().unwrap().contains("invalid match"));
+        assert_eq!(names(&store.current_set().unwrap()), ["pilot"]);
+
+        // A new assignment whose configuration is in a directory not yet watched.
+        std::fs::create_dir(directory.join("teams")).unwrap();
+        write(&directory.join("teams/sales.yaml"), "programs: {}\n");
+        updates.borrow_and_update();
+        write(
+            &assignments,
+            "assignments:\n  - name: sales\n    match: '\"sales\" in user.claims.?groups.orValue([])'\n    path: teams/sales.yaml\n  - name: pilot\n    match: 'device.bucket < 10'\n    path: groups/pilot.yaml\n",
+        );
+        timeout(Duration::from_secs(3), updates.changed())
+            .await
+            .expect("reload after the assignments changed")
+            .unwrap();
+        let set = store.current_set().unwrap();
+        assert_eq!(names(&set), ["sales", "pilot"]);
+        assert!(set.reads_user());
+        assert!(store.reload_error().is_none());
+
+        // ...and that directory is watched from now on.
+        updates.borrow_and_update();
+        write(
+            &directory.join("teams/sales.yaml"),
+            "programs:\n  codex: {}\n",
+        );
+        timeout(Duration::from_secs(3), updates.changed())
+            .await
+            .expect("reload after a configuration in the new directory changed")
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[tokio::test]
     async fn watches_atomic_replacements_and_retains_last_good_config() {
         let directory = std::env::temp_dir().join(format!(
@@ -296,7 +702,12 @@ mod tests {
         let initial = load(&path, 7).expect("load initial config");
         let initial_hash = initial.sha256.clone();
         let store = DaemonConfigStore::new(Some(initial));
-        watch(path.clone(), 7, store.clone()).expect("start watcher");
+        let source = FileSource {
+            path: path.clone(),
+            revision: 7,
+            assignments_path: None,
+        };
+        watch(source, store.clone()).expect("start watcher");
         sleep(Duration::from_millis(50)).await;
 
         let invalid = directory.join("invalid.tmp");

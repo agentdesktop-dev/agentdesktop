@@ -304,6 +304,13 @@
       "description": "Controller-owned daemon configuration source and revision.",
       "type": "object",
       "properties": {
+        "assignmentsPath": {
+          "description": "Path to a watched YAML file that assigns other daemon configurations\nto devices, by CEL selectors over the device and its user. A device\nthat matches no assignment gets the configuration at `path`.\n\nApplies to file mode only. Relative paths are resolved from the\ncontroller configuration directory; the configuration paths inside\nthe file are resolved from the file's own directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "database": {
           "description": "Store the fleet configuration in the controller database.",
           "anyOf": [

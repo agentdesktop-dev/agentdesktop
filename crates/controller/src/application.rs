@@ -41,9 +41,13 @@ pub async fn run(
     let limits = FleetLimits::from_config(&config.fleet_listener.limits)?;
     let metrics = Metrics::new(config.metrics_listener.as_ref())?;
     let tls = config.tls.files();
+    let file_source = config
+        .daemon_config
+        .as_ref()
+        .and_then(daemon_config::FileSource::new);
     let (daemon_config, daemon_config_source) = match &config.daemon_config {
-        Some(daemon) if let Some(path) = &daemon.path => (
-            DaemonConfigStore::new(Some(daemon_config::load(path, daemon.file_revision())?)),
+        Some(_) if let Some(source) = &file_source => (
+            DaemonConfigStore::with_set(Some(daemon_config::load_set(source)?)),
             DaemonConfigSource::File,
         ),
         Some(daemon) if let Some(database_config) = &daemon.database => (
@@ -54,8 +58,8 @@ pub async fn run(
         None => (DaemonConfigStore::new(None), DaemonConfigSource::None),
     };
     if let Some(daemon) = &config.daemon_config {
-        if let Some(path) = &daemon.path {
-            daemon_config::watch(path.clone(), daemon.file_revision(), daemon_config.clone())?;
+        if let Some(source) = file_source {
+            daemon_config::watch(source, daemon_config.clone())?;
         } else if daemon.database.is_some() {
             spawn_database_daemon_config_poller(database.clone(), daemon_config.clone());
         }

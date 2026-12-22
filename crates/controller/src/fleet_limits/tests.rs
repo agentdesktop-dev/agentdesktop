@@ -2302,7 +2302,10 @@ mod fleet_service {
         until_open_at_most,
     };
     use crate::{
-        daemon_config::DaemonConfigStore, database::Database, oidc::OidcProvider,
+        assignments::Selector,
+        daemon_config::{Assignment, DaemonConfigSet, DaemonConfigStore},
+        database::Database,
+        oidc::OidcProvider,
         service::FleetAgentService,
     };
 
@@ -2426,10 +2429,15 @@ mod fleet_service {
         telemetry: Telemetry,
         idp: IdentityProvider,
         database: PathBuf,
+        devices: Database,
     }
 
     impl Controller {
         async fn start(limits: FleetLimits) -> Self {
+            Self::start_with(limits, DaemonConfigStore::new(Some(configuration()))).await
+        }
+
+        async fn start_with(limits: FleetLimits, daemon_config: DaemonConfigStore) -> Self {
             let idp = IdentityProvider::start().await;
             let database = std::env::temp_dir().join(format!(
                 "agentdesktop-fleet-service-{}-{}.db",
@@ -2446,8 +2454,8 @@ mod fleet_service {
             let telemetry = Telemetry::new().unwrap();
             let service = FleetAgentService::new(
                 Some(idp.client().await),
-                devices,
-                DaemonConfigStore::new(Some(configuration())),
+                devices.clone(),
+                daemon_config,
                 None,
                 None,
                 &limits,
@@ -2459,6 +2467,7 @@ mod fleet_service {
                 telemetry,
                 idp,
                 database,
+                devices,
             }
         }
 
@@ -2481,6 +2490,25 @@ mod fleet_service {
 
         fn enrollment(&self) -> Enrollment {
             Enrollment(self.service.clone())
+        }
+
+        fn service_database(&self) -> &Database {
+            &self.devices
+        }
+
+        /// Replaces the identity provider claims stored for `DEVICE_ID`'s
+        /// user, as a new sign-in would.
+        async fn set_idp_claims(&self, claims: &str) {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.database.display()))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE devices SET idp_claims_json = $1 WHERE id = $2")
+                .bind(claims)
+                .bind(DEVICE_ID)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
         }
     }
 
@@ -2563,8 +2591,21 @@ mod fleet_service {
         bounded(until_open_at_most(&connections, 0)).await;
     }
 
-    /// Calls `Connect` as `DEVICE_ID`. The session lasts until the returned
-    /// sender is dropped.
+    /// The hello `DEVICE_ID` sends when its session opens.
+    fn hello() -> AgentMessage {
+        AgentMessage {
+            message: Some(agentdesktop_proto::fleet::agent_message::Message::Hello(
+                agentdesktop_proto::fleet::Hello {
+                    device_id: DEVICE_ID.to_owned(),
+                    hostname: "host".to_owned(),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    /// Calls `Connect` as `DEVICE_ID` and sends its hello. The session lasts
+    /// until the returned sender is dropped.
     async fn connect(
         address: SocketAddr,
         pki: &Pki,
@@ -2572,7 +2613,23 @@ mod fleet_service {
         mpsc::Sender<AgentMessage>,
         Result<Streaming<ControllerMessage>, Status>,
     ) {
+        // The controller sends the configuration after the device's hello.
+        connect_with(address, pki, Some(hello())).await
+    }
+
+    /// Calls `Connect` as `DEVICE_ID`, first sending `first`, if any.
+    async fn connect_with(
+        address: SocketAddr,
+        pki: &Pki,
+        first: Option<AgentMessage>,
+    ) -> (
+        mpsc::Sender<AgentMessage>,
+        Result<Streaming<ControllerMessage>, Status>,
+    ) {
         let (outbound, receiver) = mpsc::channel::<AgentMessage>(1);
+        if let Some(first) = first {
+            outbound.send(first).await.expect("queue the first message");
+        }
         let mut request = Request::new(ReceiverStream::new(receiver));
         request
             .metadata_mut()
@@ -2599,6 +2656,158 @@ mod fleet_service {
             "the session ended before its configuration"
         );
         (outbound, session)
+    }
+
+    /// Configurations by name, under revision 1, assigned in order by the
+    /// selectors; `default` goes to devices that match none.
+    fn assigned(default: &str, assignments: &[(&str, &str, &str)]) -> DaemonConfigSet {
+        use sha2::{Digest, Sha256};
+
+        let config = |yaml: &str| DaemonConfig {
+            revision: 1,
+            yaml: yaml.as_bytes().to_vec(),
+            sha256: Sha256::digest(yaml.as_bytes()).to_vec(),
+        };
+        DaemonConfigSet::new(
+            config(default),
+            assignments
+                .iter()
+                .map(|(name, selector, yaml)| Assignment {
+                    name: (*name).to_owned(),
+                    selector: Selector::compile(selector).unwrap(),
+                    config: config(yaml),
+                })
+                .collect(),
+        )
+    }
+
+    fn hello_with_labels(labels: &[(&str, &str)]) -> AgentMessage {
+        let mut message = hello();
+        if let Some(agentdesktop_proto::fleet::agent_message::Message::Hello(hello)) =
+            &mut message.message
+        {
+            hello.labels = labels
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+        }
+        message
+    }
+
+    /// The YAML of the next message, which must be a configuration.
+    async fn next_configuration(session: &mut Streaming<ControllerMessage>) -> String {
+        use agentdesktop_proto::fleet::controller_message::Message;
+
+        let message = bounded(session.message())
+            .await
+            .expect("the session stays open")
+            .expect("the session stays open");
+        let Some(Message::DaemonConfig(config)) = message.message else {
+            panic!("expected a configuration, got {:?}", message.message);
+        };
+        String::from_utf8(config.yaml).unwrap()
+    }
+
+    async fn nothing_sent(session: &mut Streaming<ControllerMessage>) -> bool {
+        time::timeout(Duration::from_millis(300), session.message())
+            .await
+            .is_err()
+    }
+
+    async fn sent_name(controller: &Controller) -> Option<String> {
+        controller
+            .service_database()
+            .get_device(DEVICE_ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .daemon_config_name
+    }
+
+    /// A device gets nothing before its hello, then the configuration of the
+    /// first assignment it matches; it gets another one only when its own
+    /// changes, also when its user changes while it stays connected.
+    #[tokio::test]
+    async fn a_device_gets_the_configuration_assigned_to_it_after_its_hello() {
+        const PILOT: &str = r#"device.labels.?ring.orValue("") == "pilot""#;
+        const ENGINEERING: &str = r#""engineering" in user.claims.?groups.orValue([])"#;
+        let store = DaemonConfigStore::with_set(Some(assigned(
+            "default",
+            &[
+                ("pilot", PILOT, "pilot"),
+                ("engineering", ENGINEERING, "eng"),
+            ],
+        )));
+        let controller = Controller::start_with(FLEET_LIMITS, store.clone()).await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+
+        let (outbound, session) = connect_with(address, &pki, None).await;
+        let mut session = session.expect("open the session");
+        assert!(nothing_sent(&mut session).await, "sent before the hello");
+        assert_eq!(sent_name(&controller).await, None);
+
+        outbound
+            .send(hello_with_labels(&[("ring", "pilot")]))
+            .await
+            .unwrap();
+        assert_eq!(next_configuration(&mut session).await, "pilot");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("pilot"));
+
+        // Another assignment's configuration changes: nothing to send.
+        assert!(store.publish_set(assigned(
+            "default",
+            &[
+                ("pilot", PILOT, "pilot"),
+                ("engineering", ENGINEERING, "eng 2")
+            ],
+        )));
+        assert!(
+            nothing_sent(&mut session).await,
+            "resent an unchanged configuration"
+        );
+
+        // The device's own configuration changes.
+        assert!(store.publish_set(assigned(
+            "default",
+            &[
+                ("pilot", PILOT, "pilot 2"),
+                ("engineering", ENGINEERING, "eng 2")
+            ],
+        )));
+        assert_eq!(next_configuration(&mut session).await, "pilot 2");
+
+        // A new hello without the label: the device falls to the default.
+        outbound.send(hello_with_labels(&[])).await.unwrap();
+        assert_eq!(next_configuration(&mut session).await, "default");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("default"));
+
+        // Its user joins the engineering group while it stays connected.
+        controller
+            .set_idp_claims(r#"{"groups": ["engineering"]}"#)
+            .await;
+        controller.service.user_changed(DEVICE_ID);
+        assert_eq!(next_configuration(&mut session).await, "eng 2");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("engineering"));
+
+        // Another device's user changes: nothing to send.
+        controller.service.user_changed("another-device");
+        assert!(nothing_sent(&mut session).await);
+
+        // The same document under another name only renames the assignment.
+        assert!(store.publish_set(assigned(
+            "default",
+            &[("pilot", PILOT, "pilot 2"), ("eng", ENGINEERING, "eng 2")],
+        )));
+        assert!(nothing_sent(&mut session).await, "resent the same document");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("eng"));
+
+        // A new session gets its configuration again after its hello.
+        drop(outbound);
+        let (_outbound, session) = connect(address, &pki).await;
+        let mut session = session.expect("open the session");
+        assert_eq!(next_configuration(&mut session).await, "eng 2");
     }
 
     /// A device that opens a new `Connect` session closes its older one.
@@ -2689,7 +2898,8 @@ mod fleet_service {
         );
         let pki = pki();
         let (address, _) = serve_mtls_with(FLEET_LIMITS, &pki, follower).await;
-        let (_outbound, receiver) = mpsc::channel::<AgentMessage>(1);
+        let (outbound, receiver) = mpsc::channel::<AgentMessage>(1);
+        outbound.send(hello()).await.expect("queue the hello");
         let mut request = Request::new(ReceiverStream::new(receiver));
         request
             .metadata_mut()

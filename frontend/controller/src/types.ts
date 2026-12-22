@@ -45,6 +45,11 @@ export type Device = {
    * its local configuration file). As trustworthy as that file.
    */
   labels?: Record<string, string>;
+  /**
+   * Name of the daemon configuration the controller last sent the device: the
+   * assignment it matched, or `default`. Null until one is sent.
+   */
+  daemon_config_name?: string | null;
   config_revision: number | null;
   config_state: number | null;
   config_error: string | null;

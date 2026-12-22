@@ -1,4 +1,4 @@
-use std::{ops::ControlFlow, pin::Pin, time::Duration};
+use std::{ops::ControlFlow, pin::Pin, sync::Arc, time::Duration};
 
 use agentdesktop_proto::fleet::{
     AgentMessage, AttachUserRequest, AttachUserResponse, ConfigStatus, ControllerMessage,
@@ -11,7 +11,7 @@ use agentdesktop_proto::fleet::{
 use futures_core::Stream;
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{broadcast, mpsc, watch},
     time,
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -24,8 +24,9 @@ use agentdesktop_core::config::{LlmGatewayAuthentication, ProgramsConfig};
 use agentdesktop_usage::UsageError;
 
 use crate::{
+    assignments::DeviceFacts,
     audit::{Actor, AuditEvent, AuditLog, ChangeError, EventKind, Outcome, RequestInfo},
-    daemon_config::DaemonConfigStore,
+    daemon_config::{DaemonConfigSet, DaemonConfigStore},
     database::{Database, DevicePrincipal},
     device_ca::DeviceCertificateIssuer,
     enrollment_token::{EnrollmentToken, EnrollmentTokens},
@@ -60,6 +61,9 @@ pub struct FleetAgentService {
     enrollment: EnrollmentLimiter,
     device_streams: DeviceStreams,
     audit: AuditLog,
+    /// IDs of devices whose user just signed in or out, so their open
+    /// streams assign their configuration again.
+    user_changes: broadcast::Sender<String>,
 }
 
 impl FleetAgentService {
@@ -87,6 +91,7 @@ impl FleetAgentService {
             enrollment: EnrollmentLimiter::new(limits, metrics),
             device_streams: DeviceStreams::new(limits, metrics),
             fleet_metrics: FleetMetrics::disabled(),
+            user_changes: broadcast::channel(USER_CHANGES_CAPACITY).0,
         }
     }
 
@@ -106,6 +111,12 @@ impl FleetAgentService {
     pub fn with_fleet_metrics(mut self, fleet_metrics: FleetMetrics) -> Self {
         self.fleet_metrics = fleet_metrics;
         self
+    }
+
+    /// Tells the device's open stream, if any, that its user changed, so it
+    /// assigns the device's configuration again.
+    pub(crate) fn user_changed(&self, device_id: &str) {
+        let _ = self.user_changes.send(device_id.to_owned());
     }
 
     /// Tells devices that the controller collects gateway usage.
@@ -361,6 +372,9 @@ impl FleetAgent for FleetAgentService {
             enrolled: principal,
             fleet_metrics: self.fleet_metrics.clone(),
             access,
+            user_changes: self.user_changes.subscribe(),
+            facts: None,
+            sent: None,
         };
         tokio::spawn(session.run());
         Ok(Response::new(Box::pin(
@@ -370,8 +384,14 @@ impl FleetAgent for FleetAgentService {
     }
 }
 
-/// How often an open `Connect` stream checks its access token again.
+/// How often an open `Connect` stream checks its access token again. Streams
+/// whose assignment can depend on the user also reload the user then, to see
+/// a sign-in handled by another controller replica.
 const ACCESS_TOKEN_RECHECK: Duration = Duration::from_secs(5 * 60);
+
+/// Device user changes buffered for slow streams; a stream that falls behind
+/// assigns its configuration again.
+const USER_CHANGES_CAPACITY: usize = 256;
 
 /// A device's `Connect` session, run by its own task. The task owns the
 /// response stream: it ends when the device's request stream ends, the device
@@ -381,7 +401,7 @@ struct ConnectSession {
     device_id: String,
     stream: DeviceStream,
     responses: mpsc::Sender<Result<ControllerMessage, Status>>,
-    daemon_updates: watch::Receiver<Option<DaemonConfig>>,
+    daemon_updates: watch::Receiver<Option<Arc<DaemonConfigSet>>>,
     database: Database,
     /// How the device enrolled, as loaded when the stream opened.
     enrolled: DevicePrincipal,
@@ -389,6 +409,12 @@ struct ConnectSession {
     /// The identity provider and the access token the stream opened with.
     /// `None` for a device enrolled with a token.
     access: Option<(OidcProvider, String)>,
+    user_changes: broadcast::Receiver<String>,
+    /// The device's last `Hello` and what selectors see of it; `None` until
+    /// the `Hello` arrives. No configuration is sent before it.
+    facts: Option<(Hello, DeviceFacts)>,
+    /// Name, revision and SHA-256 of the configuration last sent.
+    sent: Option<(String, u64, Vec<u8>)>,
 }
 
 /// A device that passed [`FleetAgentService::authenticate_device_identity`].
@@ -401,23 +427,34 @@ struct AuthenticatedDevice<'a> {
 
 impl ConnectSession {
     async fn run(mut self) {
-        // Marked seen, so a change made since the subscription is sent once.
-        let current = self.daemon_updates.borrow_and_update().clone();
-        if let Some(config) = current
-            && self.send_config(config).is_break()
-        {
-            return;
-        }
+        // The configuration is assigned from the device's `Hello`, so nothing
+        // is sent before it arrives; a change made in the meantime is seen
+        // then.
+        self.daemon_updates.borrow_and_update();
         let mut recheck = time::interval(ACCESS_TOKEN_RECHECK);
         recheck.tick().await;
+        let mut user_changes_open = true;
         loop {
             let next = tokio::select! {
                 _ = self.responses.closed() => ControlFlow::Break(()),
                 changed = self.daemon_updates.changed() => match changed {
-                    Ok(()) => self.forward_config(),
+                    Ok(()) => self.send_assigned_config().await,
                     Err(_) => ControlFlow::Break(()),
                 },
-                _ = recheck.tick() => self.recheck_access_token().await,
+                _ = recheck.tick() => match self.recheck_access_token().await {
+                    ControlFlow::Continue(()) if self.assignment_reads_user() => {
+                        self.reassign().await
+                    }
+                    flow => flow,
+                },
+                changed = self.user_changes.recv(), if user_changes_open => match changed {
+                    Ok(device_id) if device_id != self.device_id => ControlFlow::Continue(()),
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => self.reassign().await,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        user_changes_open = false;
+                        ControlFlow::Continue(())
+                    }
+                },
                 // Waits while the device is over its message budget; the other
                 // branches keep running.
                 event = self.stream.next() => self.receive(event).await,
@@ -428,12 +465,68 @@ impl ConnectSession {
         }
     }
 
-    /// Sends the device the configuration that just changed.
-    fn forward_config(&mut self) -> ControlFlow<()> {
-        let config = self.daemon_updates.borrow_and_update().clone();
-        match config {
-            Some(config) => self.send_config(config),
-            None => ControlFlow::Continue(()),
+    fn assignment_reads_user(&self) -> bool {
+        self.daemon_updates
+            .borrow()
+            .as_ref()
+            .is_some_and(|set| set.reads_user())
+    }
+
+    /// Reloads the device's user and enrollment, then sends the device its
+    /// configuration if its assignment changed. Nothing before the `Hello`.
+    async fn reassign(&mut self) -> ControlFlow<()> {
+        let Some((hello, _)) = self.facts.take() else {
+            return ControlFlow::Continue(());
+        };
+        self.facts = Some(self.device_facts(hello).await);
+        self.send_assigned_config().await
+    }
+
+    /// What selectors see of the device. The principal is loaded again,
+    /// since the device's user may have changed since the stream opened.
+    async fn device_facts(&self, hello: Hello) -> (Hello, DeviceFacts) {
+        let facts = match self.database.device_principal(&self.device_id).await {
+            Ok(principal) => DeviceFacts::new(&self.device_id, &hello, &principal),
+            Err(error) => {
+                warn!(%error, device_id = %self.device_id, "could not reload the device principal; assigning the configuration from the one loaded at connect");
+                DeviceFacts::new(&self.device_id, &hello, &self.enrolled)
+            }
+        };
+        (hello, facts)
+    }
+
+    /// Sends the device the configuration assigned to it, unless it was the
+    /// last one sent, and records the assignment's name.
+    async fn send_assigned_config(&mut self) -> ControlFlow<()> {
+        let set = self.daemon_updates.borrow_and_update().clone();
+        let (Some(set), Some((_, facts))) = (set, &self.facts) else {
+            return ControlFlow::Continue(());
+        };
+        let (name, config) = set.assign(facts);
+        let unchanged = |(sent_name, revision, sha256): &(String, u64, Vec<u8>)| {
+            (*revision == config.revision && *sha256 == config.sha256)
+                .then_some(sent_name.as_str() == name)
+        };
+        let resend = match self.sent.as_ref().and_then(unchanged) {
+            Some(true) => return ControlFlow::Continue(()),
+            // The same document under another name: only the name changed.
+            Some(false) => false,
+            None => true,
+        };
+        // Recorded first, so whoever sees the device's configuration change
+        // also sees its name.
+        if let Err(error) = self
+            .database
+            .set_device_daemon_config_name(&self.device_id, name)
+            .await
+        {
+            warn!(%error, device_id = %self.device_id, "could not record the configuration sent to the device");
+        }
+        self.sent = Some((name.to_owned(), config.revision, config.sha256.clone()));
+        if resend {
+            self.send_config(config.clone())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 
@@ -481,7 +574,7 @@ impl ConnectSession {
         }
     }
 
-    async fn receive(&self, event: StreamEvent<AgentMessage>) -> ControlFlow<()> {
+    async fn receive(&mut self, event: StreamEvent<AgentMessage>) -> ControlFlow<()> {
         match event {
             StreamEvent::Message(message) => self.store(message).await,
             StreamEvent::Superseded => {
@@ -498,13 +591,18 @@ impl ConnectSession {
         }
     }
 
-    /// Stores a message from the device. A hello must pass [`check_hello`].
-    async fn store(&self, message: AgentMessage) -> ControlFlow<()> {
-        if let Some(agent_message::Message::Hello(hello)) = &message.message
-            && let Err(status) = check_hello(&self.device_id, hello)
-        {
-            return self.close(status);
-        }
+    /// Stores a message from the device. A hello must pass [`check_hello`],
+    /// and is followed by the device's configuration.
+    async fn store(&mut self, message: AgentMessage) -> ControlFlow<()> {
+        let hello = match &message.message {
+            Some(agent_message::Message::Hello(hello)) => {
+                if let Err(status) = check_hello(&self.device_id, hello) {
+                    return self.close(status);
+                }
+                Some(hello.clone())
+            }
+            _ => None,
+        };
         let message_type = message_type(&message);
         let stored = handle_agent_message(
             &self.database,
@@ -520,6 +618,10 @@ impl ConnectSession {
         if let Err(error) = stored {
             error!(%error, device_id = %self.device_id, "failed to store device state");
             return ControlFlow::Break(());
+        }
+        if let Some(hello) = hello {
+            self.facts = Some(self.device_facts(hello).await);
+            return self.send_assigned_config().await;
         }
         ControlFlow::Continue(())
     }
@@ -658,6 +760,7 @@ impl FleetAgentService {
             .set_device_user(device_id, Some(&user))
             .await
             .map_err(internal)?;
+        self.user_changed(device_id);
         info!(
             device_id,
             user_issuer = %user.issuer,
@@ -673,6 +776,7 @@ impl FleetAgentService {
             .set_device_user(device_id, None)
             .await
             .map_err(internal)?;
+        self.user_changed(device_id);
         info!(device_id, "signed out user on device");
         Ok(())
     }

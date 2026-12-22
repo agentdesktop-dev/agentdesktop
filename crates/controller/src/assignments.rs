@@ -1,0 +1,446 @@
+//! Assigning named daemon configurations to devices with CEL selectors.
+//!
+//! The assignments file lists named configurations in order, each with a CEL
+//! expression over two variables, `device` and `user`. A device gets the
+//! configuration of the first assignment whose expression evaluates to
+//! `true`, and the default configuration (named [`DEFAULT_NAME`]) when none
+//! does. An expression that fails, for example because it reads a key the
+//! device does not have, does not match.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
+
+use agentdesktop_proto::fleet::Hello;
+use anyhow::{Context as _, anyhow, bail};
+use cel::{Context, Env, Program, Value};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tracing::debug;
+
+use crate::database::DevicePrincipal;
+
+/// Name of the configuration a device gets when it matches no assignment.
+pub const DEFAULT_NAME: &str = "default";
+/// The most assignments one file may hold.
+pub const MAX_ASSIGNMENTS: usize = 256;
+const MAX_NAME_CHARS: usize = 63;
+/// The variables a selector may read.
+const VARIABLES: [&str; 2] = ["device", "user"];
+
+static ENV: LazyLock<Arc<Env>> = LazyLock::new(|| Arc::new(Env::stdlib()));
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssignmentsFile {
+    #[serde(default)]
+    assignments: Vec<AssignmentEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssignmentEntry {
+    name: String,
+    #[serde(rename = "match")]
+    selector: String,
+    path: PathBuf,
+}
+
+/// One entry of the assignments file, with its selector compiled and its
+/// configuration path as written (relative paths are resolved by the caller).
+pub struct AssignmentSpec {
+    pub name: String,
+    pub selector: Selector,
+    pub path: PathBuf,
+}
+
+/// Parses and checks an assignments file: unique, well-formed names other
+/// than [`DEFAULT_NAME`], and selectors that compile and only read `device`
+/// and `user`.
+pub fn parse(contents: &str) -> anyhow::Result<Vec<AssignmentSpec>> {
+    let file: AssignmentsFile = agentdesktop_core::serdes::yamlviajson::from_str(contents)
+        .context("parse daemon configuration assignments")?;
+    if file.assignments.len() > MAX_ASSIGNMENTS {
+        bail!("at most {MAX_ASSIGNMENTS} assignments are allowed");
+    }
+    let mut names = HashSet::new();
+    file.assignments
+        .into_iter()
+        .map(|entry| {
+            validate_name(&entry.name)?;
+            if !names.insert(entry.name.clone()) {
+                bail!("assignment {:?} is listed more than once", entry.name);
+            }
+            let selector = Selector::compile(&entry.selector)
+                .with_context(|| format!("assignment {:?} has an invalid match", entry.name))?;
+            Ok(AssignmentSpec {
+                name: entry.name,
+                selector,
+                path: entry.path,
+            })
+        })
+        .collect()
+}
+
+fn validate_name(name: &str) -> anyhow::Result<()> {
+    let bytes = name.as_bytes();
+    let well_formed = !bytes.is_empty()
+        && bytes.len() <= MAX_NAME_CHARS
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric();
+    if !well_formed {
+        bail!(
+            "assignment name {name:?} must be 1 to {MAX_NAME_CHARS} letters, digits, '.', '_' or '-', starting and ending with a letter or digit"
+        );
+    }
+    if name == DEFAULT_NAME {
+        bail!("assignment name {DEFAULT_NAME:?} is reserved for the default configuration");
+    }
+    Ok(())
+}
+
+/// A compiled CEL expression that selects devices.
+pub struct Selector {
+    source: String,
+    program: Program,
+    reads_user: bool,
+}
+
+impl Selector {
+    pub fn compile(source: &str) -> anyhow::Result<Self> {
+        let program = ENV.compile(source).map_err(|error| anyhow!("{error}"))?;
+        if let Some(unknown) = program
+            .references()
+            .variables()
+            .into_iter()
+            .find(|variable| !VARIABLES.contains(variable))
+        {
+            bail!("unknown variable {unknown:?}; a match can use `device` and `user`");
+        }
+        Ok(Self {
+            source: source.to_owned(),
+            reads_user: program.references().has_variable("user"),
+            program,
+        })
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether the expression reads `user`, which can change while a device
+    /// stays connected.
+    pub fn reads_user(&self) -> bool {
+        self.reads_user
+    }
+
+    /// Whether the expression evaluates to `true` for the device. Any other
+    /// value, or an error, is no match.
+    pub fn matches(&self, facts: &DeviceFacts) -> bool {
+        let mut context = Context::with_env(ENV.clone());
+        context.add_variable_from_value("device", facts.device.clone());
+        context.add_variable_from_value("user", facts.user.clone());
+        match self.program.execute(&context) {
+            Ok(Value::Bool(matched)) => matched,
+            Ok(other) => {
+                debug!(selector = %self.source, value = ?other, "selector did not return a boolean");
+                false
+            }
+            Err(error) => {
+                debug!(selector = %self.source, %error, "selector failed; no match");
+                false
+            }
+        }
+    }
+}
+
+/// What a selector knows about a device: its `Hello`, its certificate and
+/// enrollment, and the user signed in on it.
+pub struct DeviceFacts {
+    device: Value,
+    user: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceVariable<'a> {
+    id: &'a str,
+    hostname: &'a str,
+    os: &'a str,
+    architecture: &'a str,
+    agent_version: &'a str,
+    labels: BTreeMap<&'a str, &'a str>,
+    bucket: i64,
+    claims: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct UserVariable<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<&'a str>,
+    claims: &'a serde_json::Map<String, serde_json::Value>,
+}
+
+impl DeviceFacts {
+    /// `device_id` is the one from the device certificate, which
+    /// `check_hello` already compared with the `Hello`.
+    pub fn new(device_id: &str, hello: &Hello, principal: &DevicePrincipal) -> Self {
+        let no_claims = serde_json::Map::new();
+        let device = DeviceVariable {
+            id: device_id,
+            hostname: &hello.hostname,
+            os: &hello.os,
+            architecture: &hello.architecture,
+            agent_version: &hello.agent_version,
+            labels: hello
+                .labels
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect(),
+            bucket: bucket(device_id),
+            claims: principal
+                .enrollment_token
+                .as_ref()
+                .map_or(&no_claims, |token| &token.claims),
+        };
+        let user = match &principal.user {
+            Some(user) => UserVariable {
+                issuer: Some(&user.issuer),
+                subject: Some(&user.subject),
+                claims: &user.idp_claims,
+            },
+            None => UserVariable {
+                issuer: None,
+                subject: None,
+                claims: &no_claims,
+            },
+        };
+        Self {
+            device: to_value("device", &device),
+            user: to_value("user", &user),
+        }
+    }
+}
+
+fn to_value(name: &str, value: &impl Serialize) -> Value {
+    cel::to_value(value).unwrap_or_else(|error| {
+        // Not expected: the values are strings, numbers and JSON claims.
+        tracing::warn!(variable = name, %error, "could not build selector variable");
+        Value::Null
+    })
+}
+
+/// A stable number from 0 to 99 for the device, for percentage rollouts:
+/// `device.bucket < 10` selects about 10% of devices, and a device selected
+/// at 10% stays selected at 20%.
+pub fn bucket(device_id: &str) -> i64 {
+    let digest = Sha256::digest(device_id.as_bytes());
+    let prefix = u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has 32 bytes"));
+    (prefix % 100) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::{enrollment_token::EnrollmentToken, oidc::EnrolledUser};
+
+    fn hello(labels: &[(&str, &str)]) -> Hello {
+        Hello {
+            device_id: "device-1".into(),
+            hostname: "build-mac-01".into(),
+            os: "macos".into(),
+            architecture: "aarch64".into(),
+            agent_version: "0.8.2".into(),
+            labels: labels
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>(),
+        }
+    }
+
+    fn claims(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().expect("claims object").clone()
+    }
+
+    fn token_device() -> DevicePrincipal {
+        DevicePrincipal {
+            user: None,
+            enrollment_token: Some(EnrollmentToken {
+                issuer: "https://mdm.example.com".into(),
+                id: "token-1".into(),
+                claims: claims(serde_json::json!({"department": "Engineering", "fleet": 3})),
+            }),
+        }
+    }
+
+    fn signed_in_device() -> DevicePrincipal {
+        DevicePrincipal {
+            user: Some(EnrolledUser {
+                issuer: "https://idp.example.com".into(),
+                subject: "user-1".into(),
+                idp_claims: claims(serde_json::json!({
+                    "email": "dev@example.com",
+                    "groups": ["engineering", "pilot"]
+                })),
+            }),
+            enrollment_token: None,
+        }
+    }
+
+    fn matches(source: &str, facts: &DeviceFacts) -> bool {
+        Selector::compile(source).expect("compile").matches(facts)
+    }
+
+    #[test]
+    fn selectors_read_the_device_and_its_user() {
+        let facts = DeviceFacts::new(
+            "device-1",
+            &hello(&[("department", "Engineering"), ("ring", "pilot")]),
+            &token_device(),
+        );
+        assert!(matches(r#"device.id == "device-1""#, &facts));
+        assert!(matches(r#"device.hostname.startsWith("build-")"#, &facts));
+        assert!(matches(
+            r#"device.os == "macos" && device.architecture == "aarch64""#,
+            &facts
+        ));
+        assert!(matches(r#"device.agentVersion == "0.8.2""#, &facts));
+        assert!(matches(r#"device.labels.ring == "pilot""#, &facts));
+        assert!(matches(
+            r#"device.labels.?department.orValue("") in ["Engineering", "Platform"]"#,
+            &facts
+        ));
+        assert!(matches(
+            r#"device.claims.department == "Engineering""#,
+            &facts
+        ));
+        assert!(matches("device.claims.fleet == 3", &facts));
+        assert!(matches(
+            &format!("device.bucket == {}", bucket("device-1")),
+            &facts
+        ));
+        // No user signed in: `user` has empty claims and no subject.
+        assert!(matches("!has(user.subject) && user.claims == {}", &facts));
+
+        let facts = DeviceFacts::new("device-1", &hello(&[]), &signed_in_device());
+        assert!(matches(r#""pilot" in user.claims.groups"#, &facts));
+        assert!(matches(
+            r#"user.claims.email.endsWith("@example.com")"#,
+            &facts
+        ));
+        assert!(matches(
+            r#"user.issuer == "https://idp.example.com""#,
+            &facts
+        ));
+        assert!(matches(r#"user.subject == "user-1""#, &facts));
+        assert!(matches("device.claims == {}", &facts));
+    }
+
+    #[test]
+    fn missing_keys_errors_and_non_booleans_do_not_match() {
+        let facts = DeviceFacts::new("device-1", &hello(&[]), &token_device());
+        assert!(!matches(r#"device.labels.ring == "pilot""#, &facts));
+        assert!(!matches(r#""pilot" in user.claims.groups"#, &facts));
+        assert!(!matches(r#"user.subject == "user-1""#, &facts));
+        assert!(!matches("device.hostname", &facts));
+        assert!(!matches("1 / 0 == 1", &facts));
+        assert!(matches(
+            r#"device.labels.?ring.orValue("stable") == "stable""#,
+            &facts
+        ));
+    }
+
+    #[test]
+    fn selectors_are_checked_when_loaded() {
+        let error = |source: &str| match Selector::compile(source) {
+            Ok(_) => panic!("{source:?} should not compile"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error("device.hostname ==").contains("Syntax error"));
+        assert!(error(r#"devise.hostname == "x""#).contains(r#"unknown variable "devise""#));
+        assert!(error("request.path == '/'").contains("unknown variable"));
+        // Comprehension variables are not free variables.
+        assert!(Selector::compile(r#"device.labels.exists(key, key == "ring")"#).is_ok());
+    }
+
+    #[test]
+    fn the_file_needs_unique_valid_names_and_valid_matches() {
+        let specs = parse(
+            r#"
+assignments:
+  - name: build-mac-01
+    match: device.hostname == "build-mac-01"
+    path: devices/build-mac-01.yaml
+  - name: next
+    match: device.bucket < 10
+    path: daemon.next.yaml
+"#,
+        )
+        .expect("valid assignments");
+        assert_eq!(
+            specs
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            ["build-mac-01", "next"]
+        );
+        assert_eq!(specs[1].selector.source(), "device.bucket < 10");
+        assert_eq!(specs[1].path, PathBuf::from("daemon.next.yaml"));
+        assert!(parse("{}\n").expect("empty file").is_empty());
+        assert!(
+            parse("assignments: []\n")
+                .expect("no assignments")
+                .is_empty()
+        );
+
+        let error = |contents: &str| match parse(contents) {
+            Ok(_) => panic!("{contents:?} should be rejected"),
+            Err(error) => format!("{error:#}"),
+        };
+        let one = |name: &str, selector: &str| {
+            format!("assignments:\n  - name: {name}\n    match: '{selector}'\n    path: a.yaml\n")
+        };
+        assert!(error(&one("default", "true")).contains("reserved"));
+        assert!(error(&one("-pilot", "true")).contains("must be 1 to 63"));
+        assert!(error(&one(&"a".repeat(64), "true")).contains("must be 1 to 63"));
+        assert!(error(&one("pilot", "device.")).contains("invalid match"));
+        assert!(
+            error(&format!(
+                "{}{}",
+                one("pilot", "true"),
+                &one("pilot", "false")[12..]
+            ))
+            .contains("listed more than once")
+        );
+        assert!(error("assignments:\n  - name: a\n    match: 'true'\n").contains("path"));
+        assert!(
+            error("assignments:\n  - name: a\n    match: 'true'\n    path: a.yaml\n    when: x\n")
+                .contains("unknown field")
+        );
+    }
+
+    #[test]
+    fn buckets_are_stable_and_spread() {
+        assert_eq!(bucket("device-1"), bucket("device-1"));
+        let mut counts = [0usize; 100];
+        for index in 0..10_000 {
+            let value = bucket(&format!("device-{index}"));
+            assert!((0..100).contains(&value));
+            counts[value as usize] += 1;
+        }
+        let below_ten: usize = counts[..10].iter().sum();
+        assert!(
+            (800..1200).contains(&below_ten),
+            "about 10% of devices fall below 10, got {below_ten}"
+        );
+    }
+}

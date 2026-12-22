@@ -1064,6 +1064,15 @@ pub struct ControllerDaemonConfig {
     /// Applies to file mode only. Older configurations that omit it start at 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+    /// Path to a watched YAML file that assigns other daemon configurations
+    /// to devices, by CEL selectors over the device and its user. A device
+    /// that matches no assignment gets the configuration at `path`.
+    ///
+    /// Applies to file mode only. Relative paths are resolved from the
+    /// controller configuration directory; the configuration paths inside
+    /// the file are resolved from the file's own directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignments_path: Option<PathBuf>,
 }
 
 /// Database-backed daemon configuration settings.
@@ -1967,6 +1976,9 @@ pub fn load_controller(path: &Path) -> anyhow::Result<ControllerConfig> {
         if let Some(path) = &mut daemon.path {
             resolve_relative(path, directory);
         }
+        if let Some(path) = &mut daemon.assignments_path {
+            resolve_relative(path, directory);
+        }
         if let Some(seed) = daemon
             .database
             .as_mut()
@@ -2047,6 +2059,11 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
             (None, Some(_)) => {
                 if daemon.revision.is_some() {
                     anyhow::bail!("daemonConfig.revision is only valid with daemonConfig.path");
+                }
+                if daemon.assignments_path.is_some() {
+                    anyhow::bail!(
+                        "daemonConfig.assignmentsPath is only valid with daemonConfig.path"
+                    );
                 }
             }
             (Some(_), Some(_)) => {
@@ -2713,6 +2730,46 @@ mod tests {
                 .to_string()
                 .contains("revision must be greater than zero")
         );
+    }
+
+    #[test]
+    fn daemon_config_assignments_are_file_mode_only_and_resolved_relative() {
+        let mut document = admin_document();
+        document["daemonConfig"] = serde_json::json!({
+            "database": {},
+            "assignmentsPath": "assignments.yaml"
+        });
+        assert!(
+            parse_controller(&document.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("assignmentsPath is only valid with daemonConfig.path")
+        );
+
+        let directory = std::env::temp_dir().join(format!(
+            "agentdesktop-controller-assignments-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("create config directory");
+        let path = directory.join("controller.yaml");
+        document["daemonConfig"] = serde_json::json!({
+            "path": "daemon.yaml",
+            "assignmentsPath": "fleet/assignments.yaml"
+        });
+        std::fs::write(&path, document.to_string()).expect("write controller config");
+        let daemon = load_controller(&path)
+            .expect("load controller config")
+            .daemon_config
+            .expect("daemon config");
+        assert_eq!(
+            daemon.assignments_path,
+            Some(directory.join("fleet/assignments.yaml"))
+        );
+        std::fs::remove_dir_all(directory).expect("remove config directory");
     }
 
     #[test]

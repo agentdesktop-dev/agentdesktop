@@ -84,6 +84,9 @@ pub struct DeviceSummary {
     /// Labels the device reported in its last hello (`controller.labels` in
     /// its local configuration file). As trustworthy as that file.
     pub labels: BTreeMap<String, String>,
+    /// Name of the daemon configuration last sent to the device: the
+    /// assignment it matched, or `default`. `None` until one is sent.
+    pub daemon_config_name: Option<String>,
     pub config_revision: Option<i64>,
     pub config_state: Option<i64>,
     pub config_error: Option<String>,
@@ -108,6 +111,7 @@ struct DeviceRow {
     enrollment_token_id: Option<String>,
     enrollment_token_claims_json: Option<String>,
     labels_json: Option<String>,
+    daemon_config_name: Option<String>,
     config_revision: Option<i64>,
     config_state: Option<i64>,
     config_error: Option<String>,
@@ -205,6 +209,7 @@ impl From<DeviceRow> for DeviceSummary {
                 .as_deref()
                 .and_then(|labels| serde_json::from_str(labels).ok())
                 .unwrap_or_default(),
+            daemon_config_name: row.daemon_config_name,
             config_revision: row.config_revision,
             config_state: row.config_state,
             config_error: row.config_error,
@@ -751,6 +756,21 @@ impl Database {
 
     /// Sets the user signed in on a device that was enrolled with an
     /// enrollment token, or clears it with `None`.
+    /// Records the name of the daemon configuration just sent to the device.
+    pub async fn set_device_daemon_config_name(
+        &self,
+        device_id: &str,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query("UPDATE devices SET daemon_config_name = $2 WHERE id = $1")
+            .bind(device_id)
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .context("record the daemon configuration sent to the device")?;
+        Ok(())
+    }
+
     pub async fn set_device_user(
         &self,
         device_id: &str,
@@ -783,7 +803,7 @@ impl Database {
             "SELECT d.id, d.hostname, d.os, d.architecture, d.agent_version,
                     d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                     d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                    d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision AS config_revision,
+                    d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, d.daemon_config_name, cs.revision AS config_revision,
                     cs.state AS config_state, cs.error AS config_error,
                     cs.updated_at AS config_updated_at, COUNT(x.kind) AS discovery_count
              FROM devices d
@@ -792,7 +812,7 @@ impl Database {
              GROUP BY d.id, d.hostname, d.os, d.architecture, d.agent_version,
                       d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                       d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                      d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision, cs.state,
+                      d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, d.daemon_config_name, cs.revision, cs.state,
                       cs.error, cs.updated_at
              ORDER BY d.last_seen_at DESC, d.hostname ASC",
         )
@@ -820,7 +840,7 @@ impl Database {
             "SELECT d.id, d.hostname, d.os, d.architecture, d.agent_version,
                     d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                     d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                    d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision AS config_revision,
+                    d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, d.daemon_config_name, cs.revision AS config_revision,
                     cs.state AS config_state, cs.error AS config_error,
                     cs.updated_at AS config_updated_at, COUNT(x.kind) AS discovery_count
              FROM devices d
@@ -830,7 +850,7 @@ impl Database {
              GROUP BY d.id, d.hostname, d.os, d.architecture, d.agent_version,
                       d.created_at, d.last_seen_at, d.enrolled_by_issuer,
                       d.enrolled_by_subject, d.idp_claims_json, d.enrollment_token_issuer,
-                      d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, cs.revision, cs.state,
+                      d.enrollment_token_id, d.enrollment_token_claims_json, d.labels_json, d.daemon_config_name, cs.revision, cs.state,
                       cs.error, cs.updated_at",
         )
         .bind(device_id)
@@ -1661,6 +1681,37 @@ mod tests {
             .expect("load device")
             .expect("device exists");
         assert!(detail.device.labels.is_empty());
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_device_list_and_detail_name_the_configuration_last_sent() {
+        let (database, path) = test_database("daemon-config-name").await;
+        let devices = database.list_devices().await.expect("list devices");
+        assert_eq!(devices[0].daemon_config_name, None, "nothing sent yet");
+
+        for name in ["pilot", "default"] {
+            database
+                .set_device_daemon_config_name("device", name)
+                .await
+                .expect("record the name");
+            let devices = database.list_devices().await.expect("list devices");
+            assert_eq!(devices[0].daemon_config_name.as_deref(), Some(name));
+            let detail = database
+                .get_device("device")
+                .await
+                .expect("load device")
+                .expect("device exists");
+            let json = serde_json::to_value(&detail).expect("serialize");
+            assert_eq!(json["daemon_config_name"], name);
+        }
+        // An unknown device is not an error: it may have been deleted.
+        database
+            .set_device_daemon_config_name("deleted", "pilot")
+            .await
+            .expect("record the name of a deleted device");
 
         drop(database);
         let _ = std::fs::remove_file(path);
