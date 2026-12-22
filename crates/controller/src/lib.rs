@@ -13,7 +13,7 @@ pub mod oidc;
 pub mod service;
 pub mod usage;
 
-/// Version reported by the API, metrics and `--version`, embedded by build.rs.
+/// Version reported by the settings API and `--version`, embedded by build.rs.
 pub const BUILD_VERSION: &str = env!("AGENTDESKTOP_BUILD_VERSION");
 
 /// Build info embedded by build.rs; `unknown` counts as missing.
