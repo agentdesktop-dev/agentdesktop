@@ -463,6 +463,23 @@ where
             .join("agentdesktop/config.yaml"),
         None => DEFAULT_CONFIG_PATH.into(),
     };
+    // A standard user who can write the SYSTEM service's configuration can
+    // point it at a controller of their choosing. An administrator may turn
+    // the owner check off in the registry (never in the file itself); links
+    // are refused regardless.
+    let config_owner_unchecked = if args.user {
+        Ok(false)
+    } else {
+        secure_fs::untrusted_config_owner_allowed()
+    };
+    if !args.user {
+        if matches!(config_owner_unchecked, Ok(true)) {
+            secure_fs::verify_system_no_links(&config_path, secure_fs::TrustedUse::Deployed)
+        } else {
+            secure_fs::verify_system_trusted(&config_path, secure_fs::TrustedUse::Deployed)
+        }
+        .context("refusing the daemon configuration file")?;
+    }
     let config = config::load_daemon(&config_path)?;
     let startup = config.daemon.clone().unwrap_or_default();
     let args = args.resolve(startup, config_path, socket)?;
@@ -486,6 +503,23 @@ where
         false,
         log_dir.as_deref(),
     )?;
+    match &config_owner_unchecked {
+        Ok(false) => {}
+        Ok(true) => tracing::warn!(
+            config = %args.config.display(),
+            "the configuration file's owner check is off \
+             (HKLM\\SOFTWARE\\AgentDesktop\\AllowUntrustedConfigOwner = 1): \
+             this SYSTEM service trusts the file whoever owns or can modify it, \
+             so a standard user who controls it can point the device at a controller \
+             of their choosing; give the file and its folders to Administrators and \
+             remove the value to turn the check back on"
+        ),
+        Err(error) => tracing::debug!(
+            %error,
+            "could not read HKLM\\SOFTWARE\\AgentDesktop\\AllowUntrustedConfigOwner; \
+             the configuration file's owner check stays on"
+        ),
+    }
     let socket = args.socket.clone();
     // Bind the loopback proxy before the reconciler exists, so anything that
     // writes the proxy address into a managed file gets the bind result, never

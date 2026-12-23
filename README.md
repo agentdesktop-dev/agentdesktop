@@ -836,6 +836,58 @@ Roll out in this order: upgrade the controller, then the daemons, then install
 the list. A daemon that predates `controllerLimits` fails to load a local
 configuration that contains it, and does not start.
 
+## Deploy the configuration file on Windows
+
+The Windows service runs as SYSTEM and reads
+`C:\ProgramData\AgentDesktop\config.yaml`. A standard user can create folders
+under `%ProgramData%`, so the service does not start unless the file and every
+folder above it:
+
+- are owned by SYSTEM, Administrators, or TrustedInstaller;
+- can be modified by no one else; and
+- are not symbolic links or junctions.
+
+The installer sets up the folder this way. When a device management system
+deploys the file, deploy it as SYSTEM (Intune, Configuration Manager,
+Workspace ONE and Tanium do). A file copied from an elevated prompt also
+passes, since Windows makes Administrators the owner of files an elevated
+administrator creates. A file owned by an individual account, even an
+administrator's (for example one copied over WinRM, or with
+`robocopy /COPYALL`, which keeps the source's owner), is refused; set its
+owner afterwards:
+
+```powershell
+icacls "C:\ProgramData\AgentDesktop\config.yaml" /setowner *S-1-5-32-544
+```
+
+When the service refuses the file, the error names the file or folder, the
+owner or the account that can modify it, and the `icacls` command that fixes
+it.
+
+If your deployment cannot meet this rule, an administrator can turn the owner
+and permission check off by setting the DWORD
+`HKLM\SOFTWARE\AgentDesktop\AllowUntrustedConfigOwner` to `1`, or by
+installing with `msiexec /i agentdesktop.msi ALLOW_UNTRUSTED_CONFIG_OWNER=1`
+(pass the property again on every upgrade, since the value is removed with the
+installed version). The configuration file cannot turn the check off itself.
+Symbolic links and junctions are still refused, and the service logs a warning
+on every start while the check is off. Use this only as a last resort: with the
+check off, a standard user who controls the file, for example one who created
+it before the product was installed, controls the SYSTEM service and can point
+the device at a controller of their choosing.
+
+The same rule protects the machine-wide files the service writes for other
+programs, such as `%ProgramData%\Cursor\hooks.json`. Standard users can create
+folders under `%ProgramData%`, and a folder they own there could be turned into
+a link that sends the service's writes and removals, made as SYSTEM, to any
+file on the machine. Folders the service creates there can be modified only
+by SYSTEM and Administrators. If such a file or one of its folders is not
+protected, the service does not write it and reports the program as failed,
+with the owner or the account that can modify it. A folder there owned by a
+standard user may be an attack rather than a mistake: if nobody expected it,
+delete it and the service recreates it. `AllowUntrustedConfigOwner` does not
+turn this check off.
+
 ## Start locally, grow into a fleet
 
 Agentdesktop uses the same daemon and tool-native configuration model at every
