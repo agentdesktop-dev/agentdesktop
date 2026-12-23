@@ -29,7 +29,6 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
- "open",
  "plist",
  "serde",
  "serde_json",

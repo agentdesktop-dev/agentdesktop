@@ -4,11 +4,11 @@ use agentdesktop_agent::{
     cli::{self, ClientCommand},
     daemon::{self, DaemonArgs},
 };
-use agentdesktop_core::{DEFAULT_SOCKET_PATH, VERSION, client_socket_path};
+use agentdesktop_core::{DEFAULT_SOCKET_PATH, client_socket_path};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(about = "Agent Desktop daemon and command-line tools", version = VERSION)]
+#[command(about = "Agent Desktop daemon and command-line tools", version = agentdesktop_agent::display_version())]
 struct Args {
     /// Override the local endpoint exposed by the daemon (Unix socket or Windows named pipe).
     #[arg(long, global = true)]

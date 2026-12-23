@@ -130,7 +130,7 @@ pub(crate) fn split_path_pairing(rest: &str) -> Option<(&str, &str)> {
 /// IP (the listen validation allows all of 127.0.0.0/8 and ::1), bracketed or
 /// bare IPv6, `localhost` in any case with an optional trailing dot, each with
 /// or without a port. A request without `Host` (HTTP/1.0) is refused.
-pub(super) fn host_is_loopback(headers: &HeaderMap) -> bool {
+pub(crate) fn host_is_loopback(headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(HOST).and_then(|value| value.to_str().ok()) else {
         return false;
     };
@@ -209,7 +209,7 @@ pub(super) fn resembles_route(path: &str) -> bool {
         })
 }
 
-pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

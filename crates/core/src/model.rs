@@ -286,11 +286,22 @@ impl EnrollmentStatus {
     pub const USER_SIGNED_IN: &'static str = "signedIn";
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmGatewayCredential {
     pub credential: String,
     pub expires_at_unix_seconds: u64,
+}
+
+/// Redacts the credential, so a `{:?}` in a log or error cannot leak it.
+impl std::fmt::Debug for LlmGatewayCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LlmGatewayCredential")
+            .field("credential", &"<redacted>")
+            .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
+            .finish()
+    }
 }
 
 /// LLM gateway sign-in state for OIDC device authorization.
@@ -402,7 +413,20 @@ pub enum TelemetryEventKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControllerConnectionError, ControllerConnectionStatus, ProgramChoice};
+    use super::{
+        ControllerConnectionError, ControllerConnectionStatus, LlmGatewayCredential, ProgramChoice,
+    };
+
+    #[test]
+    fn llm_gateway_credential_debug_output_is_redacted() {
+        let credential = LlmGatewayCredential {
+            credential: "gateway-secret".to_owned(),
+            expires_at_unix_seconds: 123,
+        };
+        let debug = format!("{credential:?}");
+        assert!(!debug.contains("gateway-secret"), "{debug}");
+        assert!(debug.contains("123"), "{debug}");
+    }
 
     #[test]
     fn controller_connection_error_is_a_closed_camel_case_set() {

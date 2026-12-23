@@ -9,6 +9,8 @@ default-run = "agentdesktop"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# See the dev-mode feature of agentdesktop-agent. Never enabled in releases.
+dev-mode = ["agentdesktop-agent/dev-mode"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -19,7 +21,6 @@ agentdesktop-client.workspace = true
 agentdesktop-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-open.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["image-png", "tray-icon"] }

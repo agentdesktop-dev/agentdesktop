@@ -195,7 +195,7 @@ async fn acquire_inner(
     *page_started = true;
     println!("Open this URL to connect GitHub:\n{page_url}");
     if continuation.is_none()
-        && let Err(error) = open::that_detached(&page_url)
+        && let Err(error) = crate::oidc::open_in_browser(&page_url)
     {
         tracing::warn!(%error, "could not open the Agentdesktop sign-in page; use the URL above");
     }
@@ -306,6 +306,9 @@ async fn device_page(
                 response
             },
         ))
+        .layer(axum::middleware::from_fn(
+            crate::oidc::require_loopback_host,
+        ))
         .with_state(receiver);
     let server = tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
@@ -385,6 +388,13 @@ mod tests {
         assert_eq!(response.headers()["cache-control"], "no-store");
         let html = response.text().await.unwrap();
         assert!(html.contains("ABCD-1234"));
+        let rebound = client
+            .get(&url)
+            .header("host", "attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), 403);
         assert!(!html.contains("{{user_code}}"));
         assert!(html.contains("https://github.com/login/device"));
         assert!(html.contains("Copy code"));

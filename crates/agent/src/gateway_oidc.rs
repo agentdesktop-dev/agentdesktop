@@ -138,7 +138,7 @@ pub async fn credential(
             allow_insecure,
             &state_dir,
             login,
-            |url| open::that_detached(url),
+            crate::oidc::open_in_browser,
         )
         .await
     })
@@ -427,7 +427,7 @@ pub(crate) async fn request_device_authorization(
     client_id: &str,
     scopes: &[String],
 ) -> anyhow::Result<DeviceAuthorizationResponse> {
-    let device = reqwest::Client::new()
+    let device = oidc::token_client()?
         .post(endpoint)
         .timeout(DEVICE_REQUEST_TIMEOUT)
         .form(&device_authorization_form(client_id, scopes))

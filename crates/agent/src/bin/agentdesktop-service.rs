@@ -143,7 +143,10 @@ mod windows {
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().any(|argument| argument.to_str() == Some("--version")) {
-        println!("agentdesktop-service {}", agentdesktop_core::VERSION);
+        println!(
+            "agentdesktop-service {}",
+            agentdesktop_agent::display_version()
+        );
         return Ok(());
     }
     windows::run()
