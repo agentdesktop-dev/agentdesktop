@@ -27,25 +27,25 @@
   "dependencies": {
     "@agentdesktop/ui": "workspace:*",
     "@tauri-apps/api": "^2.13.0",
-    "lucide-react": "^1.88.0",
+    "lucide-react": "^1.94.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@resvg/resvg-js": "2.6.2",
-    "@storybook/addon-a11y": "^11.0.2",
-    "@storybook/addon-vitest": "^11.0.2",
-    "@storybook/react-vite": "^11.0.2",
-    "@tauri-apps/cli": "^2.13.0",
-    "@types/node": "^26.6.11",
-    "@types/react": "^19.3.3",
+    "@storybook/addon-a11y": "^11.0.7",
+    "@storybook/addon-vitest": "^11.0.7",
+    "@storybook/react-vite": "^11.0.7",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "@vitest/browser-playwright": "^5.1.2",
-    "playwright": "^1.65.2",
-    "storybook": "^11.0.2",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.1",
+    "playwright": "^1.66.1",
+    "storybook": "^11.0.7",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }
 }
