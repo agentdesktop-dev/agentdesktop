@@ -977,6 +977,21 @@ pub struct ControllerOidcConfig {
     /// Redirect URI registered for the native enrollment client.
     #[serde(default = "default_oidc_redirect_uri")]
     pub redirect_uri: String,
+    /// Whether devices may sign in with the OAuth device authorization grant
+    /// (RFC 8628), when the identity provider offers it.
+    ///
+    /// That grant cannot carry the `nonce` that binds a browser sign-in to the
+    /// device key, so while it is allowed the controller also accepts ID tokens
+    /// without a nonce, such as one obtained with a refresh token. Set to
+    /// `false` to require every enrollment and sign-in to be bound to the
+    /// device key; devices then sign in with the browser flow only.
+    ///
+    /// Recommended: `false`. Leave it `true` only if some devices cannot open
+    /// a browser, such as servers reached over SSH, and sign in with the
+    /// daemon's `controller.deviceAuthorization`. It defaults to `true` only
+    /// so that existing deployments keep working.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub device_authorization: bool,
 }
 
 /// Enrollment tokens are JWTs with `iss`, `aud`, `jti` and `iat` claims; `exp`
@@ -3415,6 +3430,14 @@ oidc:
             controller.tls.files().certificate,
             std::path::PathBuf::from("/etc/agentdesktop/tls/controller.pem")
         );
+    }
+
+    #[test]
+    fn controller_oidc_device_authorization_defaults_to_allowed() {
+        let base = "tls: /etc/agentdesktop/tls\noidc:\n  issuer: https://idp.example.com\n  clientId: agentdesktop\n";
+        assert!(parse_controller(base).unwrap().oidc.device_authorization);
+        let disabled = parse_controller(&format!("{base}  deviceAuthorization: false\n")).unwrap();
+        assert!(!disabled.oidc.device_authorization);
     }
 
     #[test]

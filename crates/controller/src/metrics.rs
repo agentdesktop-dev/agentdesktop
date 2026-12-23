@@ -322,6 +322,8 @@ pub(crate) enum Limit {
     EnrollmentInFlight,
     /// How often a device may open a `Connect` stream.
     StreamOpenRate,
+    /// How often a device may renew its certificate.
+    RenewalRate,
     /// `fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`.
     DeviceMessageRate,
     /// `fleetListener.limits.maxMessageBytes`, for a message from a device.
@@ -336,7 +338,7 @@ pub(crate) enum Limit {
 }
 
 impl Limit {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::MaxConnections,
         Self::ConnectionsPerAddress,
         Self::FirstRequest,
@@ -344,6 +346,7 @@ impl Limit {
         Self::EnrollmentRate,
         Self::EnrollmentInFlight,
         Self::StreamOpenRate,
+        Self::RenewalRate,
         Self::DeviceMessageRate,
         Self::MaxMessageBytes,
         Self::UnauthenticatedMessageBytes,
@@ -374,6 +377,7 @@ impl Limit {
             Self::EnrollmentRate
             | Self::EnrollmentInFlight
             | Self::StreamOpenRate
+            | Self::RenewalRate
             | Self::MaxMessageBytes
             | Self::UnauthenticatedMessageBytes => &[Outcome::Rejected],
             Self::DeviceMessageRate => &[Outcome::Throttled],
@@ -390,6 +394,7 @@ impl Limit {
             Self::EnrollmentRate => "enrollment_rate",
             Self::EnrollmentInFlight => "enrollment_in_flight",
             Self::StreamOpenRate => "stream_open_rate",
+            Self::RenewalRate => "renewal_rate",
             Self::DeviceMessageRate => "device_message_rate",
             Self::MaxMessageBytes => "max_message_bytes",
             Self::UnauthenticatedMessageBytes => "unauthenticated_message_bytes",
@@ -480,7 +485,7 @@ mod tests {
         // The connection limits on every listener, and the fleet API's own on
         // the fleet listener.
         assert_eq!(hits("admin"), vec!["0"; 6], "{body}");
-        assert_eq!(hits(FLEET_LISTENER), vec!["0"; 14], "{body}");
+        assert_eq!(hits(FLEET_LISTENER), vec!["0"; 15], "{body}");
         for listener in ["admin", FLEET_LISTENER] {
             assert_eq!(
                 telemetry.sample("agentdesktop_connections", &[(LISTENER, listener)]),

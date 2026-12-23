@@ -108,6 +108,12 @@ impl FleetAgentService {
         self
     }
 
+    /// The registry of the devices' open `Connect` streams, to close a
+    /// removed device's stream.
+    pub(crate) fn device_streams(&self) -> DeviceStreams {
+        self.device_streams.clone()
+    }
+
     /// Tells devices that the controller collects gateway usage.
     pub fn with_usage_collection(mut self, enabled: bool) -> Self {
         self.usage_enabled = enabled;
@@ -194,6 +200,10 @@ impl FleetAgent for FleetAgentService {
         request: Request<RenewDeviceCertificateRequest>,
     ) -> Result<Response<DeviceCertificateResponse>, Status> {
         let info = grpc_request_info(&request, RENEW_DEVICE_CERTIFICATE_RPC);
+        // Rate-limit renewals per device before checking the access token,
+        // which calls the identity provider; each renewal is also audited.
+        self.device_streams
+            .admit_renewal(&peer_certificate_device_id(&request)?)?;
         let device_id = self.authenticate_device(&request).await?;
         self.renew_certificate(
             &device_id,
@@ -370,8 +380,9 @@ impl FleetAgent for FleetAgentService {
     }
 }
 
-/// How often an open `Connect` stream checks its access token again.
-const ACCESS_TOKEN_RECHECK: Duration = Duration::from_secs(5 * 60);
+/// How often an open `Connect` stream checks that its device is still enrolled
+/// and, for a user-enrolled device, its access token again.
+const STREAM_RECHECK: Duration = Duration::from_secs(5 * 60);
 
 /// A device's `Connect` session, run by its own task. The task owns the
 /// response stream: it ends when the device's request stream ends, the device
@@ -408,7 +419,7 @@ impl ConnectSession {
         {
             return;
         }
-        let mut recheck = time::interval(ACCESS_TOKEN_RECHECK);
+        let mut recheck = time::interval(STREAM_RECHECK);
         recheck.tick().await;
         loop {
             let next = tokio::select! {
@@ -417,7 +428,7 @@ impl ConnectSession {
                     Ok(()) => self.forward_config(),
                     Err(_) => ControlFlow::Break(()),
                 },
-                _ = recheck.tick() => self.recheck_access_token().await,
+                _ = recheck.tick() => self.recheck().await,
                 // Waits while the device is over its message budget; the other
                 // branches keep running.
                 event = self.stream.next() => self.receive(event).await,
@@ -448,6 +459,25 @@ impl ConnectSession {
             &self.device_id,
             self.stream.metrics(),
         )
+    }
+
+    /// Closes the stream when the device was deleted (on another controller
+    /// replica, which could not end it itself), then checks the access token
+    /// again. The stream stays open while the database is unavailable.
+    async fn recheck(&self) -> ControlFlow<()> {
+        match self.database.device_exists(&self.device_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(device_id = %self.device_id, "closing stream of a removed device");
+                return self.close(Status::unauthenticated(
+                    "device was removed from the controller",
+                ));
+            }
+            Err(error) => {
+                warn!(error = format!("{error:#}"), device_id = %self.device_id, "could not check that a streaming device is still enrolled");
+            }
+        }
+        self.recheck_access_token().await
     }
 
     /// Checks the stream's access token again, and closes the stream unless it
@@ -488,6 +518,12 @@ impl ConnectSession {
                 info!(device_id = %self.device_id, "closing stream replaced by a newer stream from the same device");
                 self.close(Status::aborted(
                     "replaced by a newer stream from this device",
+                ))
+            }
+            StreamEvent::Removed => {
+                info!(device_id = %self.device_id, "closing stream of a removed device");
+                self.close(Status::unauthenticated(
+                    "device was removed from the controller",
                 ))
             }
             StreamEvent::Ended => ControlFlow::Break(()),
@@ -1009,8 +1045,17 @@ fn device_id_from_certificate(certificate_der: &[u8]) -> Result<String, Status> 
     Ok(device_id.to_owned())
 }
 
-/// A hello must name the device that the certificate identifies, and its
-/// labels must be within the limits the daemon checks its local file against.
+/// Longest operating system and architecture names a hello may carry.
+const MAX_HELLO_PLATFORM_BYTES: usize = 64;
+/// Longest agent version a hello may carry.
+const MAX_HELLO_VERSION_BYTES: usize = 128;
+/// Longest configuration error stored from a device; longer ones are cut.
+const MAX_CONFIG_ERROR_BYTES: usize = 4096;
+
+/// A hello must name the device that the certificate identifies, its
+/// hostname must be one enrollment accepts, its other fields short and free
+/// of control characters, and its labels within the limits the daemon checks
+/// its local file against.
 fn check_hello(device_id: &str, hello: &Hello) -> Result<(), Status> {
     if hello.device_id != device_id {
         warn!(
@@ -1021,6 +1066,28 @@ fn check_hello(device_id: &str, hello: &Hello) -> Result<(), Status> {
         return Err(Status::permission_denied(
             "hello does not match the device certificate",
         ));
+    }
+    if crate::oidc::validate_hostname(&hello.hostname).is_err() {
+        warn!(device_id, "device sent an invalid hostname");
+        return Err(Status::invalid_argument("invalid hello hostname"));
+    }
+    for (field, value, limit) in [
+        ("os", &hello.os, MAX_HELLO_PLATFORM_BYTES),
+        (
+            "architecture",
+            &hello.architecture,
+            MAX_HELLO_PLATFORM_BYTES,
+        ),
+        (
+            "agent version",
+            &hello.agent_version,
+            MAX_HELLO_VERSION_BYTES,
+        ),
+    ] {
+        if value.len() > limit || value.chars().any(char::is_control) {
+            warn!(device_id, field, "device sent an invalid hello field");
+            return Err(Status::invalid_argument(format!("invalid hello {field}")));
+        }
     }
     if let Err(error) = agentdesktop_core::config::validate_device_labels(&hello.labels) {
         warn!(%error, device_id, "device sent invalid labels");
@@ -1085,7 +1152,11 @@ async fn handle_agent_message(
                 discoveries, mcp_servers, skills, model_runtimes, models, "stored device inventory"
             );
         }
-        Some(agent_message::Message::ConfigStatus(status)) => {
+        Some(agent_message::Message::ConfigStatus(mut status)) => {
+            if status.error.len() > MAX_CONFIG_ERROR_BYTES {
+                let end = status.error.floor_char_boundary(MAX_CONFIG_ERROR_BYTES);
+                status.error.truncate(end);
+            }
             store_config_status(database, device_id, &status).await?;
             if status.error.is_empty() {
                 info!(
@@ -2362,6 +2433,53 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[tokio::test]
+    async fn a_long_configuration_error_is_cut() {
+        use agentdesktop_proto::fleet::{AgentMessage, ConfigState, ConfigStatus, agent_message};
+
+        use super::{FleetMetrics, MAX_CONFIG_ERROR_BYTES};
+        let path = std::env::temp_dir().join(format!(
+            "agentdesktop-long-config-error-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let database = Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        database
+            .enroll_device("device", "host", "issuer", "subject", None)
+            .await
+            .unwrap();
+        // A multi-byte character straddles the limit.
+        let error = format!(
+            "{}é{}",
+            "e".repeat(MAX_CONFIG_ERROR_BYTES - 1),
+            "e".repeat(1024)
+        );
+        let message = AgentMessage {
+            message: Some(agent_message::Message::ConfigStatus(ConfigStatus {
+                revision: 1,
+                state: ConfigState::Failed.into(),
+                error,
+                ..Default::default()
+            })),
+        };
+        super::handle_agent_message(&database, &FleetMetrics::disabled(), "device", message)
+            .await
+            .unwrap();
+        let stored = database
+            .get_device("device")
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .config_error
+            .unwrap();
+        assert_eq!(stored, "e".repeat(MAX_CONFIG_ERROR_BYTES - 1));
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn a_hello_must_name_the_certificate_device_and_carry_valid_labels() {
         let hello = |device_id: &str, labels: &[(&str, &str)]| super::Hello {
@@ -2390,6 +2508,48 @@ mod tests {
                 "{labels:?}"
             );
         }
+        for invalid in [
+            super::Hello {
+                hostname: String::new(),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                hostname: "h".repeat(256),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                hostname: "host\u{1b}[31m".to_owned(),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                os: "x".repeat(65),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                architecture: "arm64\n".to_owned(),
+                ..hello("device", &[])
+            },
+            super::Hello {
+                agent_version: "1".repeat(129),
+                ..hello("device", &[])
+            },
+        ] {
+            assert_eq!(
+                check_hello("device", &invalid).unwrap_err().code(),
+                Code::InvalidArgument,
+                "{invalid:?}"
+            );
+        }
+        check_hello(
+            "device",
+            &super::Hello {
+                os: "macos".to_owned(),
+                architecture: "aarch64".to_owned(),
+                agent_version: "0.1.1".to_owned(),
+                ..hello("device", &[])
+            },
+        )
+        .expect("a daemon's hello");
         let too_many = (0..=agentdesktop_core::config::MAX_DEVICE_LABELS)
             .map(|index| (format!("key{index}"), "value".to_owned()))
             .collect::<Vec<_>>();

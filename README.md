@@ -871,6 +871,7 @@ Every series a listener can record is served from startup, at 0.
 | `enrollment_rate` | fleet | `rejected` | An enrollment request over its address's `enrollmentBurst` and `enrollmentRefill` |
 | `enrollment_in_flight` | fleet | `rejected` | An enrollment request refused with `enrollmentInFlight` requests already in progress |
 | `stream_open_rate` | fleet | `rejected` | A `Connect` stream refused because its device opens them too often |
+| `renewal_rate` | fleet | `rejected` | A `RenewDeviceCertificate` refused because its device renews too often (5 in a burst, then one an hour) |
 | `device_message_rate` | fleet | `throttled` | A device message held back by `deviceMessageBurst` and `deviceMessageRefill`: the device had sent it before its budget refilled |
 | `max_message_bytes` | fleet | `rejected` | A device message over `maxMessageBytes` |
 | `unauthenticated_message_bytes` | fleet | `rejected` | A request over 64 KiB from a caller without a device certificate, such as enrollment |

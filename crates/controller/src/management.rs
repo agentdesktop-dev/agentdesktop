@@ -23,6 +23,7 @@ use agentdesktop_core::config::{
 use crate::{
     daemon_config::DaemonConfigStore,
     database::Database,
+    fleet_limits::DeviceStreams,
     http_listener::{HttpListener, HttpListenerLimits, HttpListenerTls},
     metrics::LimitMetrics,
 };
@@ -70,6 +71,9 @@ pub struct State {
     daemon_config_source: DaemonConfigSource,
     settings: Settings,
     audit: AuditLog,
+    /// The fleet listener's open device streams, closed when their device is
+    /// deleted. `None` without a fleet listener in this process.
+    device_streams: Option<DeviceStreams>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +106,14 @@ impl State {
             daemon_config,
             daemon_config_source,
             settings,
+            device_streams: None,
         }
+    }
+
+    /// Closes a device's `Connect` stream when the device is deleted.
+    pub(crate) fn with_device_streams(mut self, device_streams: DeviceStreams) -> Self {
+        self.device_streams = Some(device_streams);
+        self
     }
 
     /// Replaces the default stdout-streaming audit log.
