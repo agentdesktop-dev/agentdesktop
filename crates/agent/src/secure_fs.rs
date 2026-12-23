@@ -238,50 +238,54 @@ pub fn untrusted_config_owner_allowed() -> std::io::Result<bool> {
 
 fn verify_system_path(_path: &Path, _usage: TrustedUse, _check_access: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
-    {
-        if !running_as_system() {
-            return Ok(());
+    if running_as_system() {
+        return check_trusted_path(_path, _usage, _check_access);
+    }
+    Ok(())
+}
+
+/// The check behind [`verify_system_trusted`] and [`verify_system_no_links`],
+/// whoever runs it.
+#[cfg(windows)]
+fn check_trusted_path(path: &Path, usage: TrustedUse, check_access: bool) -> anyhow::Result<()> {
+    let path = std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?;
+    for (index, candidate) in path.ancestors().enumerate() {
+        let metadata = match fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", candidate.display()));
+            }
+        };
+        if let Err(error) = ensure_not_reparse_point(candidate, &metadata) {
+            return Err(match usage {
+                TrustedUse::Deployed => error,
+                TrustedUse::MachinePolicy => error.context(format!(
+                    "refusing to change {}: a link there could redirect the daemon's writes; if nobody expected it, delete it",
+                    path.display()
+                )),
+            });
         }
-        let path =
-            std::path::absolute(_path).with_context(|| format!("resolve {}", _path.display()))?;
-        for (index, candidate) in path.ancestors().enumerate() {
-            let metadata = match fs::symlink_metadata(candidate) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("inspect {}", candidate.display()));
-                }
-            };
-            if let Err(error) = ensure_not_reparse_point(candidate, &metadata) {
-                return Err(match _usage {
-                    TrustedUse::Deployed => error,
-                    TrustedUse::MachinePolicy => error.context(format!(
-                        "refusing to change {}: a link there could redirect the daemon's writes; if nobody expected it, delete it",
-                        path.display()
-                    )),
-                });
-            }
-            if !_check_access {
-                continue;
-            }
-            let rights = if index == 0 && !metadata.is_dir() {
-                MODIFY_RIGHTS
-            } else {
-                REPLACE_RIGHTS
-            };
-            let security = crate::windows_security::object_security(candidate)?;
-            if let Some(reason) = untrusted_access(&security, rights) {
-                bail!(
-                    "{}",
-                    untrusted_message(
-                        &path,
-                        candidate,
-                        &reason,
-                        _usage,
-                        &crate::windows_security::account_name
-                    )
-                );
-            }
+        if !check_access {
+            continue;
+        }
+        let rights = if index == 0 && !metadata.is_dir() {
+            MODIFY_RIGHTS
+        } else {
+            REPLACE_RIGHTS
+        };
+        let security = crate::windows_security::object_security(candidate)?;
+        if let Some(reason) = untrusted_access(&security, rights) {
+            bail!(
+                "{}",
+                untrusted_message(
+                    &path,
+                    candidate,
+                    &reason,
+                    usage,
+                    &crate::windows_security::account_name
+                )
+            );
         }
     }
     Ok(())
@@ -297,20 +301,29 @@ fn verify_system_path(_path: &Path, _usage: TrustedUse, _check_access: bool) -> 
 pub fn create_shared_dir_all(dir: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     if running_as_system() {
-        const SHARED_DIRECTORY_SDDL: &str =
-            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
-        let missing = dir
-            .ancestors()
-            .take_while(|ancestor| {
-                !ancestor.as_os_str().is_empty() && fs::symlink_metadata(ancestor).is_err()
-            })
-            .collect::<Vec<_>>();
-        for ancestor in missing.into_iter().rev() {
-            create_windows_directory(ancestor, SHARED_DIRECTORY_SDDL)?;
-        }
-        return Ok(());
+        return create_protected_dir_all(dir);
     }
     fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))
+}
+
+/// SYSTEM and Administrators full control, Users read and execute.
+#[cfg(windows)]
+const SHARED_DIRECTORY_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+/// Creates `dir` and its missing ancestors, each with
+/// [`SHARED_DIRECTORY_SDDL`] from the moment it exists.
+#[cfg(windows)]
+fn create_protected_dir_all(dir: &Path) -> anyhow::Result<()> {
+    let missing = dir
+        .ancestors()
+        .take_while(|ancestor| {
+            !ancestor.as_os_str().is_empty() && fs::symlink_metadata(ancestor).is_err()
+        })
+        .collect::<Vec<_>>();
+    for ancestor in missing.into_iter().rev() {
+        create_windows_directory(ancestor, SHARED_DIRECTORY_SDDL)?;
+    }
+    Ok(())
 }
 
 /// Whether this process runs as LocalSystem.
@@ -623,5 +636,212 @@ mod tests {
         assert!(trusted_owner(STANDARD_USER, STANDARD_USER));
         assert!(trusted_owner("S-1-5-32-544", "S-1-5-21-1-2-3-1001"));
         assert!(!trusted_owner("S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1001"));
+    }
+}
+
+/// The checks SYSTEM runs, against real folders. The tests run as the
+/// current account, so they call the checks directly instead of through the
+/// `running_as_system` gate.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    /// A folder under `%ProgramData%` owned by Administrators that only
+    /// SYSTEM and Administrators may modify, removed when dropped.
+    struct TrustedRoot(PathBuf);
+
+    impl TrustedRoot {
+        /// `None` when this process may not make Administrators the owner,
+        /// which needs an elevated administrator. CI runs elevated, so there
+        /// it fails instead.
+        fn new() -> Option<Self> {
+            let program_data =
+                std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+            let path = Path::new(&program_data)
+                .join(format!("agentdesktop-test-{:016x}", rand::random::<u64>()));
+            let sddl = format!("O:BA{SHARED_DIRECTORY_SDDL}");
+            match create_windows_directory(&path, &sddl) {
+                Ok(()) => Some(Self(path)),
+                Err(error) if std::env::var_os("CI").is_none() => {
+                    eprintln!("skipping: run elevated to test against real folders: {error:#}");
+                    None
+                }
+                Err(error) => panic!("create {}: {error:#}", path.display()),
+            }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TrustedRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn refusal(path: &Path, usage: TrustedUse) -> String {
+        format!(
+            "{:#}",
+            check_trusted_path(path, usage, true).expect_err("expected a refusal")
+        )
+    }
+
+    #[test]
+    fn trusted_sids_are_the_accounts_they_claim_to_be() {
+        let names = TRUSTED_SIDS.map(crate::windows_security::account_name);
+        let expected = [
+            r"NT AUTHORITY\SYSTEM",
+            r"BUILTIN\Administrators",
+            r"NT SERVICE\TrustedInstaller",
+        ];
+        for (name, expected) in names.iter().zip(expected) {
+            assert!(
+                name.as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(expected)),
+                "{name:?} is not {expected}"
+            );
+        }
+        // TrustedInstaller owns the system drive's root, an ancestor of
+        // everything the service reads and writes.
+        let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+        let root =
+            crate::windows_security::object_security(Path::new(&format!(r"{system_drive}\")))
+                .unwrap();
+        assert!(
+            TRUSTED_SIDS.contains(&root.owner.as_str()),
+            "{system_drive}\\ is owned by {}",
+            root.owner
+        );
+    }
+
+    #[test]
+    fn protected_folder_and_its_files_are_trusted() {
+        let Some(root) = TrustedRoot::new() else {
+            return;
+        };
+        check_trusted_path(&root.0, TrustedUse::Deployed, true).unwrap();
+        // An elevated administrator's files are owned by Administrators, as
+        // the owner check assumes.
+        let file = root.join("config.yaml");
+        atomic_write(&file, b"{}", 0o600).unwrap();
+        check_trusted_path(&file, TrustedUse::Deployed, true).unwrap();
+        // A file that does not exist yet is checked through its folders.
+        check_trusted_path(
+            &root.join("later/hooks.json"),
+            TrustedUse::MachinePolicy,
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn folder_users_may_modify_is_refused() {
+        let Some(root) = TrustedRoot::new() else {
+            return;
+        };
+        let folder = root.join("Cursor");
+        create_windows_directory(
+            &folder,
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+        )
+        .unwrap();
+        let message = refusal(&folder.join("hooks.json"), TrustedUse::MachinePolicy);
+        assert!(message.contains("S-1-5-32-545"), "{message}");
+        assert!(message.contains("may modify"), "{message}");
+        assert!(message.contains("/remove:g *S-1-5-32-545"), "{message}");
+    }
+
+    #[test]
+    fn folder_owned_by_this_account_is_refused() {
+        let Some(root) = TrustedRoot::new() else {
+            return;
+        };
+        let user = crate::windows_security::current_user_sid().unwrap();
+        let folder = root.join("AgentDesktop");
+        create_windows_directory(
+            &folder,
+            &format!("O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        )
+        .unwrap();
+        let message = refusal(&folder.join("config.yaml"), TrustedUse::Deployed);
+        assert!(message.contains("is owned by"), "{message}");
+        assert!(message.contains(&user), "{message}");
+        assert!(message.contains("/setowner *S-1-5-32-544"), "{message}");
+    }
+
+    #[test]
+    fn junction_is_refused_even_without_the_access_check() {
+        let Some(root) = TrustedRoot::new() else {
+            return;
+        };
+        let target = root.join("target");
+        create_protected_dir_all(&target).unwrap();
+        let link = root.join("Cursor");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        let file = link.join("hooks.json");
+        for check_access in [true, false] {
+            let error = check_trusted_path(&file, TrustedUse::MachinePolicy, check_access)
+                .expect_err("a junction must be refused");
+            let message = format!("{error:#}");
+            assert!(message.contains("symbolic link or junction"), "{message}");
+            assert!(message.contains("redirect"), "{message}");
+        }
+    }
+
+    #[test]
+    fn folders_created_for_shared_files_are_protected() {
+        let Some(root) = TrustedRoot::new() else {
+            return;
+        };
+        let nested = root.join(r"Vendor\Product\policies");
+        create_protected_dir_all(&nested).unwrap();
+        for folder in [
+            root.join("Vendor"),
+            root.join(r"Vendor\Product"),
+            nested.clone(),
+        ] {
+            let security = crate::windows_security::object_security(&folder).unwrap();
+            assert!(
+                untrusted_access(&security, MODIFY_RIGHTS).is_none(),
+                "{} is not protected",
+                folder.display()
+            );
+        }
+        check_trusted_path(&nested.join("policy.json"), TrustedUse::MachinePolicy, true).unwrap();
+    }
+
+    #[test]
+    fn private_directory_is_restricted_to_this_account() {
+        let Some(root) = TrustedRoot::new() else {
+            return;
+        };
+        let state = root.join("state");
+        ensure_private_dir(&state).unwrap();
+        let user = crate::windows_security::current_user_sid().unwrap();
+        let security = crate::windows_security::object_security(&state).unwrap();
+        let grantees = security
+            .allowed
+            .unwrap()
+            .into_iter()
+            .map(|ace| ace.sid)
+            .collect::<Vec<_>>();
+        for sid in &grantees {
+            assert!(
+                TRUSTED_SIDS.contains(&sid.as_str()) || *sid == user,
+                "{sid} has access to {}",
+                state.display()
+            );
+        }
     }
 }
