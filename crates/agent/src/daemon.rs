@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 #[cfg(unix)]
@@ -648,7 +648,7 @@ where
     // the device with a partial inventory rather than a daemon that never
     // starts; the refresh fills in the rest once that program's scan returns.
     let mut inventory_history = InventoryHistory::default();
-    let discovery = inventory_history.update(reconciler.discover().await);
+    let discovery = inventory_history.update(reconciler.discover().await, SystemTime::now());
     log_discovery(&discovery);
     let (inventory_sender, inventory) = watch::channel(Arc::new(discovery));
     tokio::spawn(refresh_inventory(
@@ -1028,7 +1028,7 @@ async fn refresh_inventory_with<F, Fut>(
         if sender.is_closed() {
             return;
         }
-        let discovery = history.update(discover().await);
+        let discovery = history.update(discover().await, SystemTime::now());
         if **sender.borrow() == discovery {
             continue;
         }
@@ -1488,7 +1488,7 @@ mod tests {
     use super::{DaemonArgs, InventoryHistory, bind_llm_proxy};
     use agentdesktop_core::DEFAULT_SOCKET_PATH;
     use agentdesktop_core::config::{self, parse_daemon};
-    use agentdesktop_core::model::{Agent, Discovery, LlmProxyInfo};
+    use agentdesktop_core::model::{Agent, Discovery, LlmProxyInfo, ScanState};
     use tokio::sync::{mpsc, watch};
 
     #[test]
@@ -1549,6 +1549,7 @@ mod tests {
                 })
                 .collect(),
             model_runtimes: Vec::new(),
+            programs: Vec::new(),
         }
     }
 
@@ -1557,10 +1558,16 @@ mod tests {
         crate::inventory::tests::scan(kinds.iter().map(|kind| (*kind, Ok(discovery(&[kind])))))
     }
 
+    /// The inventory published after a scan in which each of `kinds` found
+    /// itself.
+    fn published(kinds: &[&'static str]) -> Discovery {
+        InventoryHistory::default().update(finished(kinds), std::time::SystemTime::now())
+    }
+
     /// The history behind a published inventory of `kinds`.
     fn history(kinds: &[&'static str]) -> InventoryHistory {
         let mut history = InventoryHistory::default();
-        history.update(finished(kinds));
+        history.update(finished(kinds), std::time::SystemTime::now());
         history
     }
 
@@ -1574,7 +1581,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn refuses_to_schedule_a_zero_interval() {
-        let (sender, receiver) = watch::channel(Arc::new(discovery(&["codex"])));
+        let (sender, receiver) = watch::channel(Arc::new(published(&["codex"])));
         let (_changes_sender, changes) = mpsc::channel(1);
         super::refresh_inventory_with(
             sender,
@@ -1590,7 +1597,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn publishes_inventory_only_when_it_changes() {
-        let (sender, mut receiver) = watch::channel(Arc::new(discovery(&["codex"])));
+        let (sender, mut receiver) = watch::channel(Arc::new(published(&["codex"])));
         let scans = Arc::new(AtomicUsize::new(0));
         let (_changes_sender, changes) = mpsc::channel(1);
         let refresher = tokio::spawn({
@@ -1638,7 +1645,7 @@ mod tests {
     /// the change signal can account for the refresh.
     #[tokio::test]
     async fn refreshes_on_a_change_signal_without_waiting_for_the_interval() {
-        let (sender, mut receiver) = watch::channel(Arc::new(discovery(&["codex"])));
+        let (sender, mut receiver) = watch::channel(Arc::new(published(&["codex"])));
         let (changes_sender, changes) = mpsc::channel(1);
         let refresher = tokio::spawn(super::refresh_inventory_with(
             sender,
@@ -1661,7 +1668,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_program_that_did_not_finish_keeps_only_its_own_entries() {
-        let (sender, mut receiver) = watch::channel(Arc::new(discovery(&["codex", "cursor"])));
+        let (sender, mut receiver) = watch::channel(Arc::new(published(&["codex", "cursor"])));
         let scans = Arc::new(AtomicUsize::new(0));
         let (_changes_sender, changes) = mpsc::channel(1);
         let refresher = tokio::spawn({
@@ -1693,7 +1700,25 @@ mod tests {
         // Codex's removal is published although Cursor's scan did not finish,
         // and Cursor keeps the entries of its last finished scan.
         receiver.changed().await.unwrap();
-        assert_eq!(kinds(&receiver.borrow_and_update()), ["cursor"]);
+        let published = receiver.borrow_and_update().clone();
+        assert_eq!(kinds(&published), ["cursor"]);
+        // ...and is reported as stale.
+        assert_eq!(
+            published
+                .programs
+                .iter()
+                .map(|program| (
+                    program.program.as_str(),
+                    program.state,
+                    program.reason.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("codex", ScanState::NotFound, ""),
+                ("cursor", ScanState::Stale, "timed out after 60s")
+            ]
+        );
+        assert_ne!(published.programs[1].last_scanned_unix_seconds, 0);
 
         // Repeating that state does not republish it.
         assert!(
@@ -1706,8 +1731,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_program_that_finishes_again_is_no_longer_stale() {
+        let (sender, mut receiver) = watch::channel(Arc::new(published(&["cursor"])));
+        let scans = Arc::new(AtomicUsize::new(0));
+        let (_changes_sender, changes) = mpsc::channel(1);
+        let refresher = tokio::spawn({
+            let scans = Arc::clone(&scans);
+            super::refresh_inventory_with(
+                sender,
+                history(&["cursor"]),
+                Duration::from_secs(60),
+                changes,
+                None,
+                move || {
+                    let scan = scans.fetch_add(1, Ordering::SeqCst);
+                    // The first scan does not finish; later ones find the
+                    // same as before.
+                    async move {
+                        if scan == 0 {
+                            crate::inventory::tests::scan([(
+                                "cursor",
+                                Err(crate::reconcile::ScanFailure::StillRunning),
+                            )])
+                        } else {
+                            finished(&["cursor"])
+                        }
+                    }
+                },
+            )
+        });
+
+        receiver.changed().await.unwrap();
+        assert_eq!(
+            receiver.borrow_and_update().programs[0].state,
+            ScanState::Stale
+        );
+        // Only the program's state changes, and that alone is published.
+        receiver.changed().await.unwrap();
+        let published = receiver.borrow_and_update().clone();
+        assert_eq!(kinds(&published), ["cursor"]);
+        assert_eq!(published.programs[0].state, ScanState::Found);
+        refresher.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stops_refreshing_once_every_reader_is_gone() {
-        let (sender, receiver) = watch::channel(Arc::new(discovery(&["codex"])));
+        let (sender, receiver) = watch::channel(Arc::new(published(&["codex"])));
         let (_changes_sender, changes) = mpsc::channel(1);
         let refresher = tokio::spawn(super::refresh_inventory_with(
             sender,

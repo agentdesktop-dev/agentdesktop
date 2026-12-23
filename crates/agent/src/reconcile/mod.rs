@@ -2058,6 +2058,7 @@ programs:
                     skills: Vec::new(),
                 }],
                 model_runtimes: Vec::new(),
+                programs: Vec::new(),
             }
         }
     }
@@ -2177,6 +2178,7 @@ programs:
             agentdesktop_core::model::Discovery {
                 agents: Vec::new(),
                 model_runtimes: Vec::new(),
+                programs: Vec::new(),
             }
         }
 
@@ -3210,6 +3212,7 @@ programs:
             agentdesktop_core::model::Discovery {
                 agents: Vec::new(),
                 model_runtimes: Vec::new(),
+                programs: Vec::new(),
             }
         }
 

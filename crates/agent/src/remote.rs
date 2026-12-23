@@ -1330,62 +1330,99 @@ async fn send_inventory(
     sender: &mpsc::Sender<AgentMessage>,
     discovered: &AgentDiscovery,
 ) -> anyhow::Result<()> {
-    send(
-        sender,
-        agent_message::Message::Inventory(Inventory {
-            discoveries: discovered
-                .agents
-                .iter()
-                .map(|agent| Discovery {
-                    kind: agent.kind.clone(),
-                    version: agent.version.clone().unwrap_or_default(),
-                    path: agent.executable.display().to_string(),
-                    mcp_servers: agent
-                        .mcp_servers
-                        .iter()
-                        .map(|server| agentdesktop_proto::fleet::McpServer {
-                            name: server.name.clone(),
-                            transport: server.transport.clone(),
-                            command: server.command.clone().unwrap_or_default(),
-                            url: server.url.clone().unwrap_or_default(),
-                            enabled: server.enabled,
-                            source: server.source.display().to_string(),
-                        })
-                        .collect(),
-                    skills: agent
-                        .skills
-                        .iter()
-                        .map(|skill| agentdesktop_proto::fleet::Skill {
-                            path: skill.path.display().to_string(),
-                            front_matter_json: serde_json::to_vec(&skill.front_matter)
-                                .expect("skill front matter is JSON-compatible"),
-                        })
-                        .collect(),
-                })
-                .collect(),
-            model_runtimes: discovered
-                .model_runtimes
-                .iter()
-                .map(|runtime| agentdesktop_proto::fleet::ModelRuntime {
-                    kind: runtime.kind.clone(),
-                    models: runtime
-                        .models
-                        .iter()
-                        .map(|model| agentdesktop_proto::fleet::LocalModel {
-                            name: model.name.clone(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-        }),
-    )
-    .await?;
+    // The flat lists repeat what `programs` holds, for controllers that
+    // predate it.
+    #[allow(deprecated)]
+    let inventory = Inventory {
+        discoveries: discovered.agents.iter().map(proto_discovery).collect(),
+        model_runtimes: discovered
+            .model_runtimes
+            .iter()
+            .map(proto_model_runtime)
+            .collect(),
+        programs: discovered
+            .programs
+            .iter()
+            .map(|program| agentdesktop_proto::fleet::ProgramScan {
+                program: program.program.clone(),
+                state: scan_state(program.state).into(),
+                last_scanned_unix_seconds: program.last_scanned_unix_seconds,
+                reason: program.reason.clone(),
+                discoveries: program.agents.iter().map(proto_discovery).collect(),
+                model_runtimes: program
+                    .model_runtimes
+                    .iter()
+                    .map(proto_model_runtime)
+                    .collect(),
+            })
+            .collect(),
+    };
+    send(sender, agent_message::Message::Inventory(inventory)).await?;
     info!(
         discoveries = discovered.agents.len(),
         model_runtimes = discovered.model_runtimes.len(),
+        stale = discovered
+            .programs
+            .iter()
+            .filter(|program| program.state == agentdesktop_core::model::ScanState::Stale)
+            .count(),
         "reported inventory to controller"
     );
     Ok(())
+}
+
+fn proto_discovery(agent: &agentdesktop_core::model::Agent) -> Discovery {
+    Discovery {
+        kind: agent.kind.clone(),
+        version: agent.version.clone().unwrap_or_default(),
+        path: agent.executable.display().to_string(),
+        mcp_servers: agent
+            .mcp_servers
+            .iter()
+            .map(|server| agentdesktop_proto::fleet::McpServer {
+                name: server.name.clone(),
+                transport: server.transport.clone(),
+                command: server.command.clone().unwrap_or_default(),
+                url: server.url.clone().unwrap_or_default(),
+                enabled: server.enabled,
+                source: server.source.display().to_string(),
+            })
+            .collect(),
+        skills: agent
+            .skills
+            .iter()
+            .map(|skill| agentdesktop_proto::fleet::Skill {
+                path: skill.path.display().to_string(),
+                front_matter_json: serde_json::to_vec(&skill.front_matter)
+                    .expect("skill front matter is JSON-compatible"),
+            })
+            .collect(),
+    }
+}
+
+fn proto_model_runtime(
+    runtime: &agentdesktop_core::model::ModelRuntime,
+) -> agentdesktop_proto::fleet::ModelRuntime {
+    agentdesktop_proto::fleet::ModelRuntime {
+        kind: runtime.kind.clone(),
+        models: runtime
+            .models
+            .iter()
+            .map(|model| agentdesktop_proto::fleet::LocalModel {
+                name: model.name.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn scan_state(state: agentdesktop_core::model::ScanState) -> agentdesktop_proto::fleet::ScanState {
+    use agentdesktop_core::model::ScanState as Core;
+    use agentdesktop_proto::fleet::ScanState as Proto;
+    match state {
+        Core::Found => Proto::Found,
+        Core::NotFound => Proto::NotFound,
+        Core::Stale => Proto::Stale,
+    }
 }
 
 /// The next reconcile tick outcome; never resolves when the tick is off or
@@ -1645,6 +1682,7 @@ mod tests {
         AgentDiscovery {
             agents: Vec::new(),
             model_runtimes: Vec::new(),
+            programs: Vec::new(),
         }
     }
 
@@ -1662,6 +1700,75 @@ mod tests {
 
         let snapshot = next_inventory(&mut receiver).await;
         assert_eq!(snapshot.model_runtimes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reports_how_each_programs_scan_went_and_what_it_found() {
+        use agentdesktop_core::model::{Agent, ModelRuntime, ProgramScan, ScanState};
+        use agentdesktop_proto::fleet::ScanState as Proto;
+        let codex = Agent {
+            kind: "codex".to_owned(),
+            executable: "/usr/bin/codex".into(),
+            version: Some("1.0.0".to_owned()),
+            mcp_servers: Vec::new(),
+            skills: Vec::new(),
+        };
+        let ollama = ModelRuntime {
+            kind: "ollama".to_owned(),
+            models: Vec::new(),
+        };
+        let scan = |program: &str, state| ProgramScan {
+            program: program.to_owned(),
+            state,
+            last_scanned_unix_seconds: 0,
+            reason: String::new(),
+            agents: Vec::new(),
+            model_runtimes: Vec::new(),
+        };
+        let mut inventory = empty_inventory();
+        inventory.agents = vec![codex.clone()];
+        inventory.model_runtimes = vec![ollama.clone()];
+        inventory.programs = vec![
+            ProgramScan {
+                agents: vec![codex],
+                ..scan("codex", ScanState::Found)
+            },
+            scan("grok", ScanState::NotFound),
+            ProgramScan {
+                last_scanned_unix_seconds: 1_700_000_000,
+                reason: "timed out after 60s".to_owned(),
+                model_runtimes: vec![ollama],
+                ..scan("ollama", ScanState::Stale)
+            },
+        ];
+        let (sender, mut messages) = mpsc::channel(1);
+        super::send_inventory(&sender, &inventory).await.unwrap();
+        let Some(agentdesktop_proto::fleet::agent_message::Message::Inventory(sent)) =
+            messages.recv().await.unwrap().message
+        else {
+            panic!("expected an inventory message");
+        };
+        assert_eq!(
+            sent.programs
+                .iter()
+                .map(|program| (program.program.as_str(), program.state()))
+                .collect::<Vec<_>>(),
+            [
+                ("codex", Proto::Found),
+                ("grok", Proto::NotFound),
+                ("ollama", Proto::Stale)
+            ]
+        );
+        assert_eq!(sent.programs[0].discoveries[0].path, "/usr/bin/codex");
+        assert_eq!(sent.programs[2].model_runtimes[0].kind, "ollama");
+        assert_eq!(sent.programs[2].last_scanned_unix_seconds, 1_700_000_000);
+        assert_eq!(sent.programs[2].reason, "timed out after 60s");
+        // The deprecated flat lists repeat the same entries.
+        #[allow(deprecated)]
+        {
+            assert_eq!(sent.discoveries, sent.programs[0].discoveries);
+            assert_eq!(sent.model_runtimes, sent.programs[2].model_runtimes);
+        }
     }
 
     /// A stopped refresher must not turn the controller stream into a busy loop.

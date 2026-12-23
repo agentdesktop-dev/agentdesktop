@@ -21,6 +21,7 @@ impl Provider for Ollama {
         Discovery {
             agents: Vec::new(),
             model_runtimes: discovery::discover().await.into_iter().collect(),
+            programs: Vec::new(),
         }
     }
 }
