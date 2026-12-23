@@ -217,7 +217,7 @@ become configurable later.
 | --- | --- |
 | 1. No code execution | Not started. |
 | 2. No lowered guardrails | Not started. |
-| 3. Gateway origin pin | Partial. `allowedGatewayOrigins` checks `llmGateway.url`, `proxyUrl`, and the OIDC issuer. Base URLs and endpoints in programs' free-form settings are not checked. |
+| 3. Gateway origin pin | Partial. `allowedGatewayOrigins` checks `llmGateway.url`, `proxyUrl`, and the OIDC issuer. A plain-HTTP `url` or `proxyUrl` on a host that is not loopback is refused unless its `http://` origin is listed, even when the list is unset. Base URLs and endpoints in programs' free-form settings are not checked. |
 | 4. Local policy is out of reach | Holds. |
 | 5. Limits apply to the cached configuration | Holds for the checks that exist. |
 | 6. Refusals are visible | Holds for the checks that exist. |
