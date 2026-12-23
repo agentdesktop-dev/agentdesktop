@@ -754,9 +754,8 @@ impl Database {
         })
     }
 
-    /// Sets the user signed in on a device that was enrolled with an
-    /// enrollment token, or clears it with `None`.
-    /// Records the name of the daemon configuration just sent to the device.
+    /// Records the name of the daemon configuration just sent to the device,
+    /// for display only.
     pub async fn set_device_daemon_config_name(
         &self,
         device_id: &str,
@@ -771,20 +770,40 @@ impl Database {
         Ok(())
     }
 
-    /// The name of the daemon configuration last sent to the device, if any.
-    pub async fn device_daemon_config_name(
-        &self,
-        device_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let name: Option<Option<String>> =
-            sqlx::query_scalar("SELECT daemon_config_name FROM devices WHERE id = $1")
-                .bind(device_id)
-                .fetch_optional(&self.pool)
-                .await
-                .context("load the daemon configuration sent to the device")?;
-        Ok(name.flatten())
+    /// The device's last `Hello` as stored: its hostname, OS, architecture,
+    /// agent version and labels. Empty fields until the device says hello,
+    /// apart from the hostname it enrolled with.
+    pub async fn device_hello(&self, device_id: &str) -> anyhow::Result<Hello> {
+        let (hostname, os, architecture, agent_version, labels_json): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT hostname, os, architecture, agent_version, labels_json
+             FROM devices WHERE id = $1",
+        )
+        .bind(device_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("load the device's last hello")?;
+        let labels = labels_json
+            .map(|labels| serde_json::from_str(&labels).context("decode device labels"))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Hello {
+            device_id: device_id.to_owned(),
+            hostname,
+            os,
+            architecture,
+            agent_version,
+            labels,
+        })
     }
 
+    /// Sets the user signed in on a device that was enrolled with an
+    /// enrollment token, or clears it with `None`.
     pub async fn set_device_user(
         &self,
         device_id: &str,
@@ -1683,6 +1702,11 @@ mod tests {
             json["labels"],
             serde_json::json!({ "department": "Engineering", "ring": "pilot" })
         );
+        let stored = database.device_hello("device").await.expect("load hello");
+        assert_eq!(
+            stored,
+            hello(&[("ring", "pilot"), ("department", "Engineering")])
+        );
 
         // A daemon that predates labels, or whose labels were removed, sends none.
         database
@@ -1695,6 +1719,10 @@ mod tests {
             .expect("load device")
             .expect("device exists");
         assert!(detail.device.labels.is_empty());
+        assert_eq!(
+            database.device_hello("device").await.expect("load hello"),
+            hello(&[])
+        );
 
         drop(database);
         let _ = std::fs::remove_file(path);

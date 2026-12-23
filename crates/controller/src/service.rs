@@ -236,14 +236,16 @@ impl FleetAgent for FleetAgentService {
             .daemon_config
             .current_set()
             .ok_or_else(|| Status::failed_precondition("no daemon configuration is active"))?;
-        // The policy of the configuration the device was sent, which may be
-        // an assignment's rather than the default.
-        let sent = self
+        // The policy of the configuration assigned to the device now, from
+        // its last stored hello and the principal just loaded, so it follows
+        // sign-outs and assignment changes made while the device had no
+        // stream.
+        let hello = self
             .database
-            .device_daemon_config_name(&device_id)
+            .device_hello(&device_id)
             .await
             .map_err(internal)?;
-        let daemon = set.named(sent.as_deref());
+        let (_, daemon) = set.assign(&DeviceFacts::new(&device_id, &hello, &principal));
         let yaml = std::str::from_utf8(&daemon.yaml)
             .map_err(|_| Status::internal("daemon configuration is not UTF-8"))?;
         let config = agentdesktop_core::config::parse_daemon(yaml).map_err(internal)?;
@@ -446,6 +448,9 @@ impl ConnectSession {
             let next = tokio::select! {
                 _ = self.responses.closed() => ControlFlow::Break(()),
                 changed = self.daemon_updates.changed() => match changed {
+                    // The user may have changed since the facts were loaded,
+                    // and nothing reloaded them while no selector read it.
+                    Ok(()) if self.assignment_reads_user() => self.reassign().await,
                     Ok(()) => self.send_assigned_config().await,
                     Err(_) => ControlFlow::Break(()),
                 },
@@ -483,7 +488,8 @@ impl ConnectSession {
     /// Reloads the device's user and enrollment, then sends the device its
     /// configuration if its assignment changed. Nothing before the `Hello`.
     /// When the principal cannot be loaded, the device keeps what it was
-    /// sent and the next recheck or user change tries again.
+    /// sent and the next recheck, user change or configuration change tries
+    /// again.
     async fn reassign(&mut self) -> ControlFlow<()> {
         let Some((hello, _)) = &self.facts else {
             return ControlFlow::Continue(());
@@ -498,7 +504,9 @@ impl ConnectSession {
     /// What selectors see of the device. The principal is loaded again,
     /// since the device's user may have changed since the stream opened;
     /// none when it cannot be, so a user who signed out is never assigned
-    /// from an older principal.
+    /// from an older principal. Facts kept from an earlier load are only
+    /// assigned from while no selector reads `user`: a configuration change
+    /// to a set that reads it loads them again first.
     async fn device_facts(&self, hello: &Hello) -> Option<DeviceFacts> {
         match self.database.device_principal(&self.device_id).await {
             Ok(principal) => Some(DeviceFacts::new(&self.device_id, hello, &principal)),

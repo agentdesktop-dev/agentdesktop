@@ -5,20 +5,27 @@
 //! configuration of the first assignment whose expression evaluates to
 //! `true`, and the default configuration (named [`DEFAULT_NAME`]) when none
 //! does. An expression that fails, for example because it reads a key the
-//! device does not have, does not match.
+//! device does not have, does not match. Fields `device` and `user` do not
+//! have are rejected when the file is loaded; other failures are logged.
 
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use agentdesktop_proto::fleet::Hello;
 use anyhow::{Context as _, anyhow, bail};
-use cel::{Context, Env, Program, Value};
+use cel::{
+    Context, Env, ExecutionError, IdedExpr, Program, Value,
+    common::ast::{EntryExpr, Expr, LiteralValue, MapExpr, StructExpr, operators::OPT_SELECT},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::database::DevicePrincipal;
 
@@ -35,8 +42,10 @@ static ENV: LazyLock<Arc<Env>> = LazyLock::new(|| Arc::new(Env::stdlib()));
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AssignmentsFile {
+    /// `None` also for `assignments:` with nothing under it, as left by
+    /// removing or commenting out the last entry.
     #[serde(default)]
-    assignments: Vec<AssignmentEntry>,
+    assignments: Option<Vec<AssignmentEntry>>,
 }
 
 #[derive(Deserialize)]
@@ -58,15 +67,16 @@ pub struct AssignmentSpec {
 
 /// Parses and checks an assignments file: unique, well-formed names other
 /// than [`DEFAULT_NAME`], and selectors that compile and only read `device`
-/// and `user`.
+/// and `user`. An empty file has no assignments.
 pub fn parse(contents: &str) -> anyhow::Result<Vec<AssignmentSpec>> {
-    let file: AssignmentsFile = agentdesktop_core::serdes::yamlviajson::from_str(contents)
+    let file: Option<AssignmentsFile> = agentdesktop_core::serdes::yamlviajson::from_str(contents)
         .context("parse daemon configuration assignments")?;
-    if file.assignments.len() > MAX_ASSIGNMENTS {
+    let entries = file.and_then(|file| file.assignments).unwrap_or_default();
+    if entries.len() > MAX_ASSIGNMENTS {
         bail!("at most {MAX_ASSIGNMENTS} assignments are allowed");
     }
     let mut names = HashSet::new();
-    file.assignments
+    entries
         .into_iter()
         .map(|entry| {
             validate_name(&entry.name)?;
@@ -109,6 +119,9 @@ pub struct Selector {
     source: String,
     program: Program,
     reads_user: bool,
+    /// Whether a failure that is more than a missing key was logged, so it
+    /// is logged once per loaded selector rather than once per device.
+    warned: AtomicBool,
 }
 
 impl Selector {
@@ -122,10 +135,22 @@ impl Selector {
         {
             bail!("unknown variable {unknown:?}; a match can use `device` and `user`");
         }
+        if let Some((variable, field)) = unknown_field(program.expression(), &mut Vec::new()) {
+            let fields = if variable == "device" {
+                DEVICE_FIELDS.as_slice()
+            } else {
+                USER_FIELDS.as_slice()
+            };
+            bail!(
+                "`{variable}` has no field {field:?}; it has {}",
+                fields.join(", ")
+            );
+        }
         Ok(Self {
             source: source.to_owned(),
             reads_user: program.references().has_variable("user"),
             program,
+            warned: AtomicBool::new(false),
         })
     }
 
@@ -140,7 +165,9 @@ impl Selector {
     }
 
     /// Whether the expression evaluates to `true` for the device. Any other
-    /// value, or an error, is no match.
+    /// value, or an error, is no match. A key the device does not have, such
+    /// as a label it does not report, is expected; any other failure likely
+    /// means a mistake in the selector, and is logged as a warning once.
     pub fn matches(&self, facts: &DeviceFacts) -> bool {
         let mut context = Context::with_env(ENV.clone());
         context.add_variable_from_value("device", facts.device.clone());
@@ -148,14 +175,108 @@ impl Selector {
         match self.program.execute(&context) {
             Ok(Value::Bool(matched)) => matched,
             Ok(other) => {
-                debug!(selector = %self.source, value = ?other, "selector did not return a boolean");
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    warn!(selector = %self.source, value = ?other, "selector did not return a boolean; it matches no device");
+                }
+                false
+            }
+            Err(error @ ExecutionError::NoSuchKey(_)) => {
+                debug!(selector = %self.source, %error, "selector read a missing key; no match");
                 false
             }
             Err(error) => {
-                debug!(selector = %self.source, %error, "selector failed; no match");
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    warn!(selector = %self.source, %error, "selector failed; it does not match devices it fails on");
+                } else {
+                    debug!(selector = %self.source, %error, "selector failed; no match");
+                }
                 false
             }
         }
+    }
+}
+
+/// The fields of `device` and `user`, as [`DeviceFacts`] builds them.
+const DEVICE_FIELDS: [&str; 8] = [
+    "id",
+    "hostname",
+    "os",
+    "architecture",
+    "agentVersion",
+    "labels",
+    "bucket",
+    "claims",
+];
+const USER_FIELDS: [&str; 3] = ["issuer", "subject", "claims"];
+
+/// The first field read from `device` or `user` that they do not have, as
+/// `device.hostnme`, `has(device.hostnme)` or `device.?hostnme`. `bound`
+/// holds the comprehension variables in scope, which may hide either.
+fn unknown_field(expr: &IdedExpr, bound: &mut Vec<String>) -> Option<(&'static str, String)> {
+    fn check(operand: &IdedExpr, field: &str, bound: &[String]) -> Option<(&'static str, String)> {
+        let Expr::Ident(variable) = &operand.expr else {
+            return None;
+        };
+        if bound.iter().any(|name| name == variable) {
+            return None;
+        }
+        let (variable, fields) = match variable.as_str() {
+            "device" => ("device", DEVICE_FIELDS.as_slice()),
+            "user" => ("user", USER_FIELDS.as_slice()),
+            _ => return None,
+        };
+        (!fields.contains(&field)).then(|| (variable, field.to_owned()))
+    }
+    match &expr.expr {
+        Expr::Select(select) => check(&select.operand, &select.field, bound)
+            .or_else(|| unknown_field(&select.operand, bound)),
+        Expr::Call(call) => {
+            if call.func_name == OPT_SELECT
+                && let [operand, field] = call.args.as_slice()
+                && let Expr::Literal(LiteralValue::String(field)) = &field.expr
+                && let Some(unknown) = check(operand, field.inner(), bound)
+            {
+                return Some(unknown);
+            }
+            call.target
+                .iter()
+                .map(|target| target.as_ref())
+                .chain(&call.args)
+                .find_map(|argument| unknown_field(argument, bound))
+        }
+        Expr::Comprehension(comprehension) => {
+            if let Some(unknown) = unknown_field(&comprehension.iter_range, bound)
+                .or_else(|| unknown_field(&comprehension.accu_init, bound))
+            {
+                return Some(unknown);
+            }
+            let scope = bound.len();
+            bound.push(comprehension.iter_var.clone());
+            bound.extend(comprehension.iter_var2.clone());
+            bound.push(comprehension.accu_var.clone());
+            let unknown = [
+                &comprehension.loop_cond,
+                &comprehension.loop_step,
+                &comprehension.result,
+            ]
+            .into_iter()
+            .find_map(|part| unknown_field(part, bound));
+            bound.truncate(scope);
+            unknown
+        }
+        Expr::List(list) => list
+            .elements
+            .iter()
+            .find_map(|element| unknown_field(element, bound)),
+        Expr::Map(MapExpr { entries }) | Expr::Struct(StructExpr { entries, .. }) => {
+            entries.iter().find_map(|entry| match &entry.expr {
+                EntryExpr::MapEntry(entry) => {
+                    unknown_field(&entry.key, bound).or_else(|| unknown_field(&entry.value, bound))
+                }
+                EntryExpr::StructField(field) => unknown_field(&field.value, bound),
+            })
+        }
+        Expr::Unspecified | Expr::Ident(_) | Expr::Literal(_) => None,
     }
 }
 
@@ -370,6 +491,51 @@ mod tests {
         assert!(error("request.path == '/'").contains("unknown variable"));
         // Comprehension variables are not free variables.
         assert!(Selector::compile(r#"device.labels.exists(key, key == "ring")"#).is_ok());
+
+        // Fields `device` and `user` do not have, however they are read.
+        for (source, field) in [
+            (
+                r#"device.hostnme == "x""#,
+                r#"`device` has no field "hostnme""#,
+            ),
+            ("has(user.email)", r#"`user` has no field "email""#),
+            (r#"device.?hostnme.orValue("") == "x""#, "hostnme"),
+            (
+                r#"device.labels.ring == "a" || device.lables.ring == "a""#,
+                "lables",
+            ),
+            (r#"[1].exists(x, device.Labels.size() > x)"#, "Labels"),
+            (r#"{"a": user.claim}.size() == 1"#, "claim"),
+        ] {
+            let message = error(source);
+            assert!(message.contains(field), "{source:?}: {message}");
+        }
+        assert!(error("device.hostnme == 'x'").contains("hostname, os"));
+        // Keys of labels and claims are not checked, and a comprehension
+        // variable may hide `device`.
+        assert!(
+            Selector::compile(r#"device.claims.anything == 1 && has(user.claims.groups)"#).is_ok()
+        );
+        assert!(Selector::compile(r#"[{"x": 1}].exists(device, device.x == 1)"#).is_ok());
+    }
+
+    #[test]
+    fn a_failing_selector_is_reported_once_and_a_missing_key_is_not() {
+        let facts = DeviceFacts::new("device-1", &hello(&[]), &token_device());
+        for source in [
+            r#"device.os.startWith("mac")"#,
+            // The claim is a uint, which does not add to an int.
+            "device.claims.fleet + 1 > 3",
+            "device.hostname",
+        ] {
+            let selector = Selector::compile(source).expect("compile");
+            assert!(!selector.matches(&facts), "{source:?}");
+            assert!(selector.warned.load(Ordering::Relaxed), "{source:?}");
+            assert!(!selector.matches(&facts), "{source:?}");
+        }
+        let selector = Selector::compile(r#"device.labels.ring == "pilot""#).expect("compile");
+        assert!(!selector.matches(&facts));
+        assert!(!selector.warned.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -395,7 +561,21 @@ assignments:
         );
         assert_eq!(specs[1].selector.source(), "device.bucket < 10");
         assert_eq!(specs[1].path, PathBuf::from("daemon.next.yaml"));
-        assert!(parse("{}\n").expect("empty file").is_empty());
+        assert!(parse("{}\n").expect("empty mapping").is_empty());
+        // Removing or commenting out the last entry rolls back to the default.
+        for empty in [
+            "",
+            "\n",
+            "# no assignments\n",
+            "assignments:\n",
+            "assignments:\n#  - name: pilot\n#    match: 'true'\n#    path: a.yaml\n",
+            "assignments: null\n",
+        ] {
+            assert!(
+                parse(empty).expect("no assignments").is_empty(),
+                "{empty:?}"
+            );
+        }
         assert!(
             parse("assignments: []\n")
                 .expect("no assignments")

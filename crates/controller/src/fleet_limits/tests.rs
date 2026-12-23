@@ -2779,7 +2779,8 @@ mod fleet_service {
     }
 
     /// The LLM gateway credential follows the policy of the configuration
-    /// the device was sent, not the default's.
+    /// assigned to the device when it is issued, not the default's, nor the
+    /// one last sent.
     #[tokio::test]
     async fn a_gateway_credential_follows_the_configuration_assigned_to_the_device() {
         const PILOT: &str = r#"device.labels.?ring.orValue("") == "pilot""#;
@@ -2790,7 +2791,7 @@ mod fleet_service {
         )));
         let controller = Controller::start_with_gateway(
             FLEET_LIMITS,
-            store,
+            store.clone(),
             Some(crate::gateway_jwt::tests::test_issuer()),
         )
         .await;
@@ -2833,6 +2834,52 @@ mod fleet_service {
         assert_eq!(next_configuration(&mut session).await, "programs: {}\n");
         let error = credential().await.expect_err("no gateway in the default");
         assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
+
+        // On the pilot again, then the device goes away and the pilot no
+        // longer selects it: the credential does not keep the pilot's policy.
+        outbound
+            .send(hello_with_labels(&[("ring", "pilot")]))
+            .await
+            .unwrap();
+        assert_eq!(next_configuration(&mut session).await, GATEWAY);
+        drop((outbound, session));
+        assert!(store.publish_set(assigned(
+            "programs: {}\n",
+            &[(
+                "pilot",
+                r#"device.labels.?ring.orValue("") == "beta""#,
+                GATEWAY
+            )],
+        )));
+        let error = credential()
+            .await
+            .expect_err("no gateway in the configuration assigned now");
+        assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
+    }
+
+    /// A configuration change that adds a selector reading `user` assigns
+    /// from the user signed in now, not from the one the device's facts were
+    /// last loaded with.
+    #[tokio::test]
+    async fn a_configuration_change_that_reads_the_user_loads_the_user_again() {
+        const ENGINEERING: &str = r#""engineering" in user.claims.?groups.orValue([])"#;
+        let store = DaemonConfigStore::with_set(Some(assigned("default", &[])));
+        let controller = Controller::start_with(FLEET_LIMITS, store.clone()).await;
+        controller.set_idp_claims("{}").await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+        let (_outbound, session) = connect_with(address, &pki, Some(hello())).await;
+        let mut session = session.expect("open the session");
+        assert_eq!(next_configuration(&mut session).await, "default");
+
+        // A sign-in this replica was not told about: no selector reads the
+        // user yet, so nothing is reloaded until one does.
+        controller
+            .set_idp_claims(r#"{"groups": ["engineering"]}"#)
+            .await;
+        assert!(nothing_sent(&mut session).await);
+        assert!(store.publish_set(assigned("default", &[("engineering", ENGINEERING, "eng")])));
+        assert_eq!(next_configuration(&mut session).await, "eng");
     }
 
     /// A device gets nothing before its hello, then the configuration of the

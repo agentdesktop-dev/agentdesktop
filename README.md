@@ -1116,7 +1116,10 @@ A device gets the configuration of the first assignment whose expression is
 `true`, and `daemonConfig.path` (named `default`) when none is. An expression
 that reads a key the device does not have fails, and a failed expression does
 not match; use `has(...)` or optional access (`.?key.orValue(...)`) to choose
-another outcome. Hostnames, labels and token claims are only as trustworthy as
+another outcome. A field `device` or `user` does not have (`device.hostnme`)
+is rejected when the file is loaded, and any other failure, such as a
+misspelled function or adding an int to a uint claim, or a result that is not
+a boolean, is logged as a warning once per load. Hostnames, labels and token claims are only as trustworthy as
 their source (see [What the controller knows about a device](docs/device-identity.md#what-the-controller-knows-about-a-device)):
 do not use one that users can change to relax policy.
 
@@ -1125,8 +1128,12 @@ Paths are resolved from the assignments file's directory. The controller
 watches the assignments file and every configuration it names; on any change
 it loads and validates all of them again, and keeps serving the last good set
 when one fails (the error shows on the Configuration page, as for
-`daemon.yaml`). A failed load is retried every 15 seconds, so a configuration
-named before its directory exists is picked up once it does. Every
+`daemon.yaml`). The files are also loaded again every 15 seconds, so a
+configuration named before its directory exists, or a change the watcher
+missed (a directory replaced by another, a symlink into an unwatched
+directory), is picked up within that time. An empty file, or `assignments:`
+with nothing under it, has no assignments: every device gets the default.
+Every
 configuration is sent under `daemonConfig.revision`, so the device list
 compares revisions as before.
 
@@ -1135,8 +1142,9 @@ and sends it again only when the configuration assigned to it changes: after a
 change to that document or to the assignments, a new `Hello`, or a sign-in or
 sign-out on the device. A sign-in handled by another controller replica is
 seen within 5 minutes. The device list and the device page show the name of
-the configuration last sent to each device, and an LLM gateway credential
-follows the gateway settings of that configuration.
+the configuration last sent to each device. An LLM gateway credential follows
+the gateway settings of the configuration assigned to the device when it is
+issued, from the device's last `Hello` and its current user.
 
 Widening a rollout, promoting it (the candidate becomes the stable document
 and its assignment is removed) and rolling it back (the assignment is removed)
