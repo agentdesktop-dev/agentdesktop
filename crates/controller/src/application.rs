@@ -38,7 +38,8 @@ pub async fn run(
     // Fail before any network setup when the access mode has no provider.
     management::auth(&config.admin_listener.access, &extensions, audit.clone())?;
     // Out-of-range fleet limits fail here too, before any network setup.
-    let limits = FleetLimits::from_config(&config.fleet_listener.limits)?;
+    let limits = FleetLimits::from_config(&config.fleet_listener.limits)?
+        .with_telemetry_rate_limit(config.telemetry.device_rate_limit);
     let metrics = Metrics::new(config.metrics_listener.as_ref())?;
     let tls = config.tls.files();
     let (daemon_config, daemon_config_source) = match &config.daemon_config {
@@ -116,6 +117,7 @@ pub async fn run(
         tracing::info!("usage collection enabled");
     }
     agentdesktop_usage::spawn_maintenance(database.usage());
+    crate::telemetry_retention::spawn(database.clone(), config.telemetry.retention);
     let admin_state = State::new(
         database.clone(),
         daemon_config.clone(),

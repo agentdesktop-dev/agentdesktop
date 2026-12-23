@@ -5,8 +5,9 @@ use agentdesktop_proto::fleet::{
     DaemonConfig, DetachUserRequest, DetachUserResponse, DeviceCertificateResponse,
     DeviceUsageRequest, DeviceUsageResponse, EnrollDeviceRequest, EnrollResponse, Hello,
     LlmGatewayCredentialRequest, LlmGatewayCredentialResponse, LoginConfiguration,
-    LoginConfigurationRequest, RenewDeviceCertificateRequest, agent_message, controller_message,
-    enroll_device_request::Credential, fleet_agent_server::FleetAgent,
+    LoginConfigurationRequest, RenewDeviceCertificateRequest, TelemetryEvent, agent_message,
+    controller_message, enroll_device_request::Credential, fleet_agent_server::FleetAgent,
+    telemetry_event,
 };
 use futures_core::Stream;
 use sha2::{Digest, Sha256};
@@ -20,7 +21,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-use agentdesktop_core::config::{LlmGatewayAuthentication, ProgramsConfig};
+use agentdesktop_core::config::{LlmGatewayAuthentication, ProgramsConfig, TelemetryConfig};
 use agentdesktop_usage::UsageError;
 
 use crate::{
@@ -361,6 +362,7 @@ impl FleetAgent for FleetAgentService {
             enrolled: principal,
             fleet_metrics: self.fleet_metrics.clone(),
             access,
+            telemetry: None,
         };
         tokio::spawn(session.run());
         Ok(Response::new(Box::pin(
@@ -389,6 +391,11 @@ struct ConnectSession {
     /// The identity provider and the access token the stream opened with.
     /// `None` for a device enrolled with a token.
     access: Option<(OidcProvider, String)>,
+    /// The telemetry the configuration last sent to the device collects;
+    /// other telemetry events from the device are dropped. `None` until the
+    /// controller sends a configuration: until then the device's local
+    /// configuration decides what it collects.
+    telemetry: Option<TelemetryConfig>,
 }
 
 /// A device that passed [`FleetAgentService::authenticate_device_identity`].
@@ -438,7 +445,8 @@ impl ConnectSession {
     }
 
     /// Sends `config` to the device without waiting for room.
-    fn send_config(&self, config: DaemonConfig) -> ControlFlow<()> {
+    fn send_config(&mut self, config: DaemonConfig) -> ControlFlow<()> {
+        self.telemetry = Some(enabled_telemetry(&config));
         let message = ControllerMessage {
             message: Some(controller_message::Message::DaemonConfig(config)),
         };
@@ -509,6 +517,8 @@ impl ConnectSession {
         let stored = handle_agent_message(
             &self.database,
             &self.fleet_metrics,
+            self.telemetry.as_ref(),
+            || self.stream.admit_telemetry(),
             &self.device_id,
             message,
         )
@@ -1045,9 +1055,40 @@ fn message_type(message: &AgentMessage) -> &'static str {
     }
 }
 
+/// The telemetry a daemon configuration collects. A configuration is
+/// validated before it is published, so one that does not parse collects none.
+fn enabled_telemetry(config: &DaemonConfig) -> TelemetryConfig {
+    std::str::from_utf8(&config.yaml)
+        .ok()
+        .and_then(|yaml| agentdesktop_core::config::parse_daemon(yaml).ok())
+        .map(|config| config.telemetry)
+        .unwrap_or_default()
+}
+
+/// Whether to store `event` under `telemetry`: an event of a type it does not
+/// collect is dropped, and a tool input it does not collect is removed. Without
+/// a controller configuration every event is stored.
+fn accept_telemetry(telemetry: Option<&TelemetryConfig>, event: &mut TelemetryEvent) -> bool {
+    let Some(telemetry) = telemetry else {
+        return true;
+    };
+    match &mut event.event {
+        Some(telemetry_event::Event::SessionNew(_)) => telemetry.collects_session_new(),
+        Some(telemetry_event::Event::ToolUse(tool_use)) => {
+            if !telemetry.includes_tool_input() {
+                tool_use.input_json.clear();
+            }
+            telemetry.collects_tool_use()
+        }
+        None => false,
+    }
+}
+
 async fn handle_agent_message(
     database: &Database,
     fleet_metrics: &FleetMetrics,
+    telemetry: Option<&TelemetryConfig>,
+    admit_telemetry: impl FnOnce() -> bool,
     device_id: &str,
     message: AgentMessage,
 ) -> anyhow::Result<()> {
@@ -1102,7 +1143,19 @@ async fn handle_agent_message(
                 );
             }
         }
-        Some(agent_message::Message::Telemetry(event)) => {
+        Some(agent_message::Message::Telemetry(mut event)) => {
+            if !accept_telemetry(telemetry, &mut event) {
+                debug!(
+                    device_id,
+                    "dropped telemetry event the configuration does not collect"
+                );
+                return Ok(());
+            }
+            // Counted after the filter, so only events that would be stored
+            // spend the device's telemetry budget.
+            if !admit_telemetry() {
+                return Ok(());
+            }
             let event_type = database.insert_telemetry(device_id, &event).await?;
             fleet_metrics.telemetry_event(event_type);
             debug!(device_id, "stored telemetry event");
@@ -1496,6 +1549,71 @@ mod tests {
             assert_eq!(event["target"]["id"], device_id);
             assert_eq!(event["request"]["path"], RENEW_DEVICE_CERTIFICATE_RPC);
         }
+    }
+
+    #[test]
+    fn telemetry_is_stored_only_as_the_configuration_collects_it() {
+        use agentdesktop_proto::fleet::{DaemonConfig, SessionNewEvent, ToolUseEvent};
+
+        use super::{TelemetryEvent, accept_telemetry, enabled_telemetry, telemetry_event};
+
+        let config = |yaml: &str| {
+            enabled_telemetry(&DaemonConfig {
+                revision: 1,
+                yaml: yaml.as_bytes().to_vec(),
+                sha256: Vec::new(),
+            })
+        };
+        let session = || TelemetryEvent {
+            timestamp_unix_ms: 1,
+            event: Some(telemetry_event::Event::SessionNew(SessionNewEvent {
+                client_id: "claude-code".to_owned(),
+                session_id: "session".to_owned(),
+            })),
+        };
+        let tool_use = || TelemetryEvent {
+            timestamp_unix_ms: 1,
+            event: Some(telemetry_event::Event::ToolUse(ToolUseEvent {
+                client_id: "claude-code".to_owned(),
+                tool_name: "Bash".to_owned(),
+                tool_use_id: String::new(),
+                input_json: b"{}".to_vec(),
+            })),
+        };
+        let input = |event: &TelemetryEvent| match &event.event {
+            Some(telemetry_event::Event::ToolUse(tool_use)) => tool_use.input_json.clone(),
+            _ => unreachable!(),
+        };
+
+        // Before the controller sends a configuration, the device's own
+        // configuration decides.
+        let mut event = tool_use();
+        assert!(accept_telemetry(None, &mut event));
+        assert_eq!(input(&event), b"{}");
+
+        let none = super::TelemetryConfig::default();
+        assert!(!accept_telemetry(Some(&none), &mut session()));
+        assert!(!accept_telemetry(Some(&none), &mut tool_use()));
+        assert!(!accept_telemetry(Some(&config("{}")), &mut tool_use()));
+        assert!(!accept_telemetry(
+            Some(&config("not: [valid")),
+            &mut session()
+        ));
+
+        let sessions = config("telemetry:\n  events: [session.new]\n");
+        assert!(accept_telemetry(Some(&sessions), &mut session()));
+        assert!(!accept_telemetry(Some(&sessions), &mut tool_use()));
+
+        let tools = config("telemetry:\n  events: [tool.use]\n");
+        let mut event = tool_use();
+        assert!(accept_telemetry(Some(&tools), &mut event));
+        assert!(input(&event).is_empty(), "tool input is not collected");
+        assert!(!accept_telemetry(Some(&tools), &mut session()));
+
+        let inputs = config("telemetry:\n  events: [tool.use.input]\n");
+        let mut event = tool_use();
+        assert!(accept_telemetry(Some(&inputs), &mut event));
+        assert_eq!(input(&event), b"{}");
     }
 
     #[tokio::test]

@@ -34,6 +34,10 @@ data:
     audit:
 {{ toYaml . | indent 6 }}
     {{- end }}
+    {{- with .Values.telemetry }}
+    telemetry:
+{{ toYaml . | indent 6 }}
+    {{- end }}
     {{- if include "agentdesktop-controller.gatewayListenerEnabled" . }}
     gatewayListener:
       listen: 0.0.0.0:{{ .Values.gatewayListener.port }}
