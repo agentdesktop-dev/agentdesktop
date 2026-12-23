@@ -321,6 +321,7 @@ impl Fixture {
                     oauth,
                     token_endpoint,
                     client_id: "test-client".to_owned(),
+                    owner: None,
                 },
             )
             .await

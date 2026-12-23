@@ -4,6 +4,8 @@ pub mod model;
 pub mod serdes;
 pub mod telemetry;
 pub mod tls;
+#[cfg(windows)]
+pub mod windows;
 
 use std::{env, path::PathBuf};
 
@@ -38,18 +40,31 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/agentdesktop/agentdesktop.sock";
 /// Default Windows named pipe exposed by the daemon to local clients.
 pub const DEFAULT_SOCKET_PATH: &str = r"\\.\pipe\agentdesktop";
 
-/// Daemon endpoint for local clients: `AGENTDESKTOP_SOCKET` when set, else the
-/// system socket when a system daemon is running, else the per-user socket.
+/// Daemon endpoint for local clients: `AGENTDESKTOP_SOCKET` when set, else
+/// the default endpoint ([`default_client_socket_path`]).
 pub fn client_socket_path() -> PathBuf {
     env::var_os("AGENTDESKTOP_SOCKET")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let system = PathBuf::from(DEFAULT_SOCKET_PATH);
-            if system.exists() {
-                return system;
-            }
-            user_socket_path().unwrap_or(system)
-        })
+        .unwrap_or_else(default_client_socket_path)
+}
+
+/// The system socket when a system daemon is running, else the per-user
+/// socket.
+#[cfg(unix)]
+fn default_client_socket_path() -> PathBuf {
+    let system = PathBuf::from(DEFAULT_SOCKET_PATH);
+    if system.exists() {
+        return system;
+    }
+    user_socket_path().unwrap_or(system)
+}
+
+/// The daemon's pipe, which system and user-mode daemons share. It is not
+/// probed: checking that a pipe exists connects to it, which uses up an
+/// instance and makes the daemon log a connection it cannot identify.
+#[cfg(windows)]
+fn default_client_socket_path() -> PathBuf {
+    PathBuf::from(DEFAULT_SOCKET_PATH)
 }
 
 #[cfg(unix)]
@@ -62,11 +77,6 @@ fn user_socket_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/state"));
     Some(state.join("agentdesktop/agentdesktop.sock"))
-}
-
-#[cfg(windows)]
-fn user_socket_path() -> Option<PathBuf> {
-    None
 }
 
 #[cfg(test)]

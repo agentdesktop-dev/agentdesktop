@@ -54,7 +54,39 @@
   <Fragment>
     <DirectoryRef Id="AgentDesktopDataFolder">
       <Component Id="AgentDesktopConfig" Guid="bcf03823-6a5b-4d4f-9a72-294572503cca" Win64="yes" Permanent="yes" NeverOverwrite="yes">
+        <!--
+          The SYSTEM service reads its configuration from this folder, so it
+          must not keep the %ProgramData% default, under which a standard
+          user can create (and then own) the folder and its files before
+          installation. Replace the owner and DACL outright: SYSTEM and
+          Administrators have full control, Users may only read and execute
+          (the Claude Desktop credential helper lives here). The daemon
+          refuses a configuration file owned or modifiable by anyone other
+          than SYSTEM, Administrators, or TrustedInstaller.
+        -->
+        <CreateFolder>
+          <PermissionEx Id="AgentDesktopDataFolderPermissions" Sddl="O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />
+        </CreateFolder>
         <File Id="AgentDesktopConfigFile" Source="$(env.TAURI_AGENTDESKTOP_DEFAULT_CONFIG)" Name="config.yaml" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+
+  <Fragment>
+    <!--
+      msiexec /i agentdesktop.msi ALLOW_UNTRUSTED_CONFIG_OWNER=1 turns off the
+      daemon's check of who owns and may modify its configuration file, for
+      device management systems that cannot deploy it as SYSTEM or set its
+      owner. The daemon logs a warning on every start while it is off. Pass
+      the property again on upgrades: the value is removed with the product.
+    -->
+    <Property Id="ALLOW_UNTRUSTED_CONFIG_OWNER" Secure="yes" />
+    <DirectoryRef Id="TARGETDIR">
+      <Component Id="AgentDesktopAllowUntrustedConfigOwner" Guid="f924b373-0f0c-4f2b-83ea-7b25e513b035" Win64="yes">
+        <Condition><![CDATA[ALLOW_UNTRUSTED_CONFIG_OWNER = "1"]]></Condition>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\AgentDesktop">
+          <RegistryValue Id="AgentDesktopAllowUntrustedConfigOwnerValue" Name="AllowUntrustedConfigOwner" Type="integer" Value="1" KeyPath="yes" />
+        </RegistryKey>
       </Component>
     </DirectoryRef>
   </Fragment>

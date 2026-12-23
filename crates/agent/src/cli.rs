@@ -119,6 +119,9 @@ struct CursorSessionStartInput {
     session_id: String,
 }
 
+/// Tells a caller that the device's user is another local account.
+const ANOTHER_LOCAL_ACCOUNT: &str = "Another account on this computer signed in or is signing in; only that account or an administrator can sign in or out.";
+
 pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> {
     match command {
         ClientCommand::Status => {
@@ -130,6 +133,9 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
             println!("{}", enrollment.status);
             if let Some(user) = enrollment.user {
                 println!("User: {user}");
+            }
+            if enrollment.another_local_account {
+                println!("{ANOTHER_LOCAL_ACCOUNT}");
             }
             if let Some(url) = enrollment.authorization_url {
                 println!("Sign in at: {url}");
@@ -147,6 +153,9 @@ pub async fn run(command: ClientCommand, socket: PathBuf) -> anyhow::Result<()> 
                     .as_deref()
                     .unwrap_or(EnrollmentStatus::USER_SIGNED_OUT)
             );
+            if enrollment.another_local_account {
+                println!("{ANOTHER_LOCAL_ACCOUNT}");
+            }
             if let Some(url) = enrollment.authorization_url {
                 println!("Sign in at: {url}");
             }

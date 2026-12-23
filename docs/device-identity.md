@@ -494,7 +494,9 @@ on the device apart, in its state directory:
 - `identity.json` holds the device ID, the certificate and its expiry, and
   how the device enrolled (a user's sign-in or an enrollment token, with the
   token's SHA-256).
-- `session.json` holds the session's ID, token endpoint, and client ID.
+- `session.json` holds the session's ID, token endpoint, and client ID, and
+  the local account that owns the session (see
+  [Local API access](#local-api-access)).
 
 The device private key and the OIDC tokens are kept in the platform secret
 store, keyed by device ID. If the stored identity cannot be read, for example
@@ -513,6 +515,59 @@ An `identity.json` written by an earlier version, which held the session's
 token endpoint and client ID itself, is rewritten on first load, and the
 session moves to `session.json`. An earlier version cannot read the new
 `identity.json`; after a downgrade the device enrolls again.
+
+### Local API access
+
+Agent Desktop targets single-user devices: the device has one user, whose
+session every local tool uses. The local API (a Unix socket, or a named
+pipe on Windows) is open to the device's local users: the system daemon's
+socket to the `agentdesktop` group or the `sudo` user, its pipe to
+interactive users. Using one device from several local accounts is not
+supported. On a computer that has them anyway, the daemon keeps one account
+from using or ending another's session, so the setup fails loudly rather
+than silently mixing accounts:
+
+- The daemon identifies the local account behind each connection: the
+  peer's user ID on a Unix socket, on Windows the account the client opened
+  the pipe with. A connection whose account cannot be identified is
+  refused.
+- The account that started the sign-in (`POST /v1/login`) that completed
+  owns the session, and `session.json` records it. While a user is signed
+  in, only the owner or an administrator may sign in, sign out
+  (`/v1/logout`), get gateway credentials (`/v1/llm-gateway/credential`,
+  `/v1/llm-gateway/login`), send telemetry, or change the program choice.
+  Other accounts get HTTP 403, and `GET /v1/enrollment` tells them that
+  another account is signed in (`anotherLocalAccount`). The desktop app
+  then offers neither sign-in nor sign-out.
+- Administrators are root on macOS and Linux (membership in an admin group
+  is not enough), and SYSTEM or an elevated administrator on Windows (a
+  non-elevated administrator is not). They pass every check, but signing
+  in does not make them the owner.
+- A session without a recorded owner, from an earlier version, from a user
+  who signed in to enroll the device (the daemon starts that sign-in
+  itself), or from an administrator's sign-in, belongs to the first account
+  other than an administrator to use one of these endpoints.
+- While nobody is signed in, every account may use the local API, as
+  before. A pending sign-in's URL and user code are shown only to the
+  account that started it, so no one else can complete it for that
+  account.
+- Clients check that the daemon serves the endpoint: the socket's peer
+  must be root or the client's own account, and the pipe must be owned by
+  SYSTEM or the client's own account. Users may read and write the system
+  daemon's pipe, but not create instances of it. A user-mode daemon on
+  Windows serves the same pipe, open only to its own account, so a second
+  account's user-mode daemon does not start.
+- Any account can create the pipe `\\.\pipe\agentdesktop` while the daemon
+  is not running, for example during an upgrade or a service restart. The
+  daemon then does not start, and its error names the pipe's owner when it
+  can; clients refuse the pipe. The device is unmanaged until the process
+  holding the pipe stops.
+
+Reading, discovery, usage, and configuration endpoints stay open to every
+account that can reach the local API. The checks keep accounts apart; they
+do not protect an account from programs running as that same account, and
+they do not cover the gateway's own OIDC sign-in (`authentication.type:
+oidc`), which belongs to whoever is using the device.
 
 ## Controller sessions
 
@@ -589,7 +644,8 @@ managed tools obtain short-lived gateway credentials through the daemon:
 1. A tool runs its configured credential helper (`agentdesktop credential
    --client-id ...`) or sends its request through the daemon's local LLM
    proxy. Either way, the daemon's local API receives the request. The local
-   transport's permissions authenticate the user, not the calling process, so
+   API authenticates the local account (see
+   [Local API access](#local-api-access)), not the calling process, so
    `client_id` is an assertion used for policy and attribution.
 2. The daemon refreshes the OIDC access token if needed and calls
    `GetLlmGatewayCredential`.

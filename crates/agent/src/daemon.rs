@@ -20,6 +20,7 @@ use agentdesktop_core::{
 };
 use agentdesktop_usage::{UsageIngest, UsageStore};
 use anyhow::{Context, bail};
+use axum::Extension;
 use clap::Args;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 #[cfg(unix)]
@@ -37,8 +38,8 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 #[cfg(windows)]
 use crate::windows_security::SecurityDescriptor;
 use crate::{
-    api, enrollment::EnrollmentState, gateway_oidc, inventory_watch::InventoryWatch, llm_proxy,
-    reconcile, remote, secure_fs, session::SignIn,
+    api, caller::Caller, enrollment::EnrollmentState, gateway_oidc,
+    inventory_watch::InventoryWatch, llm_proxy, reconcile, remote, secure_fs, session::SignIn,
 };
 
 #[cfg(unix)]
@@ -463,6 +464,23 @@ where
             .join("agentdesktop/config.yaml"),
         None => DEFAULT_CONFIG_PATH.into(),
     };
+    // A standard user who can write the SYSTEM service's configuration can
+    // point it at a controller of their choosing. An administrator may turn
+    // the owner check off in the registry (never in the file itself); links
+    // are refused regardless.
+    let config_owner_unchecked = if args.user {
+        Ok(false)
+    } else {
+        secure_fs::untrusted_config_owner_allowed()
+    };
+    if !args.user {
+        if matches!(config_owner_unchecked, Ok(true)) {
+            secure_fs::verify_system_no_links(&config_path, secure_fs::TrustedUse::Deployed)
+        } else {
+            secure_fs::verify_system_trusted(&config_path, secure_fs::TrustedUse::Deployed)
+        }
+        .context("refusing the daemon configuration file")?;
+    }
     let config = config::load_daemon(&config_path)?;
     let startup = config.daemon.clone().unwrap_or_default();
     let args = args.resolve(startup, config_path, socket)?;
@@ -486,6 +504,23 @@ where
         false,
         log_dir.as_deref(),
     )?;
+    match &config_owner_unchecked {
+        Ok(false) => {}
+        Ok(true) => tracing::warn!(
+            config = %args.config.display(),
+            "the configuration file's owner check is off \
+             (HKLM\\SOFTWARE\\AgentDesktop\\AllowUntrustedConfigOwner = 1): \
+             this SYSTEM service trusts the file whoever owns or can modify it, \
+             so a standard user who controls it can point the device at a controller \
+             of their choosing; give the file and its folders to Administrators and \
+             remove the value to turn the check back on"
+        ),
+        Err(error) => tracing::debug!(
+            %error,
+            "could not read HKLM\\SOFTWARE\\AgentDesktop\\AllowUntrustedConfigOwner; \
+             the configuration file's owner check stays on"
+        ),
+    }
     let socket = args.socket.clone();
     // Bind the loopback proxy before the reconciler exists, so anything that
     // writes the proxy address into a managed file gets the bind result, never
@@ -724,7 +759,7 @@ where
     #[cfg(unix)]
     let local_api = serve_unix(&socket, local_api_access()?, app, shutdown);
     #[cfg(windows)]
-    let local_api = serve_named_pipe(&socket, app, shutdown);
+    let local_api = serve_named_pipe(&socket, args.user, app, shutdown);
     tokio::select! {
         result = local_api => result?,
         result = proxy => result?,
@@ -1249,9 +1284,15 @@ async fn serve_unix(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("accept connection")?;
-                let peer = stream.peer_cred().context("inspect local API peer credentials")?;
+                let peer = match stream.peer_cred() {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        tracing::warn!(%error, "refused a local API connection whose peer is unknown");
+                        continue;
+                    }
+                };
                 tracing::debug!(peer_uid = peer.uid(), peer_pid = peer.pid(), "accepted local API connection");
-                let app = app.clone();
+                let app = app.clone().layer(Extension(Caller::from_uid(peer.uid())));
                 tokio::spawn(async move {
                     if let Err(error) = serve_local_connection(stream, app).await {
                         tracing::warn!(%error, "failed to serve local API connection");
@@ -1274,10 +1315,39 @@ async fn serve_unix(
 #[cfg(windows)]
 async fn serve_named_pipe(
     socket: &std::path::Path,
+    user: bool,
     app: axum::Router,
     shutdown: impl Future<Output = anyhow::Result<()>> + Send,
 ) -> anyhow::Result<()> {
-    let mut server = bind_named_pipe(socket, true)?;
+    let owner = agentdesktop_core::windows::current_user_sid()
+        .context("read the account to own the local API pipe")?;
+    let sddl = pipe_sddl(&owner, user);
+    // Only the first instance may create the pipe: if another process
+    // already did, it is not this daemon's.
+    let mut server = bind_named_pipe(socket, &sddl, true).map_err(|error| {
+        // With the first-instance flag, an existing pipe fails with
+        // ERROR_ACCESS_DENIED.
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let denied = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(ERROR_ACCESS_DENIED);
+        if !denied {
+            return error;
+        }
+        error.context(format!(
+            "cannot claim the local API pipe {}: another process already serves it{}. \
+             Any account can create the pipe while the daemon is not running, and clients \
+             refuse a pipe owned by neither SYSTEM nor their own account, so this device is \
+             not managed until that process stops; on a computer with several accounts, it \
+             may be another account's user-mode daemon",
+            socket.display(),
+            pipe_owner(socket)
+                .map(|owner| format!(" (owned by {owner})"))
+                .unwrap_or_default()
+        ))
+    })?;
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -1287,9 +1357,21 @@ async fn serve_named_pipe(
                 // Keep an unconnected instance available while the accepted
                 // connection is being served. Without this, clients can see a
                 // transient pipe-not-found error between connections.
-                server = bind_named_pipe(socket, false)?;
+                server = bind_named_pipe(socket, &sddl, false)?;
                 let app = app.clone();
                 tokio::spawn(async move {
+                    let (connected, caller) = match identify_pipe_client(connected).await {
+                        Ok(identified) => identified,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "refused a local API connection whose client is unknown"
+                            );
+                            return;
+                        }
+                    };
+                    tracing::debug!(account = %caller.account, admin = caller.admin, "accepted local API connection");
+                    let app = app.layer(Extension(caller));
                     if let Err(error) = serve_local_connection(connected, app).await {
                         tracing::warn!(%error, "failed to serve local API connection");
                     }
@@ -1304,16 +1386,59 @@ async fn serve_named_pipe(
     Ok(())
 }
 
+/// Reads the account at the client end of `pipe` on a blocking thread:
+/// reading it impersonates the client, which must never happen on a runtime
+/// worker that goes on to run other tasks.
 #[cfg(windows)]
-fn bind_named_pipe(path: &std::path::Path, first: bool) -> anyhow::Result<NamedPipeServer> {
-    // Full access for SYSTEM and Administrators, read/write for interactive users.
-    const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+async fn identify_pipe_client(pipe: NamedPipeServer) -> anyhow::Result<(NamedPipeServer, Caller)> {
+    tokio::task::spawn_blocking(move || {
+        let caller = Caller::of_pipe_client(&pipe)?;
+        Ok((pipe, caller))
+    })
+    .await
+    .context("identify the pipe client")?
+}
 
+/// The account that owns the existing pipe at `path`, for the error when the
+/// daemon cannot claim it. Best effort: reading it connects to the pipe.
+#[cfg(windows)]
+fn pipe_owner(path: &std::path::Path) -> Option<String> {
+    let owner = crate::windows_security::object_security(path).ok()?.owner;
+    Some(match crate::windows_security::account_name(&owner) {
+        Some(name) => format!("{name} ({owner})"),
+        None => owner,
+    })
+}
+
+/// The local API pipe's security descriptor, owned by `owner` (the daemon's
+/// account), which clients check. SYSTEM and Administrators have full
+/// access. On a system daemon, interactive users may read and write data
+/// (`FILE_GENERIC_READ | FILE_WRITE_DATA`) but not create instances of the
+/// pipe (`FILE_CREATE_PIPE_INSTANCE`, part of `GENERIC_WRITE`), which would
+/// let them serve its clients. A user-mode daemon serves the same pipe name,
+/// open to its own account only; a second account's user-mode daemon then
+/// cannot claim the name and does not start.
+#[cfg(any(windows, test))]
+fn pipe_sddl(owner: &str, user: bool) -> String {
+    const FULL: &str = "(A;;GA;;;SY)(A;;GA;;;BA)";
+    if user {
+        format!("O:{owner}D:P{FULL}(A;;GA;;;{owner})")
+    } else {
+        format!("O:{owner}D:P{FULL}(A;;0x12008b;;;IU)")
+    }
+}
+
+#[cfg(windows)]
+fn bind_named_pipe(
+    path: &std::path::Path,
+    sddl: &str,
+    first: bool,
+) -> anyhow::Result<NamedPipeServer> {
     let mut options = ServerOptions::new();
     options
         .first_pipe_instance(first)
         .reject_remote_clients(true);
-    let descriptor = SecurityDescriptor::from_sddl(PIPE_SDDL)?;
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.as_ptr(),
@@ -1347,30 +1472,48 @@ fn client_executable_for_daemon(executable: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn bind_unix(path: &Path, access: LocalApiAccess) -> anyhow::Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create socket directory {}", parent.display()))?;
-    }
+    use std::os::unix::fs::DirBuilderExt;
 
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            std::fs::remove_file(path)
-                .with_context(|| format!("remove stale socket {}", path.display()))?;
-        }
-        Ok(_) => bail!("refusing to replace non-socket path {}", path.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspect socket {}", path.display()));
-        }
-    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create socket directory {}", parent.display()))?;
 
-    let listener =
-        UnixListener::bind(path).with_context(|| format!("bind socket {}", path.display()))?;
-    if let Err(error) = configure_socket_access(path, access) {
-        let _ = std::fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(listener)
+    // bind(2) creates the socket with the process umask, and the owner and
+    // mode can only be changed by path afterwards. Bind inside a fresh
+    // owner-only directory so no other user can connect to, or swap in a
+    // symlink for, the socket before its access is configured, then rename
+    // it into place. The short names keep the temporary path no longer than
+    // the final one, within the socket path length limit.
+    let staging = parent.join(format!(".{:08x}", rand::random::<u32>()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .with_context(|| format!("create socket staging directory {}", staging.display()))?;
+    let staged = staging.join("s");
+    let result = (|| {
+        let listener = UnixListener::bind(&staged)
+            .with_context(|| format!("bind socket {}", path.display()))?;
+        configure_socket_access(&staged, access)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_socket() => {}
+            Ok(_) => bail!("refusing to replace non-socket path {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect socket {}", path.display()));
+            }
+        }
+        // rename(2) atomically replaces a stale socket and never follows a
+        // symlink at the destination.
+        std::fs::rename(&staged, path)
+            .with_context(|| format!("install socket {}", path.display()))?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&staging);
+    result
 }
 
 #[cfg(unix)]
@@ -1462,6 +1605,45 @@ mod tests {
     use agentdesktop_core::config::{self, parse_daemon};
     use agentdesktop_core::model::{Agent, Discovery, LlmProxyInfo};
     use tokio::sync::{mpsc, watch};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_is_owner_only_from_the_start_and_replaces_a_stale_one() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("agentdesktop.sock");
+        std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let listener = super::bind_unix(&socket, super::LocalApiAccess::Owner).unwrap();
+        let metadata = std::fs::symlink_metadata(&socket).unwrap();
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        // Only the socket is left behind, not the staging directory.
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        tokio::net::UnixStream::connect(&socket).await.unwrap();
+        listener.accept().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_refuses_to_replace_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        let socket = root.path().join("agentdesktop.sock");
+        std::os::unix::fs::symlink(&target, &socket).unwrap();
+
+        assert!(super::bind_unix(&socket, super::LocalApiAccess::Owner).is_err());
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn pi_startup_paths_require_user_mode() {
@@ -2313,6 +2495,26 @@ programs:
         .expect("valid local configuration");
         validate_dry_run(&local).expect("local dry run works");
     }
+    #[test]
+    fn the_pipe_lets_users_exchange_data_but_not_serve_it() {
+        // FILE_GENERIC_READ | FILE_WRITE_DATA, without FILE_APPEND_DATA
+        // (FILE_CREATE_PIPE_INSTANCE).
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_WRITE_DATA: u32 = 0x2;
+        const FILE_CREATE_PIPE_INSTANCE: u32 = 0x4;
+        assert_eq!(FILE_GENERIC_READ | FILE_WRITE_DATA, 0x0012_008b);
+        assert_eq!(0x0012_008b & FILE_CREATE_PIPE_INSTANCE, 0);
+        assert_eq!(
+            super::pipe_sddl("S-1-5-18", false),
+            "O:S-1-5-18D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;IU)"
+        );
+        assert_eq!(
+            super::pipe_sddl("S-1-5-21-1-1001", true),
+            "O:S-1-5-21-1-1001D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-1-5-21-1-1001)",
+            "only the account itself uses a user-mode daemon"
+        );
+    }
+
     fn daemon_args(user: bool) -> DaemonArgs {
         DaemonArgs {
             user,
@@ -2664,5 +2866,117 @@ programs:
             restored.llm_gateway.unwrap().url.as_str(),
             "https://other.example/v1"
         );
+    }
+}
+
+/// The local API pipe on a real Windows pipe: the daemon's side (creating it,
+/// identifying each caller) and the client's (checking who serves it).
+#[cfg(all(test, windows))]
+mod windows_pipe_tests {
+    use std::{path::PathBuf, time::Duration};
+
+    use axum::{Extension, Json, Router, routing::get};
+
+    use crate::caller::Caller;
+
+    fn pipe_name() -> PathBuf {
+        PathBuf::from(format!(
+            r"\\.\pipe\agentdesktop-test-{:016x}",
+            rand::random::<u64>()
+        ))
+    }
+
+    /// The API, reduced to answering who called it.
+    fn whoami() -> Router {
+        Router::new().route(
+            "/whoami",
+            get(|Extension(caller): Extension<Caller>| async move {
+                Json(serde_json::json!({ "account": caller.account, "admin": caller.admin }))
+            }),
+        )
+    }
+
+    /// Asks `pipe` who this process is, retrying while the daemon starts.
+    async fn ask(pipe: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+        let mut attempts = 0;
+        loop {
+            match agentdesktop_client::get(pipe, "/whoami").await {
+                Err(_) if attempts < 50 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_identifies_the_account_that_calls_it() {
+        let me = agentdesktop_core::windows::current_user_sid().unwrap();
+        for user in [true, false] {
+            let pipe = pipe_name();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let daemon = tokio::spawn({
+                let pipe = pipe.clone();
+                async move {
+                    super::serve_named_pipe(&pipe, user, whoami(), async {
+                        let _ = stopped.await;
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+
+            let answer = ask(&pipe).await.unwrap();
+            assert_eq!(answer["account"], me.as_str(), "user mode: {user}");
+            if std::env::var_os("CI").is_some() {
+                // CI runs as an elevated administrator.
+                assert_eq!(answer["admin"], true, "user mode: {user}");
+            }
+
+            // Another daemon cannot take over the name while this one
+            // serves it.
+            let error = super::serve_named_pipe(&pipe, user, whoami(), async { Ok(()) })
+                .await
+                .expect_err("a second daemon must not claim the pipe");
+            assert!(
+                format!("{error:#}").contains("another process already serves it"),
+                "{error:#}"
+            );
+
+            stop.send(()).unwrap();
+            daemon.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn client_refuses_a_pipe_owned_by_another_account() {
+        let me = agentdesktop_core::windows::current_user_sid().unwrap();
+        let pipe = pipe_name();
+        // Administrators is neither SYSTEM nor this account. Making it the
+        // owner needs an elevated administrator, which CI is.
+        let sddl = format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{me})");
+        let server = match super::bind_named_pipe(&pipe, &sddl, true) {
+            Ok(server) => server,
+            Err(error) if std::env::var_os("CI").is_none() => {
+                eprintln!(
+                    "skipping: run elevated to create a pipe owned by Administrators: {error:#}"
+                );
+                return;
+            }
+            Err(error) => panic!("{error:#}"),
+        };
+        let accept = tokio::spawn(async move {
+            let _ = server.connect().await;
+            // Hold the connection until the client has looked.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let error = agentdesktop_client::get::<serde_json::Value>(&pipe, "/whoami")
+            .await
+            .expect_err("the client must refuse the pipe");
+        let message = format!("{error:#}");
+        assert!(message.contains("owned by S-1-5-32-544"), "{message}");
+        assert!(message.contains("posing as the daemon"), "{message}");
+        accept.abort();
     }
 }

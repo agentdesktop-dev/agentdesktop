@@ -97,6 +97,11 @@ export interface ManagedDeviceSnapshot {
   user: "signedOut" | "awaitingAuthentication" | "signedIn" | null;
   /** The code to confirm when signing in with device authorization. */
   userCode: string | null;
+  /**
+   * Another account on this computer signed in, or is signing in: this one
+   * can neither sign in nor sign out.
+   */
+  anotherLocalAccount: boolean;
 }
 
 export interface McpServer {

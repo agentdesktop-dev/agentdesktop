@@ -32,6 +32,8 @@ use tokio::{
 };
 
 use crate::{
+    access::LocalOwner,
+    caller::Caller,
     enrollment::EnrollmentState,
     identity::{self, Enrollment, Identity},
     oidc, remote,
@@ -67,6 +69,10 @@ pub struct Session {
     pub oauth: OAuthCredentials,
     pub token_endpoint: String,
     pub client_id: String,
+    /// The local account the user signed in from ([`Caller::account`]); only
+    /// it, or an administrator, may use the session through the local API.
+    /// `None` until someone claims it ([`claim_owner`]).
+    pub owner: Option<String>,
 }
 
 /// What is kept outside the secret store: enough to tell that a user is
@@ -78,6 +84,8 @@ struct StoredSession {
     session_id: String,
     token_endpoint: String,
     client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 /// Marks a stored session whose OAuth credentials cannot be read, for example
@@ -148,6 +156,53 @@ pub(crate) async fn credential_owner(state_dir: &Path) -> Option<String> {
     })
 }
 
+/// Who owns the session of the user signed in on this device, for the local
+/// API. Neither the secret store nor the identity provider is involved.
+pub(crate) async fn local_owner(state_dir: &Path) -> anyhow::Result<LocalOwner> {
+    let Some((device_id, _)) = load_enrollment(state_dir).await? else {
+        return Ok(LocalOwner::NobodySignedIn);
+    };
+    Ok(LocalOwner::of(
+        load_metadata(state_dir, &device_id).await?.as_ref(),
+    ))
+}
+
+/// Records `account` as the owner of the signed-in user's session if it has
+/// none yet, and returns the session's owner afterwards.
+pub(crate) async fn claim_owner(state_dir: &Path, account: &str) -> anyhow::Result<LocalOwner> {
+    // A refresh rewrites the metadata it read before; let it finish first.
+    let _guard = REFRESH.lock().await;
+    let Some((device_id, _)) = load_enrollment(state_dir).await? else {
+        return Ok(LocalOwner::NobodySignedIn);
+    };
+    let Some(mut stored) = load_metadata(state_dir, &device_id).await? else {
+        return Ok(LocalOwner::NobodySignedIn);
+    };
+    if stored.owner.is_some() {
+        return Ok(LocalOwner::of(Some(&stored)));
+    }
+    stored.owner = Some(account.to_owned());
+    let state_dir = state_dir.to_owned();
+    blocking(move || write_metadata(&state_dir, &stored)).await?;
+    tracing::info!(
+        account,
+        "recorded the local account that owns the user's session"
+    );
+    Ok(LocalOwner::Account(account.to_owned()))
+}
+
+impl LocalOwner {
+    fn of(stored: Option<&StoredSession>) -> Self {
+        match stored {
+            None => Self::NobodySignedIn,
+            Some(StoredSession { owner: None, .. }) => Self::Unrecorded,
+            Some(StoredSession {
+                owner: Some(owner), ..
+            }) => Self::Account(owner.clone()),
+        }
+    }
+}
+
 async fn load_metadata(state_dir: &Path, device_id: &str) -> anyhow::Result<Option<StoredSession>> {
     let path = state_dir.join(METADATA_FILE);
     let stored: StoredSession = match tokio::fs::read(&path).await {
@@ -181,6 +236,7 @@ async fn load(state_dir: &Path, device_id: &str) -> anyhow::Result<Option<Sessio
         oauth,
         token_endpoint: stored.token_endpoint,
         client_id: stored.client_id,
+        owner: stored.owner,
     }))
 }
 
@@ -197,6 +253,7 @@ pub(crate) async fn save(
         session_id: session.id.clone(),
         token_endpoint: session.token_endpoint.clone(),
         client_id: session.client_id.clone(),
+        owner: session.owner.clone(),
     };
     blocking(move || {
         secure_fs::ensure_private_dir(&state_dir)?;
@@ -237,6 +294,7 @@ pub(crate) fn adopt_legacy(
             session_id: oidc::random_secret(),
             token_endpoint: token_endpoint.to_owned(),
             client_id: client_id.to_owned(),
+            owner: None,
         },
     )
     .context("move the OIDC session out of the device identity")
@@ -405,6 +463,8 @@ pub(crate) async fn end(
     Ok(())
 }
 
+type PendingSignIn = (JoinHandle<()>, Caller);
+
 /// Signs a user in on a device enrolled with an enrollment token, on behalf
 /// of the local API. Signing out goes through the controller session loop,
 /// like on any other device.
@@ -415,8 +475,8 @@ pub struct SignIn {
     enrollment: EnrollmentState,
     callback_listen: Option<SocketAddr>,
     open_browser: bool,
-    /// The sign-in the user has not completed yet.
-    pending: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// The sign-in the user has not completed yet, and who started it.
+    pending: Arc<Mutex<Option<PendingSignIn>>>,
 }
 
 impl SignIn {
@@ -446,11 +506,23 @@ impl SignIn {
         status
     }
 
-    /// Starts a user's sign-in and returns once there is something to show:
-    /// the page where the user signs in, or the outcome if the sign-in ended
-    /// first. The sign-in itself continues in the background. Calling this
-    /// again while one is pending returns the same page.
-    pub async fn start(&self) -> anyhow::Result<EnrollmentStatus> {
+    /// Who started the sign-in the user has not completed yet, if any.
+    pub async fn initiator(&self) -> Option<Caller> {
+        self.pending
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(pending, _)| !pending.is_finished())
+            .map(|(_, initiator)| initiator.clone())
+    }
+
+    /// Starts a user's sign-in on behalf of `initiator` and returns once
+    /// there is something to show: the page where the user signs in, or the
+    /// outcome if the sign-in ended first. The sign-in itself continues in
+    /// the background, and the session it starts is the initiator's. Calling
+    /// this again while one is pending returns the same page, and keeps its
+    /// initiator.
+    pub async fn start(&self, initiator: &Caller) -> anyhow::Result<EnrollmentStatus> {
         let status = self.status().await;
         match status.user.as_deref() {
             None if status.status != EnrollmentStatus::ENROLLED => {
@@ -462,18 +534,25 @@ impl SignIn {
         }
         let mut pending = self.pending.lock().await;
         let mut outcome = None;
-        if pending.as_ref().is_none_or(JoinHandle::is_finished) {
+        if pending
+            .as_ref()
+            .is_none_or(|(pending, _)| pending.is_finished())
+        {
             let (sender, receiver) = oneshot::channel();
             outcome = Some(receiver);
             let sign_in = self.clone();
-            *pending = Some(tokio::spawn(async move {
-                let result = sign_in.complete().await;
+            // An administrator signing in is taken to do it for the device's
+            // user, whose first call then claims the session.
+            let owner = (!initiator.admin).then(|| initiator.account.clone());
+            let task = tokio::spawn(async move {
+                let result = sign_in.complete(owner).await;
                 sign_in.enrollment.user_sign_in_ended().await;
                 if let Err(error) = &result {
                     tracing::warn!(error = %format!("{error:#}"), "user sign-in failed");
                 }
                 let _ = sender.send(result);
-            }));
+            });
+            *pending = Some((task, initiator.clone()));
         }
         drop(pending);
 
@@ -504,7 +583,7 @@ impl SignIn {
         }
     }
 
-    async fn complete(&self) -> anyhow::Result<()> {
+    async fn complete(&self, owner: Option<String>) -> anyhow::Result<()> {
         let path = self.state_dir.join("identity.json");
         let identity = blocking(move || identity::load(&path))
             .await?
@@ -512,7 +591,7 @@ impl SignIn {
         if identity.enrollment.belongs_to_user() {
             bail!("the device is not enrolled with an enrollment token");
         }
-        let session = oidc::attach_user(
+        let mut session = oidc::attach_user(
             &self.controller,
             &identity,
             &self.enrollment,
@@ -520,6 +599,7 @@ impl SignIn {
             self.open_browser,
         )
         .await?;
+        session.owner = owner;
         save(&self.state_dir, &identity.device_id, &session).await?;
         tracing::info!(device_id = %identity.device_id, "signed in user on device");
         Ok(())
@@ -527,7 +607,7 @@ impl SignIn {
 
     /// Cancels the sign-in the user has not completed yet, if any.
     pub async fn cancel(&self) {
-        if let Some(pending) = self.pending.lock().await.take() {
+        if let Some((pending, _)) = self.pending.lock().await.take() {
             pending.abort();
         }
         self.enrollment.user_sign_in_ended().await;
@@ -602,6 +682,14 @@ mod tests {
     use super::*;
 
     type Reply<T> = Result<tonic::Response<T>, tonic::Status>;
+
+    /// The local account that signs in, in these tests.
+    fn user() -> Caller {
+        Caller {
+            account: "1000".to_owned(),
+            admin: false,
+        }
+    }
 
     /// A controller that records who signed in and how often anyone signed out.
     #[derive(Clone)]
@@ -860,7 +948,8 @@ mod tests {
         assert_eq!(status.user.as_deref(), Some("signedOut"));
         assert_eq!(fixture.access_token().await.unwrap(), None);
 
-        let prompt = fixture.sign_in.start().await.unwrap();
+        let prompt = fixture.sign_in.start(&user()).await.unwrap();
+        assert_eq!(fixture.sign_in.initiator().await, Some(user()));
         assert_eq!(prompt.status, "enrolled", "signing in is not enrolling");
         assert_eq!(prompt.user.as_deref(), Some("awaitingAuthentication"));
         assert_eq!(
@@ -872,12 +961,23 @@ mod tests {
         let status = fixture.signed_in().await;
         assert_eq!(status.authorization_url, None);
         assert_eq!(
+            local_owner(state_dir).await.unwrap(),
+            LocalOwner::Account("1000".to_owned()),
+            "the session is the account's that started the sign-in"
+        );
+        assert_eq!(
             *fixture.attached.lock().await,
             vec![("Bearer access-token".to_owned(), "id-token".to_owned()); 2],
             "an interrupted call is retried with the same sign-in"
         );
         assert_eq!(
-            fixture.sign_in.start().await.unwrap().user.as_deref(),
+            fixture
+                .sign_in
+                .start(&user())
+                .await
+                .unwrap()
+                .user
+                .as_deref(),
             Some("signedIn"),
             "signing in again starts nothing"
         );
@@ -905,13 +1005,50 @@ mod tests {
         );
         assert_eq!(fixture.access_token().await.unwrap(), None);
         assert!(identity::load(&identity_path).unwrap().is_some());
+        assert_eq!(
+            local_owner(state_dir).await.unwrap(),
+            LocalOwner::NobodySignedIn,
+            "the owner goes with the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_administrators_sign_in_is_claimed_by_the_first_account_to_use_it() {
+        let fixture = Fixture::start().await;
+        let state_dir = fixture.directory.path();
+        let admin = Caller {
+            account: "0".to_owned(),
+            admin: true,
+        };
+        fixture.sign_in.start(&admin).await.unwrap();
+        fixture.signed_in().await;
+        assert_eq!(
+            local_owner(state_dir).await.unwrap(),
+            LocalOwner::Unrecorded
+        );
+        assert_eq!(
+            claim_owner(state_dir, "1000").await.unwrap(),
+            LocalOwner::Account("1000".to_owned())
+        );
+        assert_eq!(
+            claim_owner(state_dir, "1001").await.unwrap(),
+            LocalOwner::Account("1000".to_owned()),
+            "a claimed session keeps its owner"
+        );
+        fixture.expire_access_token("refresh-token").await;
+        fixture.access_token().await.unwrap();
+        assert_eq!(
+            local_owner(state_dir).await.unwrap(),
+            LocalOwner::Account("1000".to_owned()),
+            "a refresh keeps the owner"
+        );
     }
 
     #[tokio::test]
     async fn a_rejected_refresh_token_signs_the_user_out_and_keeps_the_device() {
         let fixture = Fixture::start().await;
         let state_dir = fixture.directory.path();
-        fixture.sign_in.start().await.unwrap();
+        fixture.sign_in.start(&user()).await.unwrap();
         fixture.signed_in().await;
         fixture.expire_access_token("ended").await;
 
@@ -945,7 +1082,7 @@ mod tests {
     async fn an_unreadable_session_signs_the_user_out() {
         let fixture = Fixture::start().await;
         let state_dir = fixture.directory.path();
-        fixture.sign_in.start().await.unwrap();
+        fixture.sign_in.start(&user()).await.unwrap();
         fixture.signed_in().await;
         SecretStore::new(state_dir)
             .unwrap()
@@ -965,7 +1102,7 @@ mod tests {
     async fn removing_the_device_identity_removes_its_users_session() {
         let fixture = Fixture::start().await;
         let state_dir = fixture.directory.path();
-        fixture.sign_in.start().await.unwrap();
+        fixture.sign_in.start(&user()).await.unwrap();
         fixture.signed_in().await;
 
         identity::delete(&state_dir.join("identity.json"), "token-device")

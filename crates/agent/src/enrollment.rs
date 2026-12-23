@@ -28,6 +28,7 @@ impl LoginPrompt<'_> {
                     authorization_url: Some(authorization_url),
                     user_code,
                     user: None,
+                    another_local_account: false,
                 };
             }
             Self::User(enrollment) => {
@@ -56,6 +57,7 @@ impl EnrollmentState {
                 authorization_url: None,
                 user_code: None,
                 user: None,
+                another_local_account: false,
             })),
         }
     }
@@ -70,6 +72,7 @@ impl EnrollmentState {
             authorization_url: None,
             user_code: None,
             user: None,
+            another_local_account: false,
         };
     }
 

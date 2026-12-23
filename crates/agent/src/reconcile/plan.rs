@@ -234,6 +234,14 @@ impl ReconcilePlan {
         }
         let observed = self.observed.into_inner();
         for (index, change) in self.operations.into_inner().into_iter().enumerate() {
+            // Under SYSTEM, a file in a directory a standard user controls is
+            // refused even when it already has the planned contents: that
+            // user could change it, or redirect the write or removal.
+            crate::secure_fs::verify_system_trusted(
+                &change.path,
+                crate::secure_fs::TrustedUse::MachinePolicy,
+            )
+            .map_err(|error| (error, ApplyStop::Operation(index)))?;
             if let Some(contents) = &change.contents
                 && already_in_place(&change.path, contents, change.permissions, &observed)
             {
@@ -247,8 +255,7 @@ impl ReconcilePlan {
                             .parent()
                             .filter(|p| !p.as_os_str().is_empty())
                             .unwrap_or_else(|| Path::new("."));
-                        fs::create_dir_all(parent)
-                            .with_context(|| format!("create directory {}", parent.display()))?;
+                        crate::secure_fs::create_shared_dir_all(parent)?;
                         crate::secure_fs::atomic_write(&change.path, &contents, change.permissions)
                     }
                     None => fs::remove_file(&change.path)

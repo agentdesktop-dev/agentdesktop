@@ -67,6 +67,7 @@ futures-util = "0.3"
 sha1 = "0.11"
 tempfile = "3"
 testcontainers = "0.28"
+tower = { version = "0.5", features = ["util"] }
 tracing-subscriber.workspace = true
 # `start_paused` keeps the interval-driven inventory tests deterministic.
 tokio = { workspace = true, features = ["test-util"] }
@@ -87,5 +88,8 @@ windows-sys = { version = "0.101", features = [
 	"Win32_Foundation",
 	"Win32_Security",
 	"Win32_Security_Authorization",
+	"Win32_Storage_FileSystem",
+	"Win32_System_Pipes",
 	"Win32_System_Registry",
+	"Win32_System_Threading",
 ] }

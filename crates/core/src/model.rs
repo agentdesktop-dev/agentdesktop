@@ -254,7 +254,7 @@ pub struct ManagedProgram {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollmentStatus {
     pub status: String,
@@ -270,6 +270,11 @@ pub struct EnrollmentStatus {
     /// the user who enrolled the device is its user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Whether the user signed in, or signing in, is another local account's
+    /// than the caller's: the caller may not sign in or out, and does not
+    /// see where that sign-in is completed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub another_local_account: bool,
 }
 
 /// The values of `status`, then of `user`.

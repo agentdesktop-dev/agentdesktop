@@ -119,6 +119,9 @@ export function StatusView({
   // Set on a device enrolled with an enrollment token: the device is
   // enrolled without a user, and a user signs in and out separately.
   const user = enrolled ? (managedDevice?.user ?? null) : null;
+  // The device's user is another account on this computer: only that
+  // account, or an administrator, can sign in or out.
+  const anotherAccount = managedDevice?.anotherLocalAccount ?? false;
   const agents = discovery?.agents ?? [];
   const capabilityCount = agents.reduce(
     (total, agent) =>
@@ -186,16 +189,22 @@ export function StatusView({
             <div>
               <strong>User</strong>
               <span>
-                {user === "signedIn"
-                  ? "Signed in for LLM gateway access"
-                  : user === "awaitingAuthentication"
-                    ? managedDevice?.userCode
-                      ? `Confirm the code ${managedDevice.userCode} in your browser`
-                      : "Continue signing in in your browser"
-                    : "Sign in to use the LLM gateway"}
+                {anotherAccount
+                  ? user === "signedIn"
+                    ? "Another account on this computer is signed in"
+                    : "Another account on this computer is signing in"
+                  : user === "signedIn"
+                    ? "Signed in for LLM gateway access"
+                    : user === "awaitingAuthentication"
+                      ? managedDevice?.userCode
+                        ? `Confirm the code ${managedDevice.userCode} in your browser`
+                        : "Continue signing in in your browser"
+                      : "Sign in to use the LLM gateway"}
               </span>
             </div>
-            {user === "signedIn" ? (
+            {anotherAccount ? (
+              <span className="badge neutral">Other account</span>
+            ) : user === "signedIn" ? (
               <span className="badge success">Signed in</span>
             ) : (
               <button
@@ -351,7 +360,7 @@ export function StatusView({
         <div className="advanced-config-body">
           <DaemonInformation info={runtime?.daemon} />
 
-          {managed && enrolled && user !== "signedOut" ? (
+          {managed && enrolled && user !== "signedOut" && !anotherAccount ? (
             <section
               className="advanced-danger-zone"
               aria-labelledby="logout-heading"

@@ -110,7 +110,7 @@ async fn managed_chat_models_lifecycle() -> anyhow::Result<()> {
         container.exec(&["chown", "tester:tester", CONFIG]).await?;
         let daemon = ["runuser", "-u", "tester", "--", "agentdesktop", "daemon", "--config", CONFIG];
         container.start_process("daemon", &daemon).await?;
-        container.wait_ready(&["agentdesktop", "--socket", SOCKET, "status"]).await?;
+        container.wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"]).await?;
 
         info!("Checking the written chat language models file");
         let pairing = container.exec(&["cat", PAIRING]).await?;
@@ -146,7 +146,7 @@ async fn managed_chat_models_lifecycle() -> anyhow::Result<()> {
         container.write(CONFIG, &config(false)).await?;
         container.stop_process("daemon").await?;
         container.start_process("daemon", &daemon).await?;
-        container.wait_ready(&["agentdesktop", "--socket", SOCKET, "status"]).await?;
+        container.wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"]).await?;
         let remaining: serde_json::Value = serde_json::from_str(&container.exec(&["cat", CHAT_MODELS]).await?)?;
         let vendors = remaining.as_array().cloned().unwrap_or_default();
         ensure!(vendors.len() == 1 && vendors[0]["name"] == "my-own", "managed entry not removed: {remaining}");
@@ -311,7 +311,7 @@ async fn managed_settings_github_models_lifecycle() -> anyhow::Result<()> {
         container.exec(&["chown", "tester:tester", CONFIG]).await?;
         let daemon = ["runuser", "-u", "tester", "--", "agentdesktop", "daemon", "--config", CONFIG];
         container.start_process("daemon", &daemon).await?;
-        container.wait_ready(&["agentdesktop", "--socket", SOCKET, "status"]).await?;
+        container.wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"]).await?;
 
         info!("Checking the written settings file");
         let pairing = container.exec(&["cat", PAIRING]).await?;
@@ -346,7 +346,7 @@ async fn managed_settings_github_models_lifecycle() -> anyhow::Result<()> {
         container.write(CONFIG, &config(true, &echo_url)).await?;
         container.stop_process("daemon").await?;
         container.start_process("daemon", &daemon).await?;
-        container.wait_ready(&["agentdesktop", "--socket", SOCKET, "status"]).await?;
+        container.wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"]).await?;
         let (head, echoed) = websocket_through_proxy(&format!("{override_url}/responses")).await?;
         ensure!(echoed == "hi", "echo payload: {echoed:?}");
         ensure!(head.to_ascii_lowercase().contains("sec-websocket-accept:"), "101 without the accept header: {head}");
@@ -361,7 +361,7 @@ async fn managed_settings_github_models_lifecycle() -> anyhow::Result<()> {
         container.write(CONFIG, &config(false, &gateway.url)).await?;
         container.stop_process("daemon").await?;
         container.start_process("daemon", &daemon).await?;
-        container.wait_ready(&["agentdesktop", "--socket", SOCKET, "status"]).await?;
+        container.wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"]).await?;
         let remaining_text = container.exec(&["cat", SETTINGS]).await?;
         ensure!(remaining_text.contains("// keep this comment"), "comment lost on removal: {remaining_text}");
         let remaining = jsonc(&remaining_text)?;
@@ -429,7 +429,7 @@ async fn program_status_reports_inactive_without_the_proxy() -> anyhow::Result<(
             ];
             container.start_process("daemon", &daemon).await?;
             container
-                .wait_ready(&["agentdesktop", "--socket", SOCKET, "status"])
+                .wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"])
                 .await?;
 
             info!("Checking the program outcome line in the daemon log");
@@ -471,7 +471,7 @@ async fn reconcile_tick_recreates_a_deleted_managed_file() -> anyhow::Result<()>
         container.exec(&["chown", "-R", "tester:tester", "/home/tester"]).await?;
         let daemon = ["runuser", "-u", "tester", "--", "agentdesktop", "daemon", "--config", CONFIG];
         container.start_process("daemon", &daemon).await?;
-        container.wait_ready(&["agentdesktop", "--socket", SOCKET, "status"]).await?;
+        container.wait_ready_as("tester", &["agentdesktop", "--socket", SOCKET, "status"]).await?;
         container.exec(&["test", "-e", CHAT_MODELS]).await?;
 
         info!("Deleting the managed file and waiting for the tick");
