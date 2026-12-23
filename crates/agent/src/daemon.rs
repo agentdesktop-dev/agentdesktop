@@ -2868,3 +2868,115 @@ programs:
         );
     }
 }
+
+/// The local API pipe on a real Windows pipe: the daemon's side (creating it,
+/// identifying each caller) and the client's (checking who serves it).
+#[cfg(all(test, windows))]
+mod windows_pipe_tests {
+    use std::{path::PathBuf, time::Duration};
+
+    use axum::{Extension, Json, Router, routing::get};
+
+    use crate::caller::Caller;
+
+    fn pipe_name() -> PathBuf {
+        PathBuf::from(format!(
+            r"\\.\pipe\agentdesktop-test-{:016x}",
+            rand::random::<u64>()
+        ))
+    }
+
+    /// The API, reduced to answering who called it.
+    fn whoami() -> Router {
+        Router::new().route(
+            "/whoami",
+            get(|Extension(caller): Extension<Caller>| async move {
+                Json(serde_json::json!({ "account": caller.account, "admin": caller.admin }))
+            }),
+        )
+    }
+
+    /// Asks `pipe` who this process is, retrying while the daemon starts.
+    async fn ask(pipe: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+        let mut attempts = 0;
+        loop {
+            match agentdesktop_client::get(pipe, "/whoami").await {
+                Err(_) if attempts < 50 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_identifies_the_account_that_calls_it() {
+        let me = agentdesktop_core::windows::current_user_sid().unwrap();
+        for user in [true, false] {
+            let pipe = pipe_name();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let daemon = tokio::spawn({
+                let pipe = pipe.clone();
+                async move {
+                    super::serve_named_pipe(&pipe, user, whoami(), async {
+                        let _ = stopped.await;
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+
+            let answer = ask(&pipe).await.unwrap();
+            assert_eq!(answer["account"], me.as_str(), "user mode: {user}");
+            if std::env::var_os("CI").is_some() {
+                // CI runs as an elevated administrator.
+                assert_eq!(answer["admin"], true, "user mode: {user}");
+            }
+
+            // Another daemon cannot take over the name while this one
+            // serves it.
+            let error = super::serve_named_pipe(&pipe, user, whoami(), async { Ok(()) })
+                .await
+                .expect_err("a second daemon must not claim the pipe");
+            assert!(
+                format!("{error:#}").contains("another process already serves it"),
+                "{error:#}"
+            );
+
+            stop.send(()).unwrap();
+            daemon.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn client_refuses_a_pipe_owned_by_another_account() {
+        let me = agentdesktop_core::windows::current_user_sid().unwrap();
+        let pipe = pipe_name();
+        // Administrators is neither SYSTEM nor this account. Making it the
+        // owner needs an elevated administrator, which CI is.
+        let sddl = format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{me})");
+        let server = match super::bind_named_pipe(&pipe, &sddl, true) {
+            Ok(server) => server,
+            Err(error) if std::env::var_os("CI").is_none() => {
+                eprintln!(
+                    "skipping: run elevated to create a pipe owned by Administrators: {error:#}"
+                );
+                return;
+            }
+            Err(error) => panic!("{error:#}"),
+        };
+        let accept = tokio::spawn(async move {
+            let _ = server.connect().await;
+            // Hold the connection until the client has looked.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let error = agentdesktop_client::get::<serde_json::Value>(&pipe, "/whoami")
+            .await
+            .expect_err("the client must refuse the pipe");
+        let message = format!("{error:#}");
+        assert!(message.contains("owned by S-1-5-32-544"), "{message}");
+        assert!(message.contains("posing as the daemon"), "{message}");
+        accept.abort();
+    }
+}
