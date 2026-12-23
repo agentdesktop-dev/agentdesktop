@@ -531,11 +531,13 @@ session it:
 The session itself is the bidirectional `Connect` stream:
 
 - The controller authenticates the stream as described in
-  [Identity model](#identity-model). It then pushes the current
-  `DaemonConfig` and pushes every later revision.
+  [Identity model](#identity-model).
 - The daemon sends `Hello`, which must name the same device as the
   certificate, then `Inventory`, periodic `Heartbeat` messages,
   `ConfigStatus` after each apply, and opt-in `TelemetryEvent` messages.
+- After the `Hello`, the controller pushes the `DaemonConfig` assigned to the
+  device (see [Configuration assignments](../README.md#configuration-assignments)),
+  and pushes it again whenever the assigned document changes.
 - The bearer token is fixed for the life of the stream, so the controller
   re-checks it with UserInfo every 5 minutes. It closes the stream if the IdP
   rejects the token or reports a different subject, for example after the

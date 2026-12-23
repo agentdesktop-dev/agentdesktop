@@ -180,7 +180,7 @@ fn jwks_from_rsa_pem(pem: &[u8], key_id: &str) -> anyhow::Result<GatewayJwks> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use aws_lc_rs::{
@@ -193,7 +193,7 @@ mod tests {
 
     use super::{Actor, Claims, GatewayJwtIssuer};
 
-    fn test_issuer() -> GatewayJwtIssuer {
+    pub(crate) fn test_issuer() -> GatewayJwtIssuer {
         let key_pair = KeyPair::generate(KeySize::Rsa2048).expect("generate RSA key");
         let der: Pkcs8V1Der<'static> = key_pair.as_der().expect("encode private key");
         let pem = pem_rfc7468::encode_string("PRIVATE KEY", LineEnding::LF, der.as_ref())

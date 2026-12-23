@@ -1065,6 +1065,92 @@ Someone with database access can drop the triggers and edit the table, so treat
 the SIEM as the record of truth. On PostgreSQL, also revoke `UPDATE`, `DELETE`
 and `TRUNCATE` on `admin_audit_events` from roles that do not need them.
 
+### Configuration assignments
+
+A file-mode controller can send different devices different daemon
+configurations: a pilot ring before the whole fleet, one policy per team, or
+an exception for one device. Each configuration is a complete document; the
+controller picks one per device and merges nothing. Point
+`daemonConfig.assignmentsPath` at a YAML file next to `daemonConfig.path`:
+
+```yaml
+# controller.yaml
+daemonConfig:
+  path: daemon.yaml              # devices that match no assignment get this one
+  revision: 13
+  assignmentsPath: assignments.yaml
+```
+
+```yaml
+# assignments.yaml: the first match wins
+assignments:
+  - name: build-mac-01           # one device with its own policy
+    match: device.hostname == "build-mac-01"
+    path: devices/build-mac-01.yaml
+  - name: engineering-next       # the next engineering policy, on pilot devices
+    match: >-
+      device.labels.?department.orValue("") in ["Engineering", "Platform"]
+      && device.labels.?ring.orValue("") == "pilot"
+    path: groups/engineering.next.yaml
+  - name: engineering
+    match: '"engineering" in user.claims.?groups.orValue([])'
+    path: groups/engineering.yaml
+  - name: next                   # the next default policy, on 10% of devices
+    match: device.bucket < 10
+    path: daemon.next.yaml
+```
+
+Each `match` is a [CEL](https://cel.dev) expression over two variables:
+
+| Variable | Contents |
+| --- | --- |
+| `device.id` | The device ID from the device certificate |
+| `device.hostname`, `device.os`, `device.architecture`, `device.agentVersion` | From the device's `Hello` |
+| `device.labels` | `controller.labels` from the daemon's local configuration file, as sent in `Hello` |
+| `device.claims` | The claims of the enrollment token the device enrolled with; empty for a device enrolled by a user |
+| `device.bucket` | A stable number from 0 to 99 derived from the device ID, for percentage rollouts: a device in `device.bucket < 10` stays in at `< 20` |
+| `user.issuer`, `user.subject` | The user who enrolled the device, or who is signed in on a token-enrolled device; absent without a user |
+| `user.claims` | That user's ID token claims, as verified at enrollment or sign-in; empty without a user |
+
+A device gets the configuration of the first assignment whose expression is
+`true`, and `daemonConfig.path` (named `default`) when none is. An expression
+that reads a key the device does not have fails, and a failed expression does
+not match; use `has(...)` or optional access (`.?key.orValue(...)`) to choose
+another outcome. A field `device` or `user` does not have (`device.hostnme`)
+is rejected when the file is loaded, and any other failure, such as a
+misspelled function or adding an int to a uint claim, or a result that is not
+a boolean, is logged as a warning once per load. Hostnames, labels and token claims are only as trustworthy as
+their source (see [What the controller knows about a device](docs/device-identity.md#what-the-controller-knows-about-a-device)):
+do not use one that users can change to relax policy.
+
+Names are 1 to 63 letters, digits, `.`, `_` or `-`, unique, and not `default`.
+Paths are resolved from the assignments file's directory. The controller
+watches the assignments file and every configuration it names; on any change
+it loads and validates all of them again, and keeps serving the last good set
+when one fails (the error shows on the Configuration page, as for
+`daemon.yaml`). The files are also loaded again every 15 seconds, so a
+configuration named before its directory exists, or a change the watcher
+missed (a directory replaced by another, a symlink into an unwatched
+directory), is picked up within that time. An empty file, or `assignments:`
+with nothing under it, has no assignments: every device gets the default.
+Every
+configuration is sent under `daemonConfig.revision`, so the device list
+compares revisions as before.
+
+The controller sends a device its configuration after the device's `Hello`,
+and sends it again only when the configuration assigned to it changes: after a
+change to that document or to the assignments, a new `Hello`, or a sign-in or
+sign-out on the device. A sign-in handled by another controller replica is
+seen within 5 minutes. The device list and the device page show the name of
+the configuration last sent to each device. An LLM gateway credential follows
+the gateway settings of the configuration assigned to the device when it is
+issued, from the device's last `Hello` and its current user.
+
+Widening a rollout, promoting it (the candidate becomes the stable document
+and its assignment is removed) and rolling it back (the assignment is removed)
+are all edits of these files. Assignments are not available in database mode
+yet.
+
 ### Configuration status
 
 Each apply reports the outcome for every managed program, next to the

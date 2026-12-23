@@ -2302,7 +2302,10 @@ mod fleet_service {
         until_open_at_most,
     };
     use crate::{
-        daemon_config::DaemonConfigStore, database::Database, oidc::OidcProvider,
+        assignments::Selector,
+        daemon_config::{Assignment, DaemonConfigSet, DaemonConfigStore},
+        database::Database,
+        oidc::OidcProvider,
         service::FleetAgentService,
     };
 
@@ -2426,10 +2429,23 @@ mod fleet_service {
         telemetry: Telemetry,
         idp: IdentityProvider,
         database: PathBuf,
+        devices: Database,
     }
 
     impl Controller {
         async fn start(limits: FleetLimits) -> Self {
+            Self::start_with(limits, DaemonConfigStore::new(Some(configuration()))).await
+        }
+
+        async fn start_with(limits: FleetLimits, daemon_config: DaemonConfigStore) -> Self {
+            Self::start_with_gateway(limits, daemon_config, None).await
+        }
+
+        async fn start_with_gateway(
+            limits: FleetLimits,
+            daemon_config: DaemonConfigStore,
+            gateway_jwt_issuer: Option<crate::gateway_jwt::GatewayJwtIssuer>,
+        ) -> Self {
             let idp = IdentityProvider::start().await;
             let database = std::env::temp_dir().join(format!(
                 "agentdesktop-fleet-service-{}-{}.db",
@@ -2446,9 +2462,9 @@ mod fleet_service {
             let telemetry = Telemetry::new().unwrap();
             let service = FleetAgentService::new(
                 Some(idp.client().await),
-                devices,
-                DaemonConfigStore::new(Some(configuration())),
-                None,
+                devices.clone(),
+                daemon_config,
+                gateway_jwt_issuer,
                 None,
                 &limits,
                 &telemetry.limits(),
@@ -2459,6 +2475,7 @@ mod fleet_service {
                 telemetry,
                 idp,
                 database,
+                devices,
             }
         }
 
@@ -2481,6 +2498,38 @@ mod fleet_service {
 
         fn enrollment(&self) -> Enrollment {
             Enrollment(self.service.clone())
+        }
+
+        fn service_database(&self) -> &Database {
+            &self.devices
+        }
+
+        /// Removes `DEVICE_ID`'s row, so loading its principal fails.
+        async fn forget_device(&self) {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.database.display()))
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM devices WHERE id = $1")
+                .bind(DEVICE_ID)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+
+        /// Replaces the identity provider claims stored for `DEVICE_ID`'s
+        /// user, as a new sign-in would.
+        async fn set_idp_claims(&self, claims: &str) {
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.database.display()))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE devices SET idp_claims_json = $1 WHERE id = $2")
+                .bind(claims)
+                .bind(DEVICE_ID)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
         }
     }
 
@@ -2563,8 +2612,21 @@ mod fleet_service {
         bounded(until_open_at_most(&connections, 0)).await;
     }
 
-    /// Calls `Connect` as `DEVICE_ID`. The session lasts until the returned
-    /// sender is dropped.
+    /// The hello `DEVICE_ID` sends when its session opens.
+    fn hello() -> AgentMessage {
+        AgentMessage {
+            message: Some(agentdesktop_proto::fleet::agent_message::Message::Hello(
+                agentdesktop_proto::fleet::Hello {
+                    device_id: DEVICE_ID.to_owned(),
+                    hostname: "host".to_owned(),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    /// Calls `Connect` as `DEVICE_ID` and sends its hello. The session lasts
+    /// until the returned sender is dropped.
     async fn connect(
         address: SocketAddr,
         pki: &Pki,
@@ -2572,7 +2634,23 @@ mod fleet_service {
         mpsc::Sender<AgentMessage>,
         Result<Streaming<ControllerMessage>, Status>,
     ) {
+        // The controller sends the configuration after the device's hello.
+        connect_with(address, pki, Some(hello())).await
+    }
+
+    /// Calls `Connect` as `DEVICE_ID`, first sending `first`, if any.
+    async fn connect_with(
+        address: SocketAddr,
+        pki: &Pki,
+        first: Option<AgentMessage>,
+    ) -> (
+        mpsc::Sender<AgentMessage>,
+        Result<Streaming<ControllerMessage>, Status>,
+    ) {
         let (outbound, receiver) = mpsc::channel::<AgentMessage>(1);
+        if let Some(first) = first {
+            outbound.send(first).await.expect("queue the first message");
+        }
         let mut request = Request::new(ReceiverStream::new(receiver));
         request
             .metadata_mut()
@@ -2599,6 +2677,294 @@ mod fleet_service {
             "the session ended before its configuration"
         );
         (outbound, session)
+    }
+
+    /// Configurations by name, under revision 1, assigned in order by the
+    /// selectors; `default` goes to devices that match none.
+    fn assigned(default: &str, assignments: &[(&str, &str, &str)]) -> DaemonConfigSet {
+        use sha2::{Digest, Sha256};
+
+        let config = |yaml: &str| DaemonConfig {
+            revision: 1,
+            yaml: yaml.as_bytes().to_vec(),
+            sha256: Sha256::digest(yaml.as_bytes()).to_vec(),
+        };
+        DaemonConfigSet::new(
+            config(default),
+            assignments
+                .iter()
+                .map(|(name, selector, yaml)| Assignment {
+                    name: (*name).to_owned(),
+                    selector: Selector::compile(selector).unwrap(),
+                    config: config(yaml),
+                })
+                .collect(),
+        )
+    }
+
+    fn hello_with_labels(labels: &[(&str, &str)]) -> AgentMessage {
+        let mut message = hello();
+        if let Some(agentdesktop_proto::fleet::agent_message::Message::Hello(hello)) =
+            &mut message.message
+        {
+            hello.labels = labels
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+        }
+        message
+    }
+
+    /// The YAML of the next message, which must be a configuration.
+    async fn next_configuration(session: &mut Streaming<ControllerMessage>) -> String {
+        use agentdesktop_proto::fleet::controller_message::Message;
+
+        let message = bounded(session.message())
+            .await
+            .expect("the session stays open")
+            .expect("the session stays open");
+        let Some(Message::DaemonConfig(config)) = message.message else {
+            panic!("expected a configuration, got {:?}", message.message);
+        };
+        String::from_utf8(config.yaml).unwrap()
+    }
+
+    async fn nothing_sent(session: &mut Streaming<ControllerMessage>) -> bool {
+        time::timeout(Duration::from_millis(300), session.message())
+            .await
+            .is_err()
+    }
+
+    async fn sent_name(controller: &Controller) -> Option<String> {
+        controller
+            .service_database()
+            .get_device(DEVICE_ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .daemon_config_name
+    }
+
+    /// When the device's principal cannot be loaded again, it keeps the
+    /// configuration last assigned from one that could: never the one of the
+    /// user it connected with, who may have signed out since.
+    #[tokio::test]
+    async fn a_failed_principal_reload_never_restores_the_user_the_device_connected_with() {
+        const ENGINEERING: &str = r#""engineering" in user.claims.?groups.orValue([])"#;
+        let store = DaemonConfigStore::with_set(Some(assigned(
+            "default",
+            &[("engineering", ENGINEERING, "eng")],
+        )));
+        let controller = Controller::start_with(FLEET_LIMITS, store).await;
+        controller
+            .set_idp_claims(r#"{"groups": ["engineering"]}"#)
+            .await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+        let (_outbound, session) = connect_with(address, &pki, Some(hello())).await;
+        let mut session = session.expect("open the session");
+        assert_eq!(next_configuration(&mut session).await, "eng");
+
+        controller.set_idp_claims("{}").await;
+        controller.service.user_changed(DEVICE_ID);
+        assert_eq!(next_configuration(&mut session).await, "default");
+
+        controller.forget_device().await;
+        controller.service.user_changed(DEVICE_ID);
+        assert!(
+            nothing_sent(&mut session).await,
+            "assigned from the principal loaded at connect"
+        );
+    }
+
+    /// The LLM gateway credential follows the policy of the configuration
+    /// assigned to the device when it is issued, not the default's, nor the
+    /// one last sent.
+    #[tokio::test]
+    async fn a_gateway_credential_follows_the_configuration_assigned_to_the_device() {
+        const PILOT: &str = r#"device.labels.?ring.orValue("") == "pilot""#;
+        const GATEWAY: &str = "llmGateway:\n  url: https://gateway.example.com\n  authentication:\n    type: controllerJwt\n    audience: gateway\n    allowedClientIds: [claude-code]\nprograms: {}\n";
+        let store = DaemonConfigStore::with_set(Some(assigned(
+            "programs: {}\n",
+            &[("pilot", PILOT, GATEWAY)],
+        )));
+        let controller = Controller::start_with_gateway(
+            FLEET_LIMITS,
+            store.clone(),
+            Some(crate::gateway_jwt::tests::test_issuer()),
+        )
+        .await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+        let credential = || async {
+            let mut request = Request::new(super::LlmGatewayCredentialRequest {
+                client_id: "claude-code".to_owned(),
+                subscription: false,
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", AUTHORIZATION.parse().unwrap());
+            bounded(
+                tls_client(address, &pki, true)
+                    .await
+                    .get_llm_gateway_credential(request),
+            )
+            .await
+        };
+
+        // Nothing sent yet: the default, which has no gateway.
+        let error = credential().await.expect_err("no gateway in the default");
+        assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
+
+        let (outbound, session) = connect_with(address, &pki, None).await;
+        let mut session = session.expect("open the session");
+        outbound
+            .send(hello_with_labels(&[("ring", "pilot")]))
+            .await
+            .unwrap();
+        assert_eq!(next_configuration(&mut session).await, GATEWAY);
+        let issued = credential()
+            .await
+            .expect("a credential under the pilot's gateway");
+        assert!(!issued.into_inner().credential.is_empty());
+
+        // Back on the default.
+        outbound.send(hello_with_labels(&[])).await.unwrap();
+        assert_eq!(next_configuration(&mut session).await, "programs: {}\n");
+        let error = credential().await.expect_err("no gateway in the default");
+        assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
+
+        // On the pilot again, then the device goes away and the pilot no
+        // longer selects it: the credential does not keep the pilot's policy.
+        outbound
+            .send(hello_with_labels(&[("ring", "pilot")]))
+            .await
+            .unwrap();
+        assert_eq!(next_configuration(&mut session).await, GATEWAY);
+        drop((outbound, session));
+        assert!(store.publish_set(assigned(
+            "programs: {}\n",
+            &[(
+                "pilot",
+                r#"device.labels.?ring.orValue("") == "beta""#,
+                GATEWAY
+            )],
+        )));
+        let error = credential()
+            .await
+            .expect_err("no gateway in the configuration assigned now");
+        assert_eq!(error.code(), tonic::Code::NotFound, "{error:?}");
+    }
+
+    /// A configuration change that adds a selector reading `user` assigns
+    /// from the user signed in now, not from the one the device's facts were
+    /// last loaded with.
+    #[tokio::test]
+    async fn a_configuration_change_that_reads_the_user_loads_the_user_again() {
+        const ENGINEERING: &str = r#""engineering" in user.claims.?groups.orValue([])"#;
+        let store = DaemonConfigStore::with_set(Some(assigned("default", &[])));
+        let controller = Controller::start_with(FLEET_LIMITS, store.clone()).await;
+        controller.set_idp_claims("{}").await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+        let (_outbound, session) = connect_with(address, &pki, Some(hello())).await;
+        let mut session = session.expect("open the session");
+        assert_eq!(next_configuration(&mut session).await, "default");
+
+        // A sign-in this replica was not told about: no selector reads the
+        // user yet, so nothing is reloaded until one does.
+        controller
+            .set_idp_claims(r#"{"groups": ["engineering"]}"#)
+            .await;
+        assert!(nothing_sent(&mut session).await);
+        assert!(store.publish_set(assigned("default", &[("engineering", ENGINEERING, "eng")])));
+        assert_eq!(next_configuration(&mut session).await, "eng");
+    }
+
+    /// A device gets nothing before its hello, then the configuration of the
+    /// first assignment it matches; it gets another one only when its own
+    /// changes, also when its user changes while it stays connected.
+    #[tokio::test]
+    async fn a_device_gets_the_configuration_assigned_to_it_after_its_hello() {
+        const PILOT: &str = r#"device.labels.?ring.orValue("") == "pilot""#;
+        const ENGINEERING: &str = r#""engineering" in user.claims.?groups.orValue([])"#;
+        let store = DaemonConfigStore::with_set(Some(assigned(
+            "default",
+            &[
+                ("pilot", PILOT, "pilot"),
+                ("engineering", ENGINEERING, "eng"),
+            ],
+        )));
+        let controller = Controller::start_with(FLEET_LIMITS, store.clone()).await;
+        let pki = pki();
+        let (address, _) = controller.serve(&pki).await;
+
+        let (outbound, session) = connect_with(address, &pki, None).await;
+        let mut session = session.expect("open the session");
+        assert!(nothing_sent(&mut session).await, "sent before the hello");
+        assert_eq!(sent_name(&controller).await, None);
+
+        outbound
+            .send(hello_with_labels(&[("ring", "pilot")]))
+            .await
+            .unwrap();
+        assert_eq!(next_configuration(&mut session).await, "pilot");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("pilot"));
+
+        // Another assignment's configuration changes: nothing to send.
+        assert!(store.publish_set(assigned(
+            "default",
+            &[
+                ("pilot", PILOT, "pilot"),
+                ("engineering", ENGINEERING, "eng 2")
+            ],
+        )));
+        assert!(
+            nothing_sent(&mut session).await,
+            "resent an unchanged configuration"
+        );
+
+        // The device's own configuration changes.
+        assert!(store.publish_set(assigned(
+            "default",
+            &[
+                ("pilot", PILOT, "pilot 2"),
+                ("engineering", ENGINEERING, "eng 2")
+            ],
+        )));
+        assert_eq!(next_configuration(&mut session).await, "pilot 2");
+
+        // A new hello without the label: the device falls to the default.
+        outbound.send(hello_with_labels(&[])).await.unwrap();
+        assert_eq!(next_configuration(&mut session).await, "default");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("default"));
+
+        // Its user joins the engineering group while it stays connected.
+        controller
+            .set_idp_claims(r#"{"groups": ["engineering"]}"#)
+            .await;
+        controller.service.user_changed(DEVICE_ID);
+        assert_eq!(next_configuration(&mut session).await, "eng 2");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("engineering"));
+
+        // Another device's user changes: nothing to send.
+        controller.service.user_changed("another-device");
+        assert!(nothing_sent(&mut session).await);
+
+        // The same document under another name only renames the assignment.
+        assert!(store.publish_set(assigned(
+            "default",
+            &[("pilot", PILOT, "pilot 2"), ("eng", ENGINEERING, "eng 2")],
+        )));
+        assert!(nothing_sent(&mut session).await, "resent the same document");
+        assert_eq!(sent_name(&controller).await.as_deref(), Some("eng"));
+
+        // A new session gets its configuration again after its hello.
+        drop(outbound);
+        let (_outbound, session) = connect(address, &pki).await;
+        let mut session = session.expect("open the session");
+        assert_eq!(next_configuration(&mut session).await, "eng 2");
     }
 
     /// A device that opens a new `Connect` session closes its older one.
@@ -2689,7 +3055,8 @@ mod fleet_service {
         );
         let pki = pki();
         let (address, _) = serve_mtls_with(FLEET_LIMITS, &pki, follower).await;
-        let (_outbound, receiver) = mpsc::channel::<AgentMessage>(1);
+        let (outbound, receiver) = mpsc::channel::<AgentMessage>(1);
+        outbound.send(hello()).await.expect("queue the hello");
         let mut request = Request::new(ReceiverStream::new(receiver));
         request
             .metadata_mut()
