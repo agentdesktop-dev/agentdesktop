@@ -8,6 +8,8 @@ use std::{
 use agentdesktop_core::model::Skill;
 use serde::Deserialize;
 
+use super::user_file;
+
 struct PackageMetadata {
     name: Option<String>,
     version: String,
@@ -160,7 +162,7 @@ fn json_package_metadata(path: &Path) -> Option<PackageMetadata> {
         version: String,
     }
 
-    let contents = fs::read(path).ok()?;
+    let contents = user_file::read(path, user_file::MAX_MANIFEST_BYTES).ok()?;
     let metadata: JsonPackageMetadata = serde_json::from_slice(&contents).ok()?;
     (!metadata.version.is_empty()).then_some(PackageMetadata {
         name: metadata.name,
@@ -176,7 +178,7 @@ pub(super) fn electron_asar_version(path: &Path, product_name: &str) -> Option<S
     const MAX_HEADER_SIZE: u64 = 16 * 1024 * 1024;
     const MAX_PACKAGE_SIZE: u64 = 1024 * 1024;
 
-    let mut archive = fs::File::open(path).ok()?;
+    let mut archive = user_file::open_regular(path).ok()?;
     let mut prefix = [0_u8; 8];
     archive.read_exact(&mut prefix).ok()?;
     if u32::from_le_bytes(prefix[..4].try_into().ok()?) != 4 {
@@ -302,18 +304,32 @@ pub(super) fn current_dir_ancestors(relative: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// How deep below a skill root the walk descends.
+const MAX_SKILL_DEPTH: usize = 8;
+
+/// How many directory entries one skill root may contribute to the walk.
+const MAX_SKILL_ENTRIES: usize = 10_000;
+
+/// Skills in `SKILL.md` files under `roots`.
+///
+/// Roots and everything under them may be controlled by the users whose
+/// homes they sit in, while the daemon may run as root, so the walk is
+/// bounded in depth and size and each file read is bounded. Symlinks are
+/// followed anywhere, so org-wide skills installed outside the home (for
+/// example under `/opt`) and linked into it are found.
 pub(super) fn discover_skills(roots: impl IntoIterator<Item = PathBuf>) -> Vec<Skill> {
     let mut files = BTreeSet::new();
     let mut visited_directories = BTreeSet::new();
     for root in roots {
-        collect_skill_files(&root, &mut files, &mut visited_directories);
+        let mut budget = MAX_SKILL_ENTRIES;
+        collect_skill_files(&root, 0, &mut budget, &mut files, &mut visited_directories);
     }
 
     files
         .into_iter()
         .filter_map(|path| {
-            let contents = fs::read_to_string(&path).ok()?;
-            let front_matter = skill_front_matter(&contents)?;
+            let contents = user_file::read(&path, user_file::MAX_MANIFEST_BYTES).ok()?;
+            let front_matter = skill_front_matter(&String::from_utf8(contents).ok()?)?;
             Some(Skill { path, front_matter })
         })
         .collect()
@@ -321,6 +337,8 @@ pub(super) fn discover_skills(roots: impl IntoIterator<Item = PathBuf>) -> Vec<S
 
 fn collect_skill_files(
     path: &Path,
+    depth: usize,
+    budget: &mut usize,
     files: &mut BTreeSet<PathBuf>,
     visited_directories: &mut BTreeSet<PathBuf>,
 ) {
@@ -333,6 +351,9 @@ fn collect_skill_files(
         }
         return;
     }
+    if !metadata.is_dir() || depth > MAX_SKILL_DEPTH {
+        return;
+    }
     let Ok(canonical) = path.canonicalize() else {
         return;
     };
@@ -343,7 +364,11 @@ fn collect_skill_files(
         return;
     };
     for entry in entries.flatten() {
-        collect_skill_files(&entry.path(), files, visited_directories);
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        collect_skill_files(&entry.path(), depth + 1, budget, files, visited_directories);
     }
 }
 
@@ -361,9 +386,107 @@ fn skill_front_matter(contents: &str) -> Option<BTreeMap<String, serde_json::Val
     agentdesktop_core::serdes::yamlviajson::from_str(yaml).ok()
 }
 
+/// An MCP server URL as reported in the inventory: its scheme, host, port and
+/// path, without the user information, query or fragment that commonly carry
+/// credentials (`https://user:token@host/mcp?api_key=...`).
+///
+/// This works on the text rather than a parsed URL so that unparsable values,
+/// such as ones with `${input:...}` placeholders, are still stripped and
+/// reported URLs are not otherwise rewritten.
+pub(super) fn mcp_endpoint(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_at(rest.find(['/', '\\']).unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::skill_front_matter;
+    use std::{fs, path::Path};
+
+    use super::{MAX_SKILL_DEPTH, discover_skills, mcp_endpoint, skill_front_matter};
+
+    fn write_skill(directory: &Path, name: &str) {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\n---\n"),
+        )
+        .unwrap();
+    }
+
+    fn skill_names(skills: &[agentdesktop_core::model::Skill]) -> Vec<String> {
+        skills
+            .iter()
+            .map(|skill| skill.front_matter["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_walk_follows_links_out_of_the_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let skills = home.join(".claude/skills");
+        write_skill(&home.join("dotfiles/mine"), "mine");
+        write_skill(&root.path().join("opt/company/skills/org"), "org");
+        fs::create_dir_all(&skills).unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/mine"), skills.join("mine")).unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("opt/company/skills"),
+            skills.join("company"),
+        )
+        .unwrap();
+
+        let found = discover_skills([skills]);
+
+        assert_eq!(skill_names(&found), ["org", "mine"]);
+    }
+
+    #[test]
+    fn skill_walk_is_bounded_in_depth() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("skills");
+        let mut shallow = skills.clone();
+        for level in 0..MAX_SKILL_DEPTH {
+            shallow = shallow.join(format!("{level}"));
+        }
+        write_skill(&shallow, "shallow");
+        write_skill(&shallow.join("a/b"), "deep");
+
+        let found = discover_skills([skills]);
+
+        assert_eq!(skill_names(&found), ["shallow"]);
+    }
+
+    #[test]
+    fn mcp_endpoints_omit_credentials() {
+        for (url, expected) in [
+            ("https://example.test/mcp", "https://example.test/mcp"),
+            ("http://localhost:3000", "http://localhost:3000"),
+            (
+                "https://user:secret@example.test:8443/mcp?token=secret#key=secret",
+                "https://example.test:8443/mcp",
+            ),
+            ("https://secret@example.test", "https://example.test"),
+            (
+                "https://example.test/sse?api_key=secret",
+                "https://example.test/sse",
+            ),
+            (
+                "https://${input:host}/mcp?key=${input:key}",
+                "https://${input:host}/mcp",
+            ),
+            ("not a url?token=secret", "not a url"),
+        ] {
+            assert_eq!(mcp_endpoint(url), expected, "{url}");
+        }
+    }
 
     #[test]
     fn reads_only_skill_front_matter() {

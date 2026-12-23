@@ -1045,6 +1045,35 @@ fn message_type(message: &AgentMessage) -> &'static str {
     }
 }
 
+/// Totals of an inventory report, for the log line.
+#[derive(Default)]
+struct ReportedInventory {
+    discoveries: usize,
+    mcp_servers: usize,
+    skills: usize,
+    model_runtimes: usize,
+    models: usize,
+}
+
+impl ReportedInventory {
+    fn add(
+        &mut self,
+        discoveries: &[agentdesktop_proto::fleet::Discovery],
+        model_runtimes: &[agentdesktop_proto::fleet::ModelRuntime],
+    ) {
+        self.discoveries += discoveries.len();
+        for discovery in discoveries {
+            self.mcp_servers += discovery.mcp_servers.len();
+            self.skills += discovery.skills.len();
+        }
+        self.model_runtimes += model_runtimes.len();
+        self.models += model_runtimes
+            .iter()
+            .map(|runtime| runtime.models.len())
+            .sum::<usize>();
+    }
+}
+
 async fn handle_agent_message(
     database: &Database,
     fleet_metrics: &FleetMetrics,
@@ -1062,27 +1091,32 @@ async fn handle_agent_message(
                 .await?;
         }
         Some(agent_message::Message::Inventory(inventory)) => {
-            let discoveries = inventory.discoveries.len();
-            let mcp_servers = inventory
-                .discoveries
+            // Counts what the agent reported. A stale program that reports no
+            // entries keeps its stored ones, which these counts leave out.
+            let mut reported = ReportedInventory::default();
+            // An agent that predates `programs` sends only the flat lists.
+            #[allow(deprecated)]
+            if inventory.programs.is_empty() {
+                reported.add(&inventory.discoveries, &inventory.model_runtimes);
+            }
+            for program in &inventory.programs {
+                reported.add(&program.discoveries, &program.model_runtimes);
+            }
+            let stale = inventory
+                .programs
                 .iter()
-                .map(|discovery| discovery.mcp_servers.len())
-                .sum::<usize>();
-            let skills = inventory
-                .discoveries
-                .iter()
-                .map(|discovery| discovery.skills.len())
-                .sum::<usize>();
-            let model_runtimes = inventory.model_runtimes.len();
-            let models = inventory
-                .model_runtimes
-                .iter()
-                .map(|runtime| runtime.models.len())
-                .sum::<usize>();
+                .filter(|program| program.state() == agentdesktop_proto::fleet::ScanState::Stale)
+                .count();
             database.replace_inventory(device_id, &inventory).await?;
             info!(
                 device_id,
-                discoveries, mcp_servers, skills, model_runtimes, models, "stored device inventory"
+                reported_discoveries = reported.discoveries,
+                reported_mcp_servers = reported.mcp_servers,
+                reported_skills = reported.skills,
+                reported_model_runtimes = reported.model_runtimes,
+                reported_models = reported.models,
+                stale,
+                "stored device inventory"
             );
         }
         Some(agent_message::Message::ConfigStatus(status)) => {

@@ -19,9 +19,11 @@ use similar::TextDiff;
 use std::{
     borrow::Cow,
     cell::RefCell,
+    collections::BTreeSet,
     fmt::Write,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 // Preserve callers of the existing default-path helpers.
@@ -51,6 +53,81 @@ pub struct Reconciler {
     /// The device user's program choice, honored while the configuration
     /// sets `programSelection.allowUserChoice`.
     choice: Arc<std::sync::RwLock<ProgramChoice>>,
+    /// Programs whose discovery is still running, possibly after timing out.
+    /// A later scan skips them, so a stuck read holds at most one thread per
+    /// program.
+    discovering: Arc<std::sync::Mutex<BTreeSet<&'static str>>>,
+}
+
+/// How long one program's discovery may run before the inventory is taken
+/// without it. Scans of slow network homes must fit, but a stuck read must
+/// not keep the daemon from starting.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The result of [`Reconciler::discover`]: one entry per program, in
+/// provider order.
+pub struct DiscoveryScan {
+    pub programs: Vec<ProgramScan>,
+}
+
+/// One program's part of a [`DiscoveryScan`].
+pub struct ProgramScan {
+    /// The provider's id, which is also the `kind` of everything it reports.
+    pub program: &'static str,
+    /// What the program's discovery found, or why it did not finish.
+    pub outcome: Result<Discovery, ScanFailure>,
+}
+
+/// Why a program's discovery did not finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanFailure {
+    /// The scan ran past [`DISCOVERY_TIMEOUT`]; it keeps running.
+    TimedOut(Duration),
+    /// A scan started by an earlier call has not returned yet.
+    StillRunning,
+    /// The scan's task ended without a result (it panicked).
+    Failed(String),
+}
+
+impl std::fmt::Display for ScanFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut(timeout) => write!(f, "timed out after {}s", timeout.as_secs()),
+            Self::StillRunning => f.write_str("still running from an earlier scan"),
+            Self::Failed(error) => write!(f, "failed: {error}"),
+        }
+    }
+}
+
+/// Marks a program's discovery as running until dropped.
+struct DiscoveringGuard {
+    discovering: Arc<std::sync::Mutex<BTreeSet<&'static str>>>,
+    program: &'static str,
+}
+
+impl DiscoveringGuard {
+    fn claim(
+        discovering: &Arc<std::sync::Mutex<BTreeSet<&'static str>>>,
+        program: &'static str,
+    ) -> Option<Self> {
+        discovering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(program)
+            .then(|| Self {
+                discovering: Arc::clone(discovering),
+                program,
+            })
+    }
+}
+
+impl Drop for DiscoveringGuard {
+    fn drop(&mut self) {
+        self.discovering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(self.program);
+    }
 }
 
 impl Reconciler {
@@ -121,6 +198,7 @@ impl Reconciler {
             ]),
             last_apply: Arc::new(std::sync::Mutex::new(None)),
             choice: Arc::new(std::sync::RwLock::new(ProgramChoice::All)),
+            discovering: Arc::default(),
         }
     }
 
@@ -179,17 +257,45 @@ impl Reconciler {
         Ok(plan)
     }
 
-    pub async fn discover(&self) -> Discovery {
-        let mut discovery = Discovery {
-            agents: Vec::new(),
-            model_runtimes: Vec::new(),
-        };
-        for provider in self.providers.iter() {
-            let found = provider.discover().await;
-            discovery.agents.extend(found.agents);
-            discovery.model_runtimes.extend(found.model_runtimes);
+    /// Discovers every program at once, bounded by [`DISCOVERY_TIMEOUT`].
+    ///
+    /// A program whose scan fails, times out, or is still running from an
+    /// earlier call is reported with why, and a warning is logged. A
+    /// timed-out scan keeps running in the background until its reads return.
+    pub async fn discover(&self) -> DiscoveryScan {
+        // Each scan is a task of its own, so they run at once and a timed-out
+        // scan still releases its claim when it finally finishes.
+        let scans: Vec<_> = (0..self.providers.len())
+            .map(|index| {
+                let program = self.providers[index].id();
+                let guard = DiscoveringGuard::claim(&self.discovering, program);
+                let providers = Arc::clone(&self.providers);
+                let task = guard.map(|guard| {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        providers[index].discover().await
+                    })
+                });
+                (program, task)
+            })
+            .collect();
+        let deadline = tokio::time::Instant::now() + DISCOVERY_TIMEOUT;
+        let mut programs = Vec::with_capacity(scans.len());
+        for (program, task) in scans {
+            let outcome = match task {
+                None => Err(ScanFailure::StillRunning),
+                Some(task) => match tokio::time::timeout_at(deadline, task).await {
+                    Ok(Ok(found)) => Ok(found),
+                    Ok(Err(error)) => Err(ScanFailure::Failed(error.to_string())),
+                    Err(_) => Err(ScanFailure::TimedOut(DISCOVERY_TIMEOUT)),
+                },
+            };
+            if let Err(failure) = &outcome {
+                tracing::warn!(program, reason = %failure, "discovery of this program did not finish");
+            }
+            programs.push(ProgramScan { program, outcome });
         }
-        discovery
+        DiscoveryScan { programs }
     }
 
     pub fn apply(&self, config: &DaemonConfig) -> anyhow::Result<()> {
@@ -1903,6 +2009,136 @@ programs:
             .find(|outcome| outcome.program == program)
     }
 
+    /// A provider whose discovery reports one agent of its `id`, once
+    /// `release` has a permit when one is given.
+    struct DiscoversAfter {
+        id: &'static str,
+        release: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for DiscoversAfter {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        async fn discover(&self) -> agentdesktop_core::model::Discovery {
+            if let Some(release) = &self.release {
+                drop(release.acquire().await);
+            }
+            agentdesktop_core::model::Discovery {
+                agents: vec![agentdesktop_core::model::Agent {
+                    kind: self.id.to_owned(),
+                    executable: PathBuf::from("/usr/bin").join(self.id),
+                    version: None,
+                    mcp_servers: Vec::new(),
+                    skills: Vec::new(),
+                }],
+                model_runtimes: Vec::new(),
+                programs: Vec::new(),
+            }
+        }
+    }
+
+    fn discovered_kinds(scan: &super::DiscoveryScan) -> Vec<&str> {
+        scan.programs
+            .iter()
+            .filter_map(|program| program.outcome.as_ref().ok())
+            .flat_map(|found| found.agents.iter().map(|agent| agent.kind.as_str()))
+            .collect()
+    }
+
+    fn failures(scan: &super::DiscoveryScan) -> Vec<(&str, super::ScanFailure)> {
+        scan.programs
+            .iter()
+            .filter_map(|program| {
+                program
+                    .outcome
+                    .as_ref()
+                    .err()
+                    .map(|failure| (program.program, failure.clone()))
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_discovery_leaves_a_partial_inventory_and_one_scan_running() {
+        let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let mut reconciler = full_reconciler(&new_root("stuck-discovery"));
+        reconciler.providers = std::sync::Arc::new(vec![
+            Box::new(DiscoversAfter {
+                id: "stuck",
+                release: Some(release.clone()),
+            }),
+            Box::new(DiscoversAfter {
+                id: "quick",
+                release: None,
+            }),
+        ]);
+
+        // Paused time jumps to the timeout once every task is idle.
+        let scan = reconciler.discover().await;
+        assert_eq!(discovered_kinds(&scan), ["quick"]);
+        assert_eq!(
+            failures(&scan),
+            [(
+                "stuck",
+                super::ScanFailure::TimedOut(super::DISCOVERY_TIMEOUT)
+            )]
+        );
+
+        // The timed-out scan still runs, so it is not started again.
+        let scan = reconciler.discover().await;
+        assert_eq!(discovered_kinds(&scan), ["quick"]);
+        assert_eq!(
+            failures(&scan),
+            [("stuck", super::ScanFailure::StillRunning)]
+        );
+
+        // Once its read returns, the next scan includes the program again.
+        release.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        let scan = reconciler.discover().await;
+        assert!(failures(&scan).is_empty());
+        assert_eq!(discovered_kinds(&scan), ["stuck", "quick"]);
+    }
+
+    struct PanicsInDiscovery;
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for PanicsInDiscovery {
+        fn id(&self) -> &'static str {
+            "panics"
+        }
+
+        async fn discover(&self) -> agentdesktop_core::model::Discovery {
+            panic!("discovery panicked")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_discovery_is_reported_and_the_others_still_found() {
+        let mut reconciler = full_reconciler(&new_root("failed-discovery"));
+        reconciler.providers = std::sync::Arc::new(vec![
+            Box::new(PanicsInDiscovery),
+            Box::new(DiscoversAfter {
+                id: "quick",
+                release: None,
+            }),
+        ]);
+
+        let scan = reconciler.discover().await;
+        assert_eq!(discovered_kinds(&scan), ["quick"]);
+        let failures = failures(&scan);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, "panics");
+        assert!(
+            failures[0].1.to_string().starts_with("failed: "),
+            "{}",
+            failures[0].1
+        );
+    }
+
     /// A provider whose `plan` always fails with a caller-supplied message,
     /// for scenarios only the message shape matters for (detail truncation).
     struct FailWithMessage {
@@ -1919,6 +2155,7 @@ programs:
             agentdesktop_core::model::Discovery {
                 agents: Vec::new(),
                 model_runtimes: Vec::new(),
+                programs: Vec::new(),
             }
         }
 
@@ -2951,6 +3188,7 @@ programs:
             agentdesktop_core::model::Discovery {
                 agents: Vec::new(),
                 model_runtimes: Vec::new(),
+                programs: Vec::new(),
             }
         }
 

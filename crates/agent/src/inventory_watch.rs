@@ -200,6 +200,7 @@ mod tests {
                 skills,
             }],
             model_runtimes: Vec::new(),
+            programs: Vec::new(),
         }
     }
 

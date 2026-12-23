@@ -11,6 +11,7 @@ import {
   oldAgentDeviceDetail,
   optedOutDeviceDetail,
   rejectedDeviceDetail,
+  staleDiscoveryDeviceDetail,
 } from "../stories/fixtures";
 import { DeviceView } from "./DeviceView";
 
@@ -254,6 +255,39 @@ export const OlderAgentWithoutProgramStatus: Story = {
   },
 };
 
+export const StaleDiscovery: Story = {
+  args: { device: staleDiscoveryDeviceDetail },
+  play: async ({ canvas }) => {
+    const stale = within(
+      canvas.getByRole("list", { name: "Out-of-date inventory" }),
+    );
+    await expect(
+      stale.getByText(
+        "VS Code inventory is from 2h ago: discovery timed out after 60s",
+      ),
+    ).toBeVisible();
+    await expect(
+      stale.getByText(
+        "Cursor has not been inventoried since the agent started: discovery still running from an earlier scan",
+      ),
+    ).toBeVisible();
+    await expect(
+      canvas.getByText("Not scanned by this agent version: Grok Build, Pi"),
+    ).toBeVisible();
+  },
+};
+
+export const FreshDiscoveryHasNoStaleWarning: Story = {
+  play: async ({ canvas }) => {
+    await expect(
+      canvas.queryByRole("list", { name: "Out-of-date inventory" }),
+    ).not.toBeInTheDocument();
+    await expect(
+      canvas.queryByText(/Not scanned by this agent version/),
+    ).not.toBeInTheDocument();
+  },
+};
+
 export const NoActivityOrTools: Story = {
   args: { device: emptyDeviceDetail },
 };
@@ -342,6 +376,11 @@ export const WithoutRecentUsage: Story = {
 
 export const Dark: Story = {
   ...BrowsesDiscoveredCapabilities,
+  globals: { colorMode: "dark" },
+};
+
+export const DarkStaleDiscovery: Story = {
+  ...StaleDiscovery,
   globals: { colorMode: "dark" },
 };
 

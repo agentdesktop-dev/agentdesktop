@@ -8,7 +8,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use agentdesktop_core::model::{LocalModel, McpServer, ModelRuntime, Skill};
 use agentdesktop_proto::fleet::{
-    ConfigStatus, Hello, Inventory, ProgramState, TelemetryEvent, telemetry_event,
+    ConfigStatus, Discovery, Hello, Inventory, ModelRuntime as ProtoModelRuntime, ProgramState,
+    ScanState, TelemetryEvent, telemetry_event,
 };
 use agentdesktop_usage::UsageStore;
 
@@ -224,6 +225,29 @@ pub struct DeviceDiscovery {
     pub skills: Vec<Skill>,
 }
 
+/// How the latest discovery of one program went on a device, as of the
+/// device's last inventory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ProgramScanRecord {
+    /// The program's id, which is the `kind` of its discoveries and model
+    /// runtimes.
+    pub program: String,
+    /// `found`, `not_found` or `stale`.
+    pub state: String,
+    /// When the program's part of the inventory was last known to be
+    /// current, in seconds since the Unix epoch. For a stale program, when
+    /// its discovery last finished on the device (or, when the agent has
+    /// not finished one since it started, when the controller last received
+    /// a finished one); for any other program, when the controller received
+    /// the inventory that reported it. `None` if never known.
+    pub last_scanned_at: Option<i64>,
+    /// For a stale program, why its latest discovery did not finish, as the
+    /// agent reported it; empty otherwise.
+    pub reason: String,
+}
+
+pub(crate) const DISCOVERY_STALE: &str = "stale";
+
 #[derive(sqlx::FromRow)]
 struct DeviceDiscoveryRow {
     kind: String,
@@ -254,6 +278,12 @@ pub struct DeviceDetail {
     pub device: DeviceSummary,
     pub discoveries: Vec<DeviceDiscovery>,
     pub model_runtimes: Vec<ModelRuntime>,
+    /// Programs whose part of `discoveries` and `model_runtimes` is from an
+    /// earlier scan, because their latest discovery did not finish.
+    /// How the latest discovery of each program the device's agent scans
+    /// went; empty for an agent that does not report it. A program with
+    /// entries above that is not listed here is not scanned by the agent.
+    pub discovery_programs: Vec<ProgramScanRecord>,
     pub recent_events: Vec<TelemetryEventRecord>,
     /// Per-program configuration status, in the order the agent reported it.
     pub programs: Vec<ProgramStatusRecord>,
@@ -289,6 +319,182 @@ pub(crate) fn validate_program_status(status: &ConfigStatus) -> anyhow::Result<(
             "program detail too long in configuration status"
         );
     }
+    Ok(())
+}
+
+/// Bounds on the per-program discovery an agent reports with its inventory,
+/// as for program status.
+pub(crate) fn validate_program_scans(inventory: &Inventory) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        inventory.programs.len() <= 32,
+        "too many programs in inventory"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for program in &inventory.programs {
+        anyhow::ensure!(
+            !program.program.is_empty()
+                && program.program.len() <= 64
+                && program
+                    .program
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+            "invalid program in inventory"
+        );
+        anyhow::ensure!(
+            seen.insert(program.program.as_str()),
+            "duplicate program in inventory"
+        );
+        anyhow::ensure!(
+            discovery_state_name(program.state).is_some(),
+            "invalid discovery state in inventory"
+        );
+        anyhow::ensure!(
+            program.reason.len() <= 512,
+            "program discovery reason too long in inventory"
+        );
+    }
+    Ok(())
+}
+
+/// The stored name of a reported discovery state; `None` for one that is not
+/// valid in a report.
+fn discovery_state_name(state: i32) -> Option<&'static str> {
+    match ScanState::try_from(state).ok()? {
+        ScanState::Found => Some("found"),
+        ScanState::NotFound => Some("not_found"),
+        ScanState::Stale => Some(DISCOVERY_STALE),
+        ScanState::Unspecified => None,
+    }
+}
+
+/// The per-program discovery to store for `inventory`, received at `now`.
+/// `previous` is what the device's last inventory stored, which gives a stale
+/// program that the agent has not finished since it started the time its
+/// stored entries were last current.
+fn program_discovery_records(
+    inventory: &Inventory,
+    previous: &[ProgramScanRecord],
+    now: i64,
+) -> Vec<ProgramScanRecord> {
+    inventory
+        .programs
+        .iter()
+        .map(|program| {
+            let state = discovery_state_name(program.state).unwrap_or(DISCOVERY_STALE);
+            let last_scanned_at = if state != DISCOVERY_STALE {
+                Some(now)
+            } else if program.last_scanned_unix_seconds != 0 {
+                Some(i64::try_from(program.last_scanned_unix_seconds).unwrap_or(i64::MAX))
+            } else {
+                previous
+                    .iter()
+                    .find(|record| record.program == program.program)
+                    .and_then(|record| record.last_scanned_at)
+            };
+            ProgramScanRecord {
+                program: program.program.clone(),
+                state: state.to_owned(),
+                last_scanned_at,
+                reason: if state == DISCOVERY_STALE {
+                    program.reason.clone()
+                } else {
+                    String::new()
+                },
+            }
+        })
+        .collect()
+}
+
+/// Programs whose stored entries an inventory leaves in place: stale ones that
+/// report no entries, because the agent has no finished scan of them since it
+/// started.
+fn kept_programs(inventory: &Inventory) -> std::collections::BTreeSet<&str> {
+    inventory
+        .programs
+        .iter()
+        .filter(|program| {
+            program.state() == ScanState::Stale
+                && program.discoveries.is_empty()
+                && program.model_runtimes.is_empty()
+        })
+        .map(|program| program.program.as_str())
+        .collect()
+}
+
+async fn insert_discovery(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
+    device_id: &str,
+    program: Option<&str>,
+    discovery: &Discovery,
+) -> anyhow::Result<()> {
+    let mcp_servers: Vec<McpServer> = discovery
+        .mcp_servers
+        .iter()
+        .map(|server| McpServer {
+            name: server.name.clone(),
+            transport: server.transport.clone(),
+            command: (!server.command.is_empty()).then(|| server.command.clone()),
+            url: (!server.url.is_empty()).then(|| server.url.clone()),
+            enabled: server.enabled,
+            source: PathBuf::from(&server.source),
+        })
+        .collect();
+    let skills: Vec<Skill> = discovery
+        .skills
+        .iter()
+        .map(|skill| {
+            let front_matter = serde_json::from_slice(&skill.front_matter_json)
+                .context("decode reported skill front matter")?;
+            Ok(Skill {
+                path: PathBuf::from(&skill.path),
+                front_matter,
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let mcp_servers_json =
+        serde_json::to_string(&mcp_servers).context("encode discovered MCP servers")?;
+    let skills_json = serde_json::to_string(&skills).context("encode discovered skills")?;
+    sqlx::query(
+        "INSERT INTO discoveries
+            (device_id, kind, version, path, mcp_servers_json, skills_json, program)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(device_id)
+    .bind(&discovery.kind)
+    .bind(&discovery.version)
+    .bind(&discovery.path)
+    .bind(mcp_servers_json)
+    .bind(skills_json)
+    .bind(program)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn insert_model_runtime(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
+    device_id: &str,
+    program: Option<&str>,
+    runtime: &ProtoModelRuntime,
+) -> anyhow::Result<()> {
+    let models = runtime
+        .models
+        .iter()
+        .map(|model| LocalModel {
+            name: model.name.clone(),
+        })
+        .collect::<Vec<_>>();
+    let models_json = serde_json::to_string(&models).context("encode discovered local models")?;
+    sqlx::query(
+        "INSERT INTO model_runtimes (device_id, kind, models_json, program)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(device_id)
+    .bind(&runtime.kind)
+    .bind(models_json)
+    .bind(program)
+    .execute(&mut **transaction)
+    .await?;
     Ok(())
 }
 
@@ -864,6 +1070,18 @@ impl Database {
             .into_iter()
             .map(ModelRuntime::try_from)
             .collect::<anyhow::Result<_>>()?;
+        let discovery_programs_json: Option<String> =
+            sqlx::query_scalar("SELECT discovery_programs_json FROM devices WHERE id = $1")
+                .bind(device_id)
+                .fetch_one(&self.pool)
+                .await
+                .context("load program discovery")?;
+        let discovery_programs = discovery_programs_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .context("decode program discovery")?
+            .unwrap_or_default();
         let mut device: DeviceSummary = device.into();
         device.installed_tools = discoveries
             .iter()
@@ -899,6 +1117,7 @@ impl Database {
             device,
             discoveries,
             model_runtimes,
+            discovery_programs,
             recent_events,
             programs,
             programs_reported: programs_reported.map(|reported| reported != 0),
@@ -930,6 +1149,30 @@ impl Database {
             skills += count(skills_json)?;
         }
         Ok((mcp_servers, skills))
+    }
+
+    /// Counts the devices whose last inventory reported a program whose
+    /// discovery did not finish.
+    pub async fn stale_discovery_devices(&self) -> anyhow::Result<usize> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT discovery_programs_json FROM devices
+             WHERE discovery_programs_json IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("load program discovery for metrics")?;
+        let mut count = 0;
+        for json in &rows {
+            let programs: Vec<ProgramScanRecord> =
+                serde_json::from_str(json).context("decode program discovery")?;
+            if programs
+                .iter()
+                .any(|program| program.state == DISCOVERY_STALE)
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     /// Runs in the caller's transaction, which also records the deletion's audit
@@ -978,81 +1221,94 @@ impl Database {
         Ok(())
     }
 
+    /// Stores a device's inventory. Each program in `programs` owns what it
+    /// reports: its stored entries are replaced with those, except a stale
+    /// program that reports none, which keeps its stored entries. Entries of
+    /// programs the report does not list are removed. A report without
+    /// `programs` (from an agent that predates it) replaces every entry with
+    /// its flat lists.
     pub async fn replace_inventory(
         &self,
         device_id: &str,
         inventory: &Inventory,
     ) -> anyhow::Result<()> {
+        validate_program_scans(inventory)?;
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("DELETE FROM discoveries WHERE device_id = $1")
+        let previous: Option<Option<String>> =
+            sqlx::query_scalar("SELECT discovery_programs_json FROM devices WHERE id = $1")
+                .bind(device_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .context("load program discovery")?;
+        // An unreadable earlier record only loses the stale programs' times.
+        let previous: Vec<ProgramScanRecord> = previous
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let records = program_discovery_records(inventory, &previous, unix_time_seconds());
+        let records = (!records.is_empty())
+            .then(|| serde_json::to_string(&records))
+            .transpose()
+            .context("encode program discovery")?;
+        sqlx::query("UPDATE devices SET discovery_programs_json = $2 WHERE id = $1")
             .bind(device_id)
+            .bind(records)
             .execute(&mut *transaction)
             .await?;
-        for discovery in &inventory.discoveries {
-            let mcp_servers: Vec<McpServer> = discovery
-                .mcp_servers
-                .iter()
-                .map(|server| McpServer {
-                    name: server.name.clone(),
-                    transport: server.transport.clone(),
-                    command: (!server.command.is_empty()).then(|| server.command.clone()),
-                    url: (!server.url.is_empty()).then(|| server.url.clone()),
-                    enabled: server.enabled,
-                    source: PathBuf::from(&server.source),
-                })
-                .collect();
-            let skills: Vec<Skill> = discovery
-                .skills
-                .iter()
-                .map(|skill| {
-                    let front_matter = serde_json::from_slice(&skill.front_matter_json)
-                        .context("decode reported skill front matter")?;
-                    Ok(Skill {
-                        path: PathBuf::from(&skill.path),
-                        front_matter,
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            let mcp_servers_json =
-                serde_json::to_string(&mcp_servers).context("encode discovered MCP servers")?;
-            let skills_json = serde_json::to_string(&skills).context("encode discovered skills")?;
-            sqlx::query(
-                "INSERT INTO discoveries
-                    (device_id, kind, version, path, mcp_servers_json, skills_json)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(device_id)
-            .bind(&discovery.kind)
-            .bind(&discovery.version)
-            .bind(&discovery.path)
-            .bind(mcp_servers_json)
-            .bind(skills_json)
-            .execute(&mut *transaction)
-            .await?;
+        // Remove every stored entry except those of the kept programs.
+        let kept = kept_programs(inventory);
+        let stored: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT program FROM discoveries WHERE device_id = $1
+             UNION SELECT program FROM model_runtimes WHERE device_id = $1",
+        )
+        .bind(device_id)
+        .fetch_all(&mut *transaction)
+        .await
+        .context("load stored inventory programs")?;
+        for program in stored {
+            let deletes = match &program {
+                Some(program) if kept.contains(program.as_str()) => continue,
+                Some(_) => [
+                    "DELETE FROM discoveries WHERE device_id = $1 AND program = $2",
+                    "DELETE FROM model_runtimes WHERE device_id = $1 AND program = $2",
+                ],
+                None => [
+                    "DELETE FROM discoveries WHERE device_id = $1 AND program IS NULL",
+                    "DELETE FROM model_runtimes WHERE device_id = $1 AND program IS NULL",
+                ],
+            };
+            for delete in deletes {
+                let mut query = sqlx::query(delete).bind(device_id);
+                if program.is_some() {
+                    query = query.bind(program.clone());
+                }
+                query.execute(&mut *transaction).await?;
+            }
         }
-        sqlx::query("DELETE FROM model_runtimes WHERE device_id = $1")
-            .bind(device_id)
-            .execute(&mut *transaction)
-            .await?;
-        for runtime in &inventory.model_runtimes {
-            let models = runtime
-                .models
-                .iter()
-                .map(|model| LocalModel {
-                    name: model.name.clone(),
-                })
-                .collect::<Vec<_>>();
-            let models_json =
-                serde_json::to_string(&models).context("encode discovered local models")?;
-            sqlx::query(
-                "INSERT INTO model_runtimes (device_id, kind, models_json)
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(device_id)
-            .bind(&runtime.kind)
-            .bind(models_json)
-            .execute(&mut *transaction)
-            .await?;
+        #[allow(deprecated)]
+        let entries: Vec<(Option<&str>, &[Discovery], &[ProtoModelRuntime])> =
+            if inventory.programs.is_empty() {
+                vec![(None, &inventory.discoveries, &inventory.model_runtimes)]
+            } else {
+                inventory
+                    .programs
+                    .iter()
+                    .map(|program| {
+                        (
+                            Some(program.program.as_str()),
+                            program.discoveries.as_slice(),
+                            program.model_runtimes.as_slice(),
+                        )
+                    })
+                    .collect()
+            };
+        for (program, discoveries, model_runtimes) in entries {
+            for discovery in discoveries {
+                insert_discovery(&mut transaction, device_id, program, discovery).await?;
+            }
+            for runtime in model_runtimes {
+                insert_model_runtime(&mut transaction, device_id, program, runtime).await?;
+            }
         }
         transaction.commit().await?;
         Ok(())
@@ -1258,7 +1514,8 @@ mod tests {
 
     use agentdesktop_proto::fleet::{
         ConfigState, ConfigStatus, Discovery, Inventory, LocalModel, McpServer, ModelRuntime,
-        ProgramState, ProgramStatus, Skill, TelemetryEvent, ToolUseEvent, telemetry_event,
+        ProgramScan, ProgramState, ProgramStatus, ScanState, Skill, TelemetryEvent, ToolUseEvent,
+        telemetry_event,
     };
 
     use super::{DaemonConfigAuthor, Database, readable_name};
@@ -1294,7 +1551,280 @@ mod tests {
         assert!(super::migrator("mysql://localhost/controller").is_err());
     }
 
+    fn program(program: &str, state: ScanState) -> ProgramScan {
+        ProgramScan {
+            program: program.to_owned(),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A program whose scan found `discoveries`.
+    fn found_program(program: &str, discoveries: Vec<Discovery>) -> ProgramScan {
+        ProgramScan {
+            discoveries,
+            ..self::program(program, ScanState::Found)
+        }
+    }
+
+    fn stale(program: &str, last_scanned_unix_seconds: u64, reason: &str) -> ProgramScan {
+        ProgramScan {
+            last_scanned_unix_seconds,
+            reason: reason.to_owned(),
+            ..self::program(program, ScanState::Stale)
+        }
+    }
+
+    fn found(kind: &str, version: &str) -> Discovery {
+        Discovery {
+            kind: kind.to_owned(),
+            version: version.to_owned(),
+            path: format!("/bin/{kind}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn program_discovery_is_bounded_like_program_status() {
+        let inventory = |programs: Vec<ProgramScan>| Inventory {
+            programs,
+            ..Default::default()
+        };
+        assert!(
+            super::validate_program_scans(&inventory(vec![
+                stale("claude-code", 0, "timed out after 60s"),
+                program("codex", ScanState::Found),
+                program("grok", ScanState::NotFound),
+            ]))
+            .is_ok()
+        );
+        for invalid in [
+            vec![program("", ScanState::Found)],
+            vec![program("Cursor", ScanState::Found)],
+            vec![program("cursor", ScanState::Unspecified)],
+            vec![ProgramScan {
+                state: 7,
+                ..program("cursor", ScanState::Found)
+            }],
+            vec![stale("cursor", 0, &"x".repeat(513))],
+            vec![
+                program("cursor", ScanState::Found),
+                program("cursor", ScanState::Found),
+            ],
+            vec![program("cursor", ScanState::Found); 33],
+        ] {
+            assert!(super::validate_program_scans(&inventory(invalid)).is_err());
+        }
+    }
+
+    async fn stored(
+        database: &Database,
+    ) -> (Vec<(String, String)>, Vec<String>, super::DeviceDetail) {
+        let device = database
+            .get_device("device")
+            .await
+            .expect("load device")
+            .expect("device exists");
+        let discoveries = device
+            .discoveries
+            .iter()
+            .map(|discovery| (discovery.kind.clone(), discovery.version.clone()))
+            .collect();
+        let runtimes = device
+            .model_runtimes
+            .iter()
+            .map(|runtime| runtime.kind.clone())
+            .collect();
+        (discoveries, runtimes, device)
+    }
+
+    fn pair(kind: &str, version: &str) -> (String, String) {
+        (kind.to_owned(), version.to_owned())
+    }
+
     #[tokio::test]
+    async fn replaces_the_inventory_program_by_program() {
+        let (database, path) = test_database("program-discovery").await;
+        let ollama = ProgramScan {
+            model_runtimes: vec![ModelRuntime {
+                kind: "ollama".to_owned(),
+                models: vec![LocalModel {
+                    name: "qwen3:8b".to_owned(),
+                }],
+            }],
+            ..program("ollama", ScanState::Found)
+        };
+        let report = |programs: Vec<ProgramScan>| Inventory {
+            programs,
+            ..Default::default()
+        };
+        database
+            .replace_inventory(
+                "device",
+                &report(vec![
+                    found_program("codex", vec![found("codex", "1")]),
+                    found_program("cursor", vec![found("cursor", "1")]),
+                    found_program("grok", vec![found("grok", "1")]),
+                    ollama,
+                ]),
+            )
+            .await
+            .unwrap();
+        let (discoveries, runtimes, device) = stored(&database).await;
+        assert_eq!(
+            discoveries,
+            [pair("codex", "1"), pair("cursor", "1"), pair("grok", "1")]
+        );
+        assert_eq!(runtimes, ["ollama"]);
+        let first_seen = device.discovery_programs[1]
+            .last_scanned_at
+            .expect("received");
+        assert_eq!(database.stale_discovery_devices().await.unwrap(), 0);
+
+        // After an agent restart: Cursor's and Ollama's scans do not finish
+        // and the agent has no earlier one, so they report no entries; Codex
+        // is gone; and Grok is not scanned by this agent at all.
+        database
+            .replace_inventory(
+                "device",
+                &report(vec![
+                    program("codex", ScanState::NotFound),
+                    stale("cursor", 0, "timed out after 60s"),
+                    stale("ollama", 0, "still running from an earlier scan"),
+                ]),
+            )
+            .await
+            .unwrap();
+        let (discoveries, runtimes, device) = stored(&database).await;
+        // The stale programs keep their stored entries and when they were
+        // last current; Codex's and Grok's are removed.
+        assert_eq!(discoveries, [pair("cursor", "1")]);
+        assert_eq!(runtimes, ["ollama"]);
+        assert_eq!(
+            device.discovery_programs,
+            [
+                super::ProgramScanRecord {
+                    program: "codex".to_owned(),
+                    state: "not_found".to_owned(),
+                    last_scanned_at: device.discovery_programs[0].last_scanned_at,
+                    reason: String::new(),
+                },
+                super::ProgramScanRecord {
+                    program: "cursor".to_owned(),
+                    state: "stale".to_owned(),
+                    last_scanned_at: Some(first_seen),
+                    reason: "timed out after 60s".to_owned(),
+                },
+                super::ProgramScanRecord {
+                    program: "ollama".to_owned(),
+                    state: "stale".to_owned(),
+                    last_scanned_at: Some(first_seen),
+                    reason: "still running from an earlier scan".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(database.stale_discovery_devices().await.unwrap(), 1);
+
+        // A stale program that reports entries from the agent's last finished
+        // scan has them stored, with the agent's time.
+        database
+            .replace_inventory(
+                "device",
+                &report(vec![
+                    program("codex", ScanState::NotFound),
+                    ProgramScan {
+                        discoveries: vec![found("cursor", "2")],
+                        ..stale("cursor", 1_700_000_000, "timed out after 60s")
+                    },
+                    program("ollama", ScanState::NotFound),
+                ]),
+            )
+            .await
+            .unwrap();
+        let (discoveries, runtimes, device) = stored(&database).await;
+        assert_eq!(discoveries, [pair("cursor", "2")]);
+        assert!(runtimes.is_empty());
+        assert_eq!(
+            device.discovery_programs[1].last_scanned_at,
+            Some(1_700_000_000)
+        );
+
+        // A stale program never seen before has no time.
+        database
+            .replace_inventory(
+                "device",
+                &report(vec![stale("pi", 0, "timed out after 60s")]),
+            )
+            .await
+            .unwrap();
+        let (discoveries, _, device) = stored(&database).await;
+        assert!(discoveries.is_empty());
+        assert_eq!(device.discovery_programs[0].last_scanned_at, None);
+
+        // Every scan finished: nothing is stale.
+        database
+            .replace_inventory("device", &report(vec![program("pi", ScanState::NotFound)]))
+            .await
+            .unwrap();
+        assert_eq!(database.stale_discovery_devices().await.unwrap(), 0);
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// An agent that predates per-program scans sends only the flat lists,
+    /// which replace everything stored.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn a_report_without_programs_replaces_every_entry() {
+        let (database, path) = test_database("flat-inventory").await;
+        database
+            .replace_inventory(
+                "device",
+                &Inventory {
+                    programs: vec![
+                        stale("cursor", 0, "timed out after 60s"),
+                        found_program("codex", vec![found("codex", "1")]),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        database
+            .replace_inventory(
+                "device",
+                &Inventory {
+                    discoveries: vec![found("grok", "1")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (discoveries, _, device) = stored(&database).await;
+        assert_eq!(discoveries, [pair("grok", "1")]);
+        assert!(device.discovery_programs.is_empty());
+        // The flat report's entries belong to no program, so the next
+        // per-program report replaces them.
+        database
+            .replace_inventory(
+                "device",
+                &Inventory {
+                    programs: vec![stale("grok", 0, "timed out after 60s")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (discoveries, _, _) = stored(&database).await;
+        assert!(discoveries.is_empty());
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
     async fn persists_device_inventory_and_telemetry() {
         let path = std::env::temp_dir().join(format!(
             "agentdesktop-inventory-test-{}.db",
@@ -1342,6 +1872,7 @@ mod tests {
                             name: "qwen3:8b".to_owned(),
                         }],
                     }],
+                    programs: Vec::new(),
                 },
             )
             .await

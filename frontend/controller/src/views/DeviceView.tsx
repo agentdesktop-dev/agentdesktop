@@ -1,5 +1,6 @@
 import {
   CardHeader,
+  friendlyModelRuntime,
   friendlyTool,
   ModelRuntimeInventory,
   ToolIcon,
@@ -19,6 +20,7 @@ import {
   KeyRound,
   Tag,
   Trash2,
+  TriangleAlert,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
 
@@ -34,7 +36,12 @@ import {
   friendlyOs,
 } from "../format";
 import { Link } from "../router";
-import type { DeviceDetail, ProgramStatus, UsageReport } from "../types";
+import type {
+  DeviceDetail,
+  ProgramDiscovery,
+  ProgramStatus,
+  UsageReport,
+} from "../types";
 
 export interface DeviceViewProps {
   canDelete?: boolean;
@@ -240,6 +247,7 @@ export function DeviceView({
           title="Discovered developer tools"
           description={`${device.discoveries.length} installation${device.discoveries.length === 1 ? "" : "s"} reported`}
         />
+        <ProgramDiscoveryNotes programs={device.discovery_programs ?? []} />
         {device.discoveries.length ? (
           <div className="tool-inventory">
             {device.discoveries.map((item) => (
@@ -344,6 +352,69 @@ export function DeviceView({
       )}
     </div>
   );
+}
+
+/**
+ * Programs this controller knows agents to discover. One the device's agent
+ * does not list is not scanned by that agent version, which is not the same
+ * as not installed.
+ */
+const knownPrograms = [
+  "claude-code",
+  "claude-desktop",
+  "codex",
+  "copilot",
+  "cursor",
+  "grok",
+  "ollama",
+  "opencode",
+  "pi",
+  "vscode",
+];
+
+/**
+ * One warning per program whose latest discovery did not finish on the device
+ * (what the inventory shows for it is from an earlier scan, or missing), and a
+ * note naming known programs the device's agent does not scan.
+ */
+function ProgramDiscoveryNotes({ programs }: { programs: ProgramDiscovery[] }) {
+  if (!programs.length) return null;
+  const stale = programs.filter((item) => item.state === "stale");
+  const listed = new Set(programs.map((item) => item.program));
+  const unscanned = knownPrograms.filter((program) => !listed.has(program));
+  return (
+    <>
+      {stale.length > 0 && (
+        <ul className="stale-discovery" aria-label="Out-of-date inventory">
+          {stale.map((item) => (
+            <li className="warning-callout" key={item.program}>
+              <TriangleAlert size={16} />
+              <span>{staleDiscoveryMessage(item)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {unscanned.length > 0 && (
+        <p className="discovery-note">
+          Not scanned by this agent version:{" "}
+          {unscanned.map(programName).join(", ")}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** Local model runtimes (Ollama) are discovered like developer tools. */
+function programName(program: string) {
+  const tool = friendlyTool(program);
+  return tool === program ? friendlyModelRuntime(program) : tool;
+}
+
+function staleDiscoveryMessage(item: ProgramDiscovery) {
+  const program = programName(item.program);
+  return item.last_scanned_at
+    ? `${program} inventory is from ${formatTime(item.last_scanned_at)}: discovery ${item.reason}`
+    : `${program} has not been inventoried since the agent started: discovery ${item.reason}`;
 }
 
 function DeviceUsage({

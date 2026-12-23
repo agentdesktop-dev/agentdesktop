@@ -52,12 +52,8 @@ impl Provider for ClaudeDesktop {
     }
 
     async fn discover(&self) -> Discovery {
-        Discovery {
-            agents: discovery::discover(&self.managed_settings_path)
-                .into_iter()
-                .collect(),
-            model_runtimes: Vec::new(),
-        }
+        let managed_settings_path = self.managed_settings_path.clone();
+        super::discover_agent_blocking(move || discovery::discover(&managed_settings_path)).await
     }
 
     fn plan(&self, ctx: &ReconcileContext, config: &DaemonConfig) -> anyhow::Result<ReconcilePlan> {

@@ -34,7 +34,7 @@ impl JsonFormat {
             Self::Jsonc => {
                 let contents = std::str::from_utf8(contents)?;
                 // Normalize commented input to ordinary JSON when writing it.
-                Ok(json5::from_str(contents.trim_start_matches('\u{feff}'))?)
+                super::user_file::parse_json5(contents)
             }
         }
     }

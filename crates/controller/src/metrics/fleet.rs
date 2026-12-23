@@ -135,12 +135,14 @@ struct FleetSnapshot {
     config_revision: Option<u64>,
     mcp_servers: u64,
     skills: u64,
+    stale_discovery_devices: u64,
 }
 
 impl FleetSnapshot {
     async fn load(database: &Database, daemon_config: &DaemonConfigStore) -> anyhow::Result<Self> {
         let devices = database.list_devices().await?;
         let (mcp_servers, skills) = database.inventory_totals().await?;
+        let stale_discovery_devices = database.stale_discovery_devices().await?;
         let now = unix_time_seconds();
         let mut counts = std::collections::BTreeMap::<DeviceKey, u64>::new();
         for device in &devices {
@@ -157,6 +159,7 @@ impl FleetSnapshot {
             config_revision: daemon_config.current().map(|config| config.revision),
             mcp_servers: u64::try_from(mcp_servers).unwrap_or(u64::MAX),
             skills: u64::try_from(skills).unwrap_or(u64::MAX),
+            stale_discovery_devices: u64::try_from(stale_discovery_devices).unwrap_or(u64::MAX),
         })
     }
 }
@@ -396,6 +399,20 @@ fn register_fleet_instruments(meter: &Meter, snapshot: &SharedSnapshot) {
             );
         })
         .build();
+    let stale = snapshot.clone();
+    meter
+        .i64_observable_up_down_counter("agentdesktop.devices.stale_discovery")
+        .with_description(
+            "Devices whose last inventory includes a program whose discovery did not finish, \
+             so that program's part is from an earlier scan.",
+        )
+        .with_unit("{device}")
+        .with_callback(move |observer| {
+            if let Some(snapshot) = read(&stale) {
+                observer.observe(signed(snapshot.stale_discovery_devices), &[]);
+            }
+        })
+        .build();
 }
 
 fn unix_time_seconds() -> i64 {
@@ -555,8 +572,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn fleet_metrics_come_from_the_snapshot_and_vanish_when_the_database_fails() {
-        use agentdesktop_proto::fleet::{Discovery, Hello, Inventory, McpServer, Skill};
+        use agentdesktop_proto::fleet::{
+            Discovery, Hello, Inventory, McpServer, ProgramScan, ScanState, Skill,
+        };
 
         let directory = std::env::temp_dir().join(format!(
             "agentdesktop-metrics-test-{}-{}",
@@ -619,6 +639,13 @@ mod tests {
                         }],
                     }],
                     model_runtimes: vec![],
+                    programs: vec![ProgramScan {
+                        program: "cursor".to_owned(),
+                        state: ScanState::Stale.into(),
+                        last_scanned_unix_seconds: 1_700_000_000,
+                        reason: "private-stale-reason".to_owned(),
+                        ..Default::default()
+                    }],
                 },
             )
             .await
@@ -644,6 +671,7 @@ mod tests {
             "os_type=\"unknown\"",
             "agentdesktop_inventory_items{agentdesktop_inventory_kind=\"mcp_server\"",
             "agentdesktop_inventory_items{agentdesktop_inventory_kind=\"skill\"",
+            "agentdesktop_devices_stale_discovery",
         ] {
             assert!(
                 body_ok.contains(expected),
@@ -660,6 +688,14 @@ mod tests {
             darwin.ends_with(" 2"),
             "two macOS devices on one row: {darwin}"
         );
+        let stale = body_ok
+            .lines()
+            .find(|line| line.starts_with("agentdesktop_devices_stale_discovery"))
+            .expect("stale discovery row");
+        assert!(
+            stale.ends_with(" 1"),
+            "one device with stale discovery: {stale}"
+        );
         for private in [
             "secret-hostname",
             "secret-label",
@@ -668,6 +704,7 @@ mod tests {
             "device-1",
             "plan9",
             "evil",
+            "private-stale-reason",
         ] {
             assert!(
                 !body_ok.contains(private),

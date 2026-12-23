@@ -1103,6 +1103,41 @@ code {
   line-height: 1.45;
 }
 
+.stale-discovery {
+  margin: 0;
+  padding: 12px 0 0;
+  list-style: none;
+}
+
+.discovery-note {
+  margin: 12px 17px;
+  color: var(--foreground-muted);
+  font-size: 12px;
+}
+
+.stale-discovery + .discovery-note {
+  margin-top: 0;
+}
+
+.warning-callout {
+  margin: 0 17px 12px;
+  padding: 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--warning-strong);
+  background: var(--warning-notice-surface);
+  border: 1px solid var(--warning-border);
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.warning-callout svg {
+  flex: none;
+  margin-top: 1px;
+}
+
 .empty-inline {
   min-height: 100px;
   display: flex;

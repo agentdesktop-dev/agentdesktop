@@ -49,10 +49,7 @@ impl Provider for VsCode {
     }
 
     async fn discover(&self) -> Discovery {
-        Discovery {
-            agents: discovery::discover().into_iter().collect(),
-            model_runtimes: Vec::new(),
-        }
+        super::discover_agent_blocking(discovery::discover).await
     }
 
     fn plan(&self, ctx: &ReconcileContext, config: &DaemonConfig) -> anyhow::Result<ReconcilePlan> {

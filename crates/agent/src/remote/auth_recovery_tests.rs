@@ -367,6 +367,7 @@ impl Fixture {
                 let (inventory_sender, mut discovered) = watch::channel(Arc::new(AgentDiscovery {
                     agents: vec![],
                     model_runtimes: vec![],
+                    programs: Vec::new(),
                 }));
                 let (telemetry_sender, mut telemetry) = mpsc::channel(1);
                 let mut channels = ConfigChannels {
