@@ -64,6 +64,19 @@ export type ProgramStatus = {
   updated_at: number;
 };
 
+export type ProgramDiscovery = {
+  /** Program id, the `kind` of its discoveries and model runtimes. */
+  program: string;
+  state: "found" | "not_found" | "stale";
+  /**
+   * Unix seconds when the program's inventory was last known to be current;
+   * null when it never has been.
+   */
+  last_scanned_at: number | null;
+  /** For a stale program, as the agent reported it, e.g. "timed out after 60s". */
+  reason: string;
+};
+
 export type DeviceDetail = Device & {
   programs: ProgramStatus[];
   programs_reported: boolean | null;
@@ -88,6 +101,12 @@ export type DeviceDetail = Device & {
     kind: string;
     models: Array<{ name: string }>;
   }>;
+  /**
+   * How the latest discovery of each program the device's agent scans went.
+   * A stale program's part of the inventory is from an earlier scan. Absent
+   * from older controllers.
+   */
+  discovery_programs?: ProgramDiscovery[];
   recent_events: Array<{
     id: string;
     timestamp_unix_ms: number;

@@ -889,6 +889,7 @@ The same endpoint serves fleet health, recorded on the same meter:
 | `agentdesktop.devices` | `agentdesktop_devices` | up-down counter | `os.type`, `agentdesktop.agent.version`, `agentdesktop.device.config.state`, `agentdesktop.device.last_seen` |
 | `agentdesktop.config.revision` | `agentdesktop_config_revision` | gauge | none |
 | `agentdesktop.inventory.items` | `agentdesktop_inventory_items` | up-down counter | `agentdesktop.inventory.kind` (`mcp_server`, `skill`) |
+| `agentdesktop.devices.stale_discovery` | `agentdesktop_devices_stale_discovery` | up-down counter | none |
 | `agentdesktop.device.streams` | `agentdesktop_device_streams` | up-down counter | none |
 | `agentdesktop.device.messages` | `agentdesktop_device_messages_total` | counter | `agentdesktop.device.message.type`; `error.type` when storing the message failed |
 | `agentdesktop.telemetry.events` | `agentdesktop_telemetry_events_total` | counter | `event.name` (`session.new`, `tool.use`) |
@@ -906,6 +907,12 @@ in the last 90 seconds, as in the management UI), `1h`, `24h`, `older` or
 `never`. Hostnames, users, device IDs and tool or MCP server names are never
 recorded.
 
+`agentdesktop_devices_stale_discovery` counts the devices whose last inventory
+reports a program as stale: its discovery failed, took over 60 seconds, or was
+still running from an earlier scan. That program's part of the device's
+inventory is from an earlier scan; the device page in the management UI names
+the program, how old its inventory is, and why.
+
 The device and inventory counts and the configuration revision come from the
 database, which the controller reads every 30 seconds, not on each scrape. If
 that read fails or takes longer than 20 seconds, they are left out of the scrape
@@ -913,8 +920,9 @@ until it succeeds again; the counters are still served. The counters and the
 stream count live in memory and start from zero when the controller restarts.
 
 Every replica reads the same database, so each reports the same
-`agentdesktop_devices`, `agentdesktop_config_revision` and
-`agentdesktop_inventory_items`. Average those across replicas, then sum:
+`agentdesktop_devices`, `agentdesktop_config_revision`,
+`agentdesktop_inventory_items` and `agentdesktop_devices_stale_discovery`.
+Average those across replicas, then sum:
 
 ```promql
 sum by (os_type) (avg without (instance, pod) (agentdesktop_devices))

@@ -115,5 +115,15 @@ files are not scanned until the adapter imports them into a Pi-owned file.
 - Discovery is best effort; versions may be unavailable. Ollama discovers models
   through its running local API. Grok Build versions require its optional
   `version.json` update cache; fresh installs may have no discovered version.
+- Each program's discovery runs on its own and is given 60 seconds. Every
+  inventory lists each program the daemon scans as found, not found, or stale.
+  A program is stale when its discovery failed, timed out, or is still running
+  from an earlier scan: the inventory keeps its entries from its last finished
+  scan (the other programs are updated as usual), with when that scan finished
+  and why the latest did not. The controller replaces each program's stored
+  entries with the reported ones, except a stale program that reports none (its
+  scan has not finished since the daemon started), whose stored entries it
+  keeps. It shows stale programs, and known programs the agent does not scan,
+  on the device page.
 
 See [provider integration tests](../../tests/README.md) for the Docker suite.

@@ -322,8 +322,31 @@ const deviceSkills = [
   },
 ];
 
+/** Every program the agent scans, each found or not. */
+const allDiscovered: NonNullable<DeviceDetail["discovery_programs"]> = [
+  "claude-code",
+  "claude-desktop",
+  "codex",
+  "copilot",
+  "cursor",
+  "grok",
+  "ollama",
+  "opencode",
+  "pi",
+  "vscode",
+].map((program) => ({
+  program,
+  state:
+    program === "claude-code" || program === "vscode" || program === "ollama"
+      ? "found"
+      : "not_found",
+  last_scanned_at: now - 60,
+  reason: "",
+}));
+
 export const deviceDetail: DeviceDetail = {
   ...macDevice,
+  discovery_programs: allDiscovered,
   programs: [
     {
       program: "claude-code",
@@ -477,6 +500,33 @@ export const oldAgentDeviceDetail: DeviceDetail = {
   ...deviceDetail,
   programs: [],
   programs_reported: false,
+};
+
+/**
+ * Two programs whose latest discovery on the device did not finish, from an
+ * agent that does not scan Grok Build or Pi.
+ */
+export const staleDiscoveryDeviceDetail: DeviceDetail = {
+  ...deviceDetail,
+  discovery_programs: allDiscovered
+    .filter((item) => item.program !== "grok" && item.program !== "pi")
+    .map((item) =>
+      item.program === "vscode"
+        ? {
+            ...item,
+            state: "stale",
+            last_scanned_at: now - 2 * 3600,
+            reason: "timed out after 60s",
+          }
+        : item.program === "cursor"
+          ? {
+              ...item,
+              state: "stale",
+              last_scanned_at: null,
+              reason: "still running from an earlier scan",
+            }
+          : item,
+    ),
 };
 
 export const emptyDeviceDetail: DeviceDetail = {

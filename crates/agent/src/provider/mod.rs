@@ -65,6 +65,7 @@ async fn discover_agent_blocking(
     Discovery {
         agents,
         model_runtimes: Vec::new(),
+        programs: Vec::new(),
     }
 }
 
