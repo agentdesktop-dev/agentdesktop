@@ -93,25 +93,35 @@ so system daemons skip `programs.omp`. The gateway provider and its model
 catalog are merged into `models.yml` (or an existing `models.yaml`), and
 `modelRoles` plus any `managedConfig` values into `config.yml` (or an
 existing `config.yaml`); the user's other providers, roles and settings are
-kept. The `agentdesktop` provider is replaced as a whole, so keys left in it
-(such as `modelOverrides`) cannot override the managed credential; cleanup
-restores them. Both files are
-rewritten as plain YAML, so comments and key order are not preserved. Each
-`modelRoles` value is written as `agentdesktop/<model>`. oh-my-pi runs the
-`!command` when it needs a credential and runs it again after the gateway
-rejects one with 401, so a long session picks up a refreshed credential.
-A package install is recognized by its manifest. The release binary is one
-self-contained file, so it is recognized only when an agent directory exists
-(`~/.omp/agent`, or `PI_CODING_AGENT_DIR`), and its version is the one
-oh-my-pi records there after an interactive start, which can trail the binary
-until the next start. Named profiles and `PI_CONFIG_DIR` are not followed.
-MCP inventory reads the agent directory's `mcp.json` and `.mcp.json`, the
-working directory's `.omp/mcp.json` and `.omp/.mcp.json`, and its root
-`mcp.json` and `.mcp.json`; servers imported from other tools' project
+kept. If a `.yml` appears later next to a managed `.yaml`, the policy moves
+to the `.yml` and the `.yaml` is restored. With no gateway and no
+`managedConfig`, `config.yml` is not written. Both files may hold
+credentials, so a file the merge writes is owner-only and the dry-run report
+shows the action and path only. The `agentdesktop` provider is the policy's
+as a whole: keys left or edited in it (such as `modelOverrides`) are
+replaced, and cleanup restores the provider as it was before management.
+Each `modelRoles` value is written as `agentdesktop/<model>`; a role the user
+points at the managed provider while it is managed is theirs until the
+provider goes, then their earlier role comes back. Both files are rewritten
+as plain YAML, so comments and key order are not preserved. oh-my-pi runs
+the `!command` when it needs a credential and runs it again after the
+gateway rejects one with 401, so a long session picks up a refreshed
+credential. A package install is recognized by its manifest. The release
+binary is one self-contained file, so it is recognized only when an agent
+directory exists (`~/.omp/agent`, or `PI_CODING_AGENT_DIR`), and its version
+is the one oh-my-pi records there after an interactive start, which can trail
+the binary until the next start. Besides `PATH`, the install scripts'
+directories are searched (`PI_INSTALL_DIR`, `~/.local/bin`, and
+`%LOCALAPPDATA%\omp` on Windows). Named profiles and `PI_CONFIG_DIR` are not
+followed. MCP inventory reads the `mcpServers` of the agent directory's
+`mcp.json` and `.mcp.json`, the working directory's `.omp/mcp.json` and
+`.omp/.mcp.json`, and its root `mcp.json` and `.mcp.json`, with oh-my-pi's
+rules for `enabled`; servers imported from other tools' project
 configuration are not listed. Skill inventory reads the agent directory's
-`skills`, `~/.agents/skills`, and `.omp/skills` and `.agents/skills` from
-the working directory through the git repository root, or through the home
-directory outside a repository.
+`skills` and `managed-skills`, `~/.agent/skills` and `~/.agents/skills`, and
+`.omp/skills`, `.agent/skills` and `.agents/skills` from the working
+directory through the git repository root, or through the home directory
+outside a repository (the home directory itself is not a project).
 
 ✅ Implemented · ◯ Not implemented · — Not applicable
 
