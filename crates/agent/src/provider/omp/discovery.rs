@@ -5,8 +5,9 @@ use std::{
 };
 
 use agentdesktop_core::model::{Agent, McpServer};
+use serde_json::Value;
 
-use crate::provider::{metadata, vscode::discovery as vscode};
+use crate::provider::metadata;
 
 use super::{Omp, user_omp_agent_dir};
 
@@ -17,7 +18,7 @@ pub(super) fn discover() -> Option<Agent> {
     let (executable, version) = metadata::find_all_in_path("omp")
         .into_iter()
         .chain(
-            executable_candidates(&homes)
+            executable_candidates(&homes, env::var_os("PI_INSTALL_DIR"))
                 .into_iter()
                 .filter(|candidate| candidate.is_file()),
         )
@@ -34,8 +35,22 @@ pub(super) fn discover() -> Option<Agent> {
     })
 }
 
-fn executable_candidates(homes: &[PathBuf]) -> Vec<PathBuf> {
+/// Where installs put `omp` when the daemon's `PATH` may not have it: the
+/// install scripts' directories (`PI_INSTALL_DIR`, or by default
+/// `~/.local/bin` and, on Windows, `%LOCALAPPDATA%\omp` of each user) and
+/// the package managers' global launchers.
+fn executable_candidates(
+    homes: &[PathBuf],
+    install_dir: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     let mut candidates = BTreeSet::new();
+    if let Some(install_dir) = install_dir.filter(|directory| !directory.is_empty()) {
+        let install_dir = PathBuf::from(install_dir);
+        #[cfg(not(windows))]
+        candidates.insert(install_dir.join("omp"));
+        #[cfg(windows)]
+        candidates.insert(install_dir.join("omp.exe"));
+    }
     for home in homes {
         #[cfg(not(windows))]
         candidates.extend([
@@ -45,6 +60,7 @@ fn executable_candidates(homes: &[PathBuf]) -> Vec<PathBuf> {
         ]);
         #[cfg(windows)]
         candidates.extend([
+            home.join("AppData/Local/omp/omp.exe"),
             home.join(".local/bin/omp.exe"),
             home.join(".bun/bin/omp.exe"),
             home.join("AppData/Roaming/npm/omp.cmd"),
@@ -133,38 +149,117 @@ fn recorded_version(agent_dir: &Path) -> Option<String> {
 fn discover_mcp_servers(agent_dirs: &[PathBuf], cwd: Option<&Path>) -> Vec<McpServer> {
     mcp_config_paths(agent_dirs, cwd)
         .into_iter()
-        .flat_map(|path| vscode::mcp_servers_from_json(&path))
+        .flat_map(|(path, kind)| mcp_servers_from_file(&path, kind))
         .collect()
+}
+
+/// Which oh-my-pi loader reads an MCP file. Both read only `mcpServers`; they
+/// differ in how they read `enabled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum McpFile {
+    /// The agent directory's and the project's `.omp` files: a string
+    /// `enabled` of `true`/`false`/`1`/`0` counts.
+    Native,
+    /// The standalone `mcp.json` and `.mcp.json` in the project root: only a
+    /// boolean `enabled` counts.
+    Standalone,
 }
 
 /// oh-my-pi's own MCP files: the agent directory's, the project's `.omp`
 /// ones, and the standalone files in the project root. Servers it imports
 /// from other tools' project configuration are not inventoried.
-fn mcp_config_paths(agent_dirs: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
+fn mcp_config_paths(agent_dirs: &[PathBuf], cwd: Option<&Path>) -> Vec<(PathBuf, McpFile)> {
     let mut paths = BTreeSet::new();
     for agent_dir in agent_dirs {
-        paths.insert(agent_dir.join("mcp.json"));
-        paths.insert(agent_dir.join(".mcp.json"));
+        paths.insert((agent_dir.join("mcp.json"), McpFile::Native));
+        paths.insert((agent_dir.join(".mcp.json"), McpFile::Native));
     }
     if let Some(cwd) = cwd {
         let cwd = canonicalize_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());
         paths.extend([
-            cwd.join(".omp/mcp.json"),
-            cwd.join(".omp/.mcp.json"),
-            cwd.join("mcp.json"),
-            cwd.join(".mcp.json"),
+            (cwd.join(".omp/mcp.json"), McpFile::Native),
+            (cwd.join(".omp/.mcp.json"), McpFile::Native),
+            (cwd.join("mcp.json"), McpFile::Standalone),
+            (cwd.join(".mcp.json"), McpFile::Standalone),
         ]);
     }
     paths.into_iter().collect()
 }
 
-/// oh-my-pi's own skills and the shared `.agents` ones: the user roots, plus
-/// the project roots of every directory from the working directory up to the
-/// repository root, or to a home directory outside a repository.
+/// The servers of one MCP file, read the way oh-my-pi reads it: plain JSON,
+/// the `mcpServers` map only (a `servers` map is not oh-my-pi's), and no
+/// `disabled` flag.
+fn mcp_servers_from_file(path: &Path, kind: McpFile) -> Vec<McpServer> {
+    let Some(servers) = fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        .and_then(
+            |mut document| match document.get_mut("mcpServers")?.take() {
+                Value::Object(servers) => Some(servers),
+                _ => None,
+            },
+        )
+    else {
+        return Vec::new();
+    };
+    servers
+        .into_iter()
+        .filter_map(|(name, server)| {
+            let command = server
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let url = server.get("url").and_then(Value::as_str).map(str::to_owned);
+            let transport = server
+                .get("type")
+                .and_then(Value::as_str)
+                .map(|transport| match transport {
+                    "streamable-http" => "http",
+                    other => other,
+                })
+                .or_else(|| url.as_ref().map(|_| "http"))
+                .or_else(|| command.as_ref().map(|_| "stdio"))?
+                .to_owned();
+            Some(McpServer {
+                enabled: mcp_enabled(server.get("enabled"), kind) != Some(false),
+                name,
+                transport,
+                command,
+                url,
+                source: path.to_path_buf(),
+            })
+        })
+        .collect()
+}
+
+/// `Some(false)` when oh-my-pi reads the server as disabled; anything it
+/// cannot read is ignored, which leaves the server enabled.
+fn mcp_enabled(value: Option<&Value>, kind: McpFile) -> Option<bool> {
+    match (value?, kind) {
+        (Value::Bool(enabled), _) => Some(*enabled),
+        (Value::String(text), McpFile::Native) => match text.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// oh-my-pi's own skills and the shared `.agent`/`.agents` ones: the user
+/// roots (including the agent directory's auto-learned `managed-skills`),
+/// plus the project roots of every directory from the working directory up to
+/// the repository root, or to a home directory outside a repository. A home
+/// directory is never a project, so its `.omp/skills` is not a root.
 fn skill_roots(homes: &[PathBuf], agent_dirs: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
+    const SHARED: [&str; 2] = [".agent/skills", ".agents/skills"];
     let mut roots = BTreeSet::new();
-    roots.extend(agent_dirs.iter().map(|directory| directory.join("skills")));
-    roots.extend(homes.iter().map(|home| home.join(".agents/skills")));
+    for agent_dir in agent_dirs {
+        roots.extend([agent_dir.join("skills"), agent_dir.join("managed-skills")]);
+    }
+    for home in homes {
+        roots.extend(SHARED.map(|shared| home.join(shared)));
+    }
     if let Some(cwd) = cwd {
         let start = canonicalize_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());
         let repository = start
@@ -175,11 +270,14 @@ fn skill_roots(homes: &[PathBuf], agent_dirs: &[PathBuf], cwd: Option<&Path>) ->
             .map(|home| canonicalize_dir(home).unwrap_or_else(|| home.clone()))
             .collect();
         for directory in start.ancestors() {
-            roots.insert(directory.join(".omp/skills"));
-            roots.insert(directory.join(".agents/skills"));
+            let home = homes.iter().any(|home| home == directory);
+            if !home {
+                roots.insert(directory.join(".omp/skills"));
+                roots.extend(SHARED.map(|shared| directory.join(shared)));
+            }
             let boundary = match repository {
                 Some(repository) => directory == repository,
-                None => homes.iter().any(|home| home == directory),
+                None => home,
             };
             if boundary {
                 break;
@@ -201,8 +299,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Omp, discover_mcp_servers, identify, mcp_config_paths, package_version, recorded_version,
-        skill_roots,
+        McpFile, Omp, discover_mcp_servers, executable_candidates, identify, mcp_config_paths,
+        mcp_servers_from_file, package_version, recorded_version, skill_roots,
     };
 
     fn write(path: &Path, contents: &str) {
@@ -321,14 +419,14 @@ mod tests {
 
         let paths = mcp_config_paths(std::slice::from_ref(&agent_dir), Some(&project));
         for expected in [
-            agent_dir.join("mcp.json"),
-            agent_dir.join(".mcp.json"),
-            project.join(".omp/mcp.json"),
-            project.join(".omp/.mcp.json"),
-            project.join("mcp.json"),
-            project.join(".mcp.json"),
+            (agent_dir.join("mcp.json"), McpFile::Native),
+            (agent_dir.join(".mcp.json"), McpFile::Native),
+            (project.join(".omp/mcp.json"), McpFile::Native),
+            (project.join(".omp/.mcp.json"), McpFile::Native),
+            (project.join("mcp.json"), McpFile::Standalone),
+            (project.join(".mcp.json"), McpFile::Standalone),
         ] {
-            assert!(paths.contains(&expected), "{}", expected.display());
+            assert!(paths.contains(&expected), "{}", expected.0.display());
         }
         assert_eq!(paths.len(), 6);
 
@@ -343,6 +441,92 @@ mod tests {
         assert_eq!(
             mcp_config_paths(std::slice::from_ref(&agent_dir), None).len(),
             2
+        );
+    }
+
+    #[test]
+    fn mcp_files_are_read_with_oh_my_pi_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("mcp.json");
+        let servers = |contents: &str, kind: McpFile| {
+            fs::write(&file, contents).unwrap();
+            let mut servers: Vec<_> = mcp_servers_from_file(&file, kind)
+                .into_iter()
+                .map(|server| (server.name, server.enabled))
+                .collect();
+            servers.sort();
+            servers
+        };
+
+        // Only `mcpServers` is read, even next to a `servers` map.
+        let both =
+            r#"{"servers":{"other":{"command":"other"}},"mcpServers":{"own":{"command":"own"}}}"#;
+        assert_eq!(servers(both, McpFile::Native), [("own".to_owned(), true)]);
+        assert!(servers(r#"{"servers":{"other":{"command":"x"}}}"#, McpFile::Native).is_empty());
+        // Plain JSON only: oh-my-pi reads nothing from a commented file.
+        assert!(
+            servers(
+                "// note\n{\"mcpServers\":{\"a\":{\"command\":\"a\"}}}",
+                McpFile::Native
+            )
+            .is_empty()
+        );
+
+        let flags = r#"{"mcpServers":{
+            "bool-off":{"command":"a","enabled":false},
+            "text-off":{"command":"a","enabled":"FALSE"},
+            "zero":{"command":"a","enabled":"0"},
+            "text-on":{"command":"a","enabled":"true"},
+            "unreadable":{"command":"a","enabled":"no"},
+            "disabled-key":{"command":"a","disabled":true}
+        }}"#;
+        let enabled = |kind| -> Vec<(String, bool)> { servers(flags, kind) };
+        assert_eq!(
+            enabled(McpFile::Native),
+            [
+                ("bool-off".to_owned(), false),
+                ("disabled-key".to_owned(), true),
+                ("text-off".to_owned(), false),
+                ("text-on".to_owned(), true),
+                ("unreadable".to_owned(), true),
+                ("zero".to_owned(), false),
+            ]
+        );
+        // The standalone loader reads a boolean only.
+        assert_eq!(
+            enabled(McpFile::Standalone),
+            [
+                ("bool-off".to_owned(), false),
+                ("disabled-key".to_owned(), true),
+                ("text-off".to_owned(), true),
+                ("text-on".to_owned(), true),
+                ("unreadable".to_owned(), true),
+                ("zero".to_owned(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn install_script_directories_are_candidates() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let custom = root.path().join("tools");
+        let candidates =
+            executable_candidates(std::slice::from_ref(&home), Some(custom.clone().into()));
+        #[cfg(not(windows))]
+        for expected in [custom.join("omp"), home.join(".local/bin/omp")] {
+            assert!(candidates.contains(&expected), "{}", expected.display());
+        }
+        #[cfg(windows)]
+        for expected in [
+            custom.join("omp.exe"),
+            home.join("AppData/Local/omp/omp.exe"),
+        ] {
+            assert!(candidates.contains(&expected), "{}", expected.display());
+        }
+        assert_eq!(
+            executable_candidates(std::slice::from_ref(&home), Some("".into())).len(),
+            candidates.len() - 1
         );
     }
 
@@ -364,11 +548,15 @@ mod tests {
         );
         for expected in [
             agent_dir.join("skills"),
+            agent_dir.join("managed-skills"),
+            home.join(".agent/skills"),
             home.join(".agents/skills"),
             cwd.join(".omp/skills"),
+            cwd.join(".agent/skills"),
             cwd.join(".agents/skills"),
             repository.join("crates/.omp/skills"),
             repository.join(".omp/skills"),
+            repository.join(".agent/skills"),
             repository.join(".agents/skills"),
         ] {
             assert!(roots.contains(&expected), "{}", expected.display());
@@ -393,17 +581,23 @@ mod tests {
         );
         assert!(roots.contains(&cwd.join(".omp/skills")));
         assert!(roots.contains(&home.join("notes/.omp/skills")));
-        assert!(roots.contains(&home.join(".omp/skills")));
+        // The home directory is the user's root, not a project.
+        assert!(!roots.contains(&home.join(".omp/skills")));
         assert!(!roots.contains(&base.join(".omp/skills")));
 
-        let without_cwd = skill_roots(
+        let mut without_cwd = skill_roots(
             std::slice::from_ref(&home),
             std::slice::from_ref(&agent_dir),
             None,
         );
-        assert_eq!(
-            without_cwd,
-            [home.join(".agents/skills"), agent_dir.join("skills")]
-        );
+        without_cwd.sort();
+        let mut expected = vec![
+            home.join(".agent/skills"),
+            home.join(".agents/skills"),
+            agent_dir.join("managed-skills"),
+            agent_dir.join("skills"),
+        ];
+        expected.sort();
+        assert_eq!(without_cwd, expected);
     }
 }
