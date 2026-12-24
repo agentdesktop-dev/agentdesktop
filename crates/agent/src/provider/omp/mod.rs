@@ -62,8 +62,8 @@ impl Provider for Omp {
             (provider, gateway)
         });
         reconcile::plan(
-            &yaml_path(agent_dir, "models"),
-            &yaml_path(agent_dir, "config"),
+            &yaml_file(agent_dir, "models"),
+            &yaml_file(agent_dir, "config"),
             &ctx.credential_helper,
             &ctx.socket,
             configured,
@@ -75,13 +75,21 @@ impl Provider for Omp {
 
 /// oh-my-pi reads the first of `<name>.yml` and `<name>.yaml` that exists, so
 /// writing a `.yml` next to an existing `.yaml` would hide the user's file.
-fn yaml_path(agent_dir: &Path, name: &str) -> PathBuf {
+/// The other extension is kept too: policy written there before a `.yml`
+/// appeared is taken out.
+fn yaml_file(agent_dir: &Path, name: &str) -> reconcile::YamlFile {
     let preferred = agent_dir.join(format!("{name}.yml"));
     let alternative = agent_dir.join(format!("{name}.yaml"));
     if !preferred.exists() && alternative.exists() {
-        alternative
+        reconcile::YamlFile {
+            active: alternative,
+            other: preferred,
+        }
     } else {
-        preferred
+        reconcile::YamlFile {
+            active: preferred,
+            other: alternative,
+        }
     }
 }
 
@@ -117,7 +125,10 @@ mod tests {
 
     use agentdesktop_core::config::{DaemonConfig, parse_daemon};
 
-    use super::{Omp, Provider, ReconcileContext, agent_dir_with, yaml_path};
+    use agentdesktop_core::serdes::yamlviajson;
+
+    use super::{Omp, Provider, ReconcileContext, agent_dir_with, yaml_file};
+    use crate::provider::json_merge;
 
     fn context(root: &Path, user_mode: bool) -> ReconcileContext {
         ReconcileContext {
@@ -148,16 +159,82 @@ mod tests {
     }
 
     #[test]
-    fn yaml_path_follows_an_existing_yaml_extension() {
+    fn yaml_file_follows_an_existing_yaml_extension() {
         let root = tempfile::tempdir().unwrap();
         for name in ["config", "models"] {
             let yml = root.path().join(format!("{name}.yml"));
             let yaml = root.path().join(format!("{name}.yaml"));
-            assert_eq!(yaml_path(root.path(), name), yml);
+            let chosen = |active: &Path, other: &Path| {
+                let file = yaml_file(root.path(), name);
+                assert_eq!(
+                    (file.active.as_path(), file.other.as_path()),
+                    (active, other)
+                );
+            };
+            chosen(&yml, &yaml);
             std::fs::write(&yaml, "{}\n").unwrap();
-            assert_eq!(yaml_path(root.path(), name), yaml);
+            chosen(&yaml, &yml);
             std::fs::write(&yml, "{}\n").unwrap();
-            assert_eq!(yaml_path(root.path(), name), yml);
+            chosen(&yml, &yaml);
+        }
+    }
+
+    #[test]
+    fn a_yml_that_appears_later_takes_the_policy_from_the_yaml() {
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let read = |name: &str| -> serde_json::Value {
+            yamlviajson::from_str(&std::fs::read_to_string(agent_dir.join(name)).unwrap()).unwrap()
+        };
+        let sidecar = |name: &str| json_merge::state_path(&agent_dir.join(name));
+        std::fs::write(
+            agent_dir.join("models.yaml"),
+            "providers:\n  personal:\n    baseUrl: https://personal.example.com/v1\n",
+        )
+        .unwrap();
+        std::fs::write(agent_dir.join("config.yaml"), "theme:\n  dark: titanium\n").unwrap();
+        let (models_yaml, config_yaml) = (read("models.yaml"), read("config.yaml"));
+        let omp = Omp {
+            agent_dir: Some(agent_dir.clone()),
+        };
+        let config = parse_daemon(
+            "llmGateway:\n  url: https://gateway.example.com\nprograms:\n  omp:\n    modelRoles:\n      default: fast\n",
+        )
+        .unwrap();
+        let apply = |config: &DaemonConfig| {
+            omp.plan(&context(root.path(), true), config)
+                .unwrap()
+                .apply()
+                .unwrap();
+        };
+
+        apply(&config);
+        assert!(sidecar("models.yaml").exists() && sidecar("config.yaml").exists());
+
+        // oh-my-pi now reads the .yml files: the policy moves to them.
+        std::fs::write(agent_dir.join("models.yml"), "providers: {}\n").unwrap();
+        std::fs::write(agent_dir.join("config.yml"), "theme:\n  dark: midnight\n").unwrap();
+        apply(&config);
+        assert_eq!(read("models.yaml"), models_yaml);
+        assert_eq!(read("config.yaml"), config_yaml);
+        assert!(!sidecar("models.yaml").exists() && !sidecar("config.yaml").exists());
+        assert!(read("models.yml")["providers"]["agentdesktop"].is_object());
+        assert_eq!(
+            read("config.yml")["modelRoles"]["default"],
+            "agentdesktop/fast"
+        );
+
+        apply(&DaemonConfig::default());
+        assert_eq!(read("models.yml"), serde_json::json!({"providers": {}}));
+        assert_eq!(
+            read("config.yml"),
+            serde_json::json!({"theme": {"dark": "midnight"}})
+        );
+        assert_eq!(read("models.yaml"), models_yaml);
+        assert_eq!(read("config.yaml"), config_yaml);
+        for name in ["models.yml", "config.yml", "models.yaml", "config.yaml"] {
+            assert!(!sidecar(name).exists(), "{name}");
         }
     }
 

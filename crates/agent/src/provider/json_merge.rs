@@ -15,6 +15,10 @@ struct MergeState {
     created: bool,
     before: Value,
     after: Value,
+    /// The document as it was before management, kept for
+    /// [`MergeOptions::owned`] values: `before` follows the user's edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original: Option<Value>,
 }
 
 /// How an existing user file is parsed. The merged file is written as standard
@@ -98,6 +102,28 @@ pub(super) struct MergeOptions {
     /// JSON pointers to values managed as a whole, rather than merged
     /// additively; removal restores the user's original value.
     pub(super) replace_paths: &'static [&'static str],
+    /// Values that belong to the policy, so an edit the user makes to one
+    /// while it is managed is not taken as the user's own value: the value
+    /// from before management comes back when the policy goes. The merge
+    /// state then also keeps the document as it was before management.
+    pub(super) owned: &'static [Owned],
+}
+
+/// A value [`MergeOptions::owned`] keeps for the policy.
+#[derive(Clone, Copy)]
+pub(super) enum Owned {
+    /// The value at this JSON pointer, replaced as a whole like
+    /// [`MergeOptions::replace_paths`]; edits to it are dropped.
+    Value(&'static str),
+    /// Each string member of the object at `object` that starts with
+    /// `prefix`: a reference to managed content, such as a model role that
+    /// names the managed provider. The user's references stay while the
+    /// managed content does; when the policy goes, or the managed document
+    /// sets no member of `object`, the user's earlier value comes back.
+    References {
+        object: &'static str,
+        prefix: &'static str,
+    },
 }
 
 impl Default for MergeOptions {
@@ -108,6 +134,7 @@ impl Default for MergeOptions {
             redact_diff: false,
             format: JsonFormat::Json,
             replace_paths: &[],
+            owned: &[],
         }
     }
 }
@@ -217,9 +244,38 @@ pub(super) fn plan_merge_with(
         }
         remove_keyed(&mut combined, keyed, &managed);
     }
-    let before = combined.clone();
+    // The document before management; a state written without one predates
+    // management of owned values, so its `before` is that document.
+    let original = previous
+        .as_ref()
+        .map(|previous| previous.original.as_ref().unwrap_or(&previous.before));
+    if let (Some(previous), Some(original)) = (previous.as_ref(), original) {
+        // References to managed content are not kept while nothing provides it.
+        let unprovided = |owned: &Owned| match owned {
+            Owned::References { object, .. } => managed.pointer(object).is_none(),
+            Owned::Value(_) => false,
+        };
+        for owned in options.owned.iter().filter(|owned| unprovided(owned)) {
+            restore_owned(&mut combined, &previous.before, original, owned);
+        }
+    }
+    let mut before = combined.clone();
+    // An owned value edited while managed is still the policy's: the snapshot
+    // keeps the value from before management.
+    if let Some(original) = original {
+        for owned in options.owned {
+            if let Owned::Value(_) = owned {
+                restore_owned(&mut before, original, original, owned);
+            }
+        }
+    }
+    let original = (!options.owned.is_empty()).then(|| original.unwrap_or(&before).clone());
+    let owned_values = options.owned.iter().filter_map(|owned| match owned {
+        Owned::Value(pointer) => Some(pointer),
+        Owned::References { .. } => None,
+    });
     // Snapshot the user's original values before replacing any owned subtree.
-    for pointer in options.replace_paths {
+    for pointer in options.replace_paths.iter().chain(owned_values) {
         if managed.pointer(pointer).is_some()
             && let Some(existing) = combined.pointer_mut(pointer)
         {
@@ -259,6 +315,7 @@ pub(super) fn plan_merge_with(
         created,
         before,
         after: combined,
+        original,
     })
     .with_context(|| format!("serialize {display_name} merge state"))?;
     state.push(b'\n');
@@ -335,6 +392,12 @@ pub(super) fn plan_remove_with(
         }
     };
     let mut settings = rollback_overlay(&settings, &state.before, &state.after);
+    // Owned values go back to what they were before management, even if they
+    // were edited since.
+    let original = state.original.as_ref().unwrap_or(&state.before);
+    for owned in options.owned {
+        restore_owned(&mut settings, &state.before, original, owned);
+    }
     // Keyed elements the last merge added are removed by key, so an element
     // edited in place after the merge goes too.
     for keyed in options.keyed_arrays {
@@ -451,6 +514,111 @@ fn merge_overlay(base: &mut Value, overlay: Value) {
 
 fn rollback_overlay(current: &Value, before: &Value, after: &Value) -> Value {
     rollback_value(Some(current), Some(before), Some(after)).unwrap_or_else(|| json!({}))
+}
+
+/// Puts the `owned` value(s) of `current` back to what they were before
+/// management. A value comes from `original`, the document before
+/// management. A reference takes the member's value in `before` (the last
+/// snapshot, which follows the user's edits) when that is not a reference
+/// itself, or else its value in `original`; a member neither had goes.
+fn restore_owned(current: &mut Value, before: &Value, original: &Value, owned: &Owned) {
+    match *owned {
+        Owned::Value(pointer) => match original.pointer(pointer) {
+            Some(value) => set_pointer(current, pointer, value.clone()),
+            None => remove_pointer(current, original, pointer),
+        },
+        Owned::References { object, prefix } => {
+            let is_reference =
+                |value: &Value| value.as_str().is_some_and(|text| text.starts_with(prefix));
+            let Some(members) = current.pointer_mut(object).and_then(Value::as_object_mut) else {
+                return;
+            };
+            let member = |document: &Value, key: &str| {
+                document
+                    .pointer(object)
+                    .and_then(Value::as_object)
+                    .and_then(|members| members.get(key))
+                    .cloned()
+            };
+            let references: Vec<String> = members
+                .iter()
+                .filter(|(_, value)| is_reference(value))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in references {
+                let earlier = member(before, &key)
+                    .filter(|value| !is_reference(value))
+                    .or_else(|| member(original, &key));
+                match earlier {
+                    Some(value) => members.insert(key, value),
+                    None => members.remove(&key),
+                };
+            }
+            if members.is_empty() && original.pointer(object).is_none() {
+                remove_pointer(current, original, object);
+            }
+        }
+    }
+}
+
+fn pointer_tokens(pointer: &str) -> Vec<String> {
+    pointer
+        .split('/')
+        .skip(1)
+        .map(|token| token.replace("~1", "/").replace("~0", "~"))
+        .collect()
+}
+
+fn pointer_of(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|token| format!("/{}", token.replace('~', "~0").replace('/', "~1")))
+        .collect()
+}
+
+/// Sets the value at `pointer`, creating missing parent objects.
+fn set_pointer(target: &mut Value, pointer: &str, value: Value) {
+    let tokens = pointer_tokens(pointer);
+    let Some((last, parents)) = tokens.split_last() else {
+        *target = value;
+        return;
+    };
+    let mut node = target;
+    for token in parents {
+        let Some(object) = node.as_object_mut() else {
+            return;
+        };
+        node = object.entry(token.clone()).or_insert_with(|| json!({}));
+    }
+    if let Some(object) = node.as_object_mut() {
+        object.insert(last.clone(), value);
+    }
+}
+
+/// Removes the value at `pointer`, then any parent object left empty by it
+/// that `before` did not have.
+fn remove_pointer(target: &mut Value, before: &Value, pointer: &str) {
+    let tokens = pointer_tokens(pointer);
+    for depth in (1..=tokens.len()).rev() {
+        let key = &tokens[depth - 1];
+        let Some(parent) = target
+            .pointer_mut(&pointer_of(&tokens[..depth - 1]))
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        let leaf = depth == tokens.len();
+        let emptied = parent
+            .get(key)
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+            && before.pointer(&pointer_of(&tokens[..depth])).is_none();
+        if leaf || emptied {
+            parent.remove(key);
+        } else {
+            return;
+        }
+    }
 }
 
 fn rollback_value(
@@ -1164,5 +1332,140 @@ mod tests {
             plan.apply().expect_err("a conflicting plan is not applied");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
         }
+    }
+
+    /// Merges `managed` (or removes the policy) and returns the action.
+    fn reconcile_owned(path: &Path, managed: Option<Value>, options: MergeOptions) -> String {
+        let plan = ReconcilePlan::default();
+        match managed {
+            Some(managed) => plan_merge_with(
+                path,
+                &state_path(path),
+                managed,
+                false,
+                "settings",
+                "Test",
+                options,
+                &plan,
+            )
+            .unwrap(),
+            None => {
+                plan_remove_with(path, &state_path(path), "settings", "Test", options, &plan)
+                    .unwrap();
+            }
+        }
+        let rendered = plan.render();
+        plan.apply().unwrap();
+        rendered
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_owned_value_drops_edits_and_cleanup_restores_the_original() {
+        const OPTIONS: MergeOptions = MergeOptions {
+            mode: 0o644,
+            keyed_arrays: &[],
+            redact_diff: false,
+            format: JsonFormat::Json,
+            replace_paths: &[],
+            owned: &[Owned::Value("/providers/managed")],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = json!({"providers": {"managed": {"old": true}, "mine": {"url": "u"}}});
+        std::fs::write(&path, original.to_string()).unwrap();
+        let managed = || json!({"providers": {"managed": {"url": "gateway"}}});
+
+        reconcile_owned(&path, Some(managed()), OPTIONS);
+        assert_eq!(
+            read_json(&path)["providers"]["managed"],
+            json!({"url": "gateway"})
+        );
+
+        let mut edited = read_json(&path);
+        edited["providers"]["managed"]["extra"] = json!("edit");
+        std::fs::write(&path, edited.to_string()).unwrap();
+        reconcile_owned(&path, Some(managed()), OPTIONS);
+        assert_eq!(
+            read_json(&path)["providers"]["managed"],
+            json!({"url": "gateway"})
+        );
+        let rendered = reconcile_owned(&path, Some(managed()), OPTIONS);
+        assert!(rendered.contains("Summary: 0 changes"), "{rendered}");
+
+        // An edit made after the last merge is dropped on cleanup too.
+        let mut edited = read_json(&path);
+        edited["providers"]["managed"]["extra"] = json!("edit");
+        std::fs::write(&path, edited.to_string()).unwrap();
+        reconcile_owned(&path, None, OPTIONS);
+        assert_eq!(read_json(&path), original);
+    }
+
+    #[test]
+    fn owned_references_are_the_users_until_the_policy_goes() {
+        const OPTIONS: MergeOptions = MergeOptions {
+            mode: 0o644,
+            keyed_arrays: &[],
+            redact_diff: false,
+            format: JsonFormat::Json,
+            replace_paths: &[],
+            owned: &[Owned::References {
+                object: "/roles",
+                prefix: "managed/",
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = json!({"roles": {"default": "mine/a", "vision": "mine/b"}});
+        std::fs::write(&path, original.to_string()).unwrap();
+        let managed = || json!({"roles": {"default": "managed/x"}});
+
+        reconcile_owned(&path, Some(managed()), OPTIONS);
+        let mut edited = read_json(&path);
+        edited["roles"]["vision"] = json!("managed/y");
+        edited["roles"]["extra"] = json!("managed/z");
+        std::fs::write(&path, edited.to_string()).unwrap();
+
+        // The user's references stay across any number of merges.
+        for _ in 0..2 {
+            reconcile_owned(&path, Some(managed()), OPTIONS);
+            assert_eq!(read_json(&path), edited);
+        }
+        let rendered = reconcile_owned(&path, Some(managed()), OPTIONS);
+        assert!(rendered.contains("Summary: 0 changes"), "{rendered}");
+
+        // A managed document without the object takes them out.
+        reconcile_owned(&path, Some(json!({"other": true})), OPTIONS);
+        assert_eq!(
+            read_json(&path),
+            json!({"roles": {"default": "mine/a", "vision": "mine/b"}, "other": true})
+        );
+
+        reconcile_owned(&path, Some(managed()), OPTIONS);
+        let mut edited = read_json(&path);
+        edited["roles"]["vision"] = json!("managed/y");
+        std::fs::write(&path, edited.to_string()).unwrap();
+        reconcile_owned(&path, None, OPTIONS);
+        assert_eq!(read_json(&path), original);
+    }
+
+    #[test]
+    fn the_state_keeps_the_original_only_for_owned_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        reconcile_owned(&path, Some(json!({"a": 1})), MergeOptions::default());
+        let state = read_json(&state_path(&path));
+        assert!(state.get("original").is_none(), "{state}");
+
+        let options = MergeOptions {
+            owned: &[Owned::Value("/a")],
+            ..MergeOptions::default()
+        };
+        reconcile_owned(&path, Some(json!({"a": 2})), options);
+        let state = read_json(&state_path(&path));
+        assert_eq!(state["original"], json!({}));
     }
 }
