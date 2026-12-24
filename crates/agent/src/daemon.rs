@@ -527,6 +527,11 @@ where
         agentdesktop_client_executable()?,
         socket.clone(),
     )
+    .with_omp_agent_dir(
+        args.user
+            .then(crate::provider::omp::default_agent_dir)
+            .flatten(),
+    )
     .with_llm_proxy(proxy_context);
     let choice = crate::program_choice::load(&args.state_dir);
     if choice != agentdesktop_core::model::ProgramChoice::All {
@@ -1208,6 +1213,11 @@ fn validate_one_shot(
             user && config
                 .programs
                 .pi
+                .as_ref()
+                .is_some_and(|program| program.use_llm_gateway),
+            user && config
+                .programs
+                .omp
                 .as_ref()
                 .is_some_and(|program| program.use_llm_gateway),
         ]

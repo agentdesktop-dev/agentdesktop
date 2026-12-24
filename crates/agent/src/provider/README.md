@@ -8,7 +8,7 @@ configuration status and dry-run output. Supported programs continue applying.
 Skipped programs' files and ownership metadata are left untouched, even when
 those programs are removed from the policy. Cleanup runs in the mode that manages
 the program. Claude Desktop, Grok Build, and Cursor require system mode; Pi,
-Copilot CLI, and VS Code require user mode.
+oh-my-pi, Copilot CLI, and VS Code require user mode.
 
 Cursor managed configuration requires system mode. `programs.cursor` keys are
 Cursor's own policy names (`AllowedTeamId`, `UpdateMode`, ...), passed through
@@ -90,20 +90,56 @@ through the git repository root.
 Host-specific Cursor/Claude
 files are not scanned until the adapter imports them into a Pi-owned file.
 
+oh-my-pi (`omp`) is discovered in both daemon modes and managed in user
+mode: it stores configuration in `~/.omp/agent` (or `PI_CODING_AGENT_DIR`),
+so system daemons skip `programs.omp`. The gateway provider and its model
+catalog are merged into `models.yml` (or an existing `models.yaml`), and
+`modelRoles` plus any `managedConfig` values into `config.yml` (or an
+existing `config.yaml`); the user's other providers, roles and settings are
+kept. If a `.yml` appears later next to a managed `.yaml`, the policy moves
+to the `.yml` and the `.yaml` is restored. With no gateway and no
+`managedConfig`, `config.yml` is not written. Both files may hold
+credentials, so a file the merge writes is owner-only and the dry-run report
+shows the action and path only. The `agentdesktop` provider is the policy's
+as a whole: keys left or edited in it (such as `modelOverrides`) are
+replaced, and cleanup restores the provider as it was before management.
+Each `modelRoles` value is written as `agentdesktop/<model>`; a role the user
+points at the managed provider while it is managed is theirs until the
+provider goes, then their earlier role comes back. Both files are rewritten
+as plain YAML, so comments and key order are not preserved. oh-my-pi runs
+the `!command` when it needs a credential and runs it again after the
+gateway rejects one with 401, so a long session picks up a refreshed
+credential. A package install is recognized by its manifest. The release
+binary is one self-contained file, so it is recognized only when an agent
+directory exists (`~/.omp/agent`, or `PI_CODING_AGENT_DIR`), and its version
+is the one oh-my-pi records there after an interactive start, which can trail
+the binary until the next start. Besides `PATH`, the install scripts'
+directories are searched (`PI_INSTALL_DIR`, `~/.local/bin`, and
+`%LOCALAPPDATA%\omp` on Windows). Named profiles and `PI_CONFIG_DIR` are not
+followed. MCP inventory reads the `mcpServers` of the agent directory's
+`mcp.json` and `.mcp.json`, the working directory's `.omp/mcp.json` and
+`.omp/.mcp.json`, and its root `mcp.json` and `.mcp.json`, with oh-my-pi's
+rules for `enabled`; servers imported from other tools' project
+configuration are not listed. Skill inventory reads the agent directory's
+`skills` and `managed-skills`, `~/.agent/skills` and `~/.agents/skills`, and
+`.omp/skills`, `.agent/skills` and `.agents/skills` from the working
+directory through the git repository root, or through the home directory
+outside a repository (the home directory itself is not a project).
+
 ✅ Implemented · ◯ Not implemented · — Not applicable
 
-| Feature | [Claude Code](claude_code/) | [Claude Desktop](claude_desktop/) | [Codex](codex/) | [OpenCode](opencode/) | [VS Code](vscode/) | [Ollama](ollama/) | [Cursor](cursor/) | [Grok Build](grok/) | [GitHub Copilot CLI](copilot/) | [Pi](pi/) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Installation and version discovery | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ |
-| Local model discovery | — | — | — | — | — | ✅ | — | — | — | — |
-| MCP server discovery | ✅ | ✅ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ |
-| Skill discovery | ✅ | ◯ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ |
-| Managed configuration | ✅ | ✅ | ✅ | ✅ | ✅ | ◯ | ✅ | ✅ | ✅ | ✅ |
-| LLM gateway routing | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
-| Gateway credentials | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ |
-| Sandbox configuration | ✅ | ◯ | ✅ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ |
-| Tool-use telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ✅ | ◯ | ◯ | ◯ |
-| Session-start telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ✅ | ◯ | ◯ | ◯ |
+| Feature | [Claude Code](claude_code/) | [Claude Desktop](claude_desktop/) | [Codex](codex/) | [OpenCode](opencode/) | [VS Code](vscode/) | [Ollama](ollama/) | [Cursor](cursor/) | [Grok Build](grok/) | [GitHub Copilot CLI](copilot/) | [Pi](pi/) | [oh-my-pi](omp/) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Installation and version discovery | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Local model discovery | — | — | — | — | — | ✅ | — | — | — | — | — |
+| MCP server discovery | ✅ | ✅ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ |
+| Skill discovery | ✅ | ◯ | ✅ | ◯ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ |
+| Managed configuration | ✅ | ✅ | ✅ | ✅ | ✅ | ◯ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| LLM gateway routing | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ |
+| Gateway credentials | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ |
+| Sandbox configuration | ✅ | ◯ | ✅ | ◯ | ◯ | — | ◯ | ◯ | ◯ | ◯ | ◯ |
+| Tool-use telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ✅ | ◯ | ◯ | ◯ | ◯ |
+| Session-start telemetry | ✅ | ◯ | ◯ | ◯ | ◯ | — | ✅ | ◯ | ◯ | ◯ | ◯ |
 
 - ◯ describes a gap in agentdesktop; it does not mean the upstream provider
   cannot support the feature.
