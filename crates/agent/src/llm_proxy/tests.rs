@@ -1254,6 +1254,58 @@ async fn refuses_a_body_over_the_cap_with_a_json_error() {
     .unwrap();
 }
 
+// A client that never finishes its headers is disconnected, and connections
+// past the cap are closed on accept instead of piling up.
+#[tokio::test]
+async fn slow_or_excess_connections_are_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (dir, state) = request_source_state(upstream.local_addr().unwrap()).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(serve(listener, state, default_config()));
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut stream = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+            stream
+                .write_all(b"POST /chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .await
+                .unwrap();
+            held.push(stream);
+        }
+        let mut excess = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+        let mut buffer = [0_u8; 64];
+        let read = tokio::time::timeout(HEADER_READ_TIMEOUT / 2, excess.read(&mut buffer))
+            .await
+            .expect("an excess connection is closed at once");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
+        let started = tokio::time::Instant::now();
+        for stream in &mut held {
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
+        }
+        assert!(started.elapsed() < HEADER_READ_TIMEOUT * 3);
+        // The slots are free again once the stalled connections are gone.
+        let mut stream = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+        stream
+            .write_all(b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let read = stream.read(&mut buffer).await.unwrap();
+        assert!(buffer[..read].starts_with(b"HTTP/1.1 "));
+
+        proxy.abort();
+        let _ = proxy.await;
+        drop(dir);
+    })
+    .await
+    .unwrap();
+}
+
 async fn request_source_state(address: std::net::SocketAddr) -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     let store = SecretStore::new(dir.path()).unwrap();
