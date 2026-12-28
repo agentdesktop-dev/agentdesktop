@@ -152,7 +152,7 @@ pub struct ControllerLimits {
     ///
     /// Listing an `http://` origin is also the only way to let the controller
     /// point `llmGateway.url` or `proxyUrl` at plain HTTP on a host that is not
-    /// loopback, such as an in-cluster service without TLS: gateway
+    /// loopback, such as an in-cluster service without client-originated TLS: gateway
     /// credentials are then sent to it in cleartext. Without it, such a
     /// configuration is refused even when this list is unset.
     ///
