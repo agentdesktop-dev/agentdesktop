@@ -13,11 +13,11 @@ use std::{ffi::OsString, io::Write, os::unix::fs::OpenOptionsExt, path::Path, pr
 use agentdesktop_agent::{
     cli::{self, ClientCommand},
     daemon::{self, DaemonArgs},
-    secure_fs,
+    oidc, secure_fs,
 };
 use agentdesktop_client as client;
 use agentdesktop_core::{
-    DEFAULT_SOCKET_PATH, VERSION, client_socket_path,
+    DEFAULT_SOCKET_PATH, client_socket_path,
     config::DaemonConfig,
     model::{
         ControllerConnectionStatus, DaemonInfo, DaemonScope, DeviceUsage, Discovery,
@@ -49,7 +49,10 @@ const TRAY_OFFLINE_ICON: &[u8] =
     include_bytes!("../../../frontend/desktop/assets/tray-icon-offline.png");
 
 #[derive(Parser)]
-#[command(about = "Agent Desktop UI, daemon, and command-line tools", version = VERSION)]
+#[command(
+    about = "Agent Desktop UI, daemon, and command-line tools",
+    version = agentdesktop_agent::display_version()
+)]
 struct Args {
     /// Override the local endpoint exposed by the daemon (Unix socket or Windows named pipe).
     #[arg(long, global = true)]
@@ -611,7 +614,8 @@ async fn sign_in_managed_device() -> Result<ManagedDeviceSnapshot, String> {
                 .await
                 .is_ok_and(|info| info.scope == DaemonScope::User);
         if !daemon_opens_browser {
-            open::that(url).map_err(|error| format!("could not open sign-in URL: {error}"))?;
+            oidc::open_in_browser(url)
+                .map_err(|error| format!("could not open sign-in URL: {error}"))?;
         }
     }
     Ok(managed_snapshot(config.controller.is_some(), Some(&status)))
@@ -661,13 +665,20 @@ where
 async fn setup_managed_device() -> Result<ManagedDeviceSnapshot, String> {
     let config = daemon_config().await?;
     let status = open_enrollment_url(enrollment_status, |url| {
-        open::that(url).map_err(|error| format!("could not open enrollment URL: {error}"))
+        oidc::open_in_browser(url)
+            .map_err(|error| format!("could not open enrollment URL: {error}"))
     })
     .await?;
     Ok(managed_snapshot(config.controller.is_some(), Some(&status)))
 }
 
 fn run_desktop() -> anyhow::Result<()> {
+    if agentdesktop_agent::DEV_MODE {
+        eprintln!(
+            "warning: this is a development build (dev-mode feature): it opens plain-http \
+             sign-in pages on any host; do not use it outside the local examples"
+        );
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main_window(app);

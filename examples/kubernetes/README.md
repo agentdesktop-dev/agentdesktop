@@ -9,7 +9,8 @@ production.
 
 - A current Kubernetes cluster
 - `kubectl`, Helm, and OpenSSL
-- The `agentdesktop` binary on the workstation
+- The `agentdesktop` binary on the workstation, built with the `dev-mode`
+  feature (see [Enroll the workstation](#enroll-the-workstation))
 - An Anthropic API key
 
 Run all commands from the repository root.
@@ -133,6 +134,19 @@ Copy the development CA used to verify the controller:
 kubectl -n agentdesktop get secret agentdesktop-controller-tls \
   --output jsonpath='{.data.device-ca\.pem}' | openssl base64 -d -A \
   > /tmp/agentdesktop-kubernetes-device-ca.pem
+```
+
+This example's Dex serves plain http on a non-loopback host. Release builds
+only open https and loopback http sign-in pages, so build `agentdesktop` with
+the development-only `dev-mode` feature, which also opens plain-http pages on
+other hosts. Never use a `dev-mode` build outside local examples. From the
+repository root:
+
+```console
+(cd frontend && pnpm install --frozen-lockfile && pnpm --filter @agentdesktop/desktop-web build)
+cargo build --release --package agentdesktop --features dev-mode
+export PATH="$PWD/target/release:$PATH"
+agentdesktop --version   # prints agentdesktop <version> (dev-mode)
 ```
 
 Start the daemon with the example configuration:

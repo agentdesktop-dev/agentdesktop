@@ -666,7 +666,7 @@ pub fn validate_device_labels<'a>(
 }
 
 /// Startup configuration for the Agentdesktop fleet controller.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControllerConfig {
@@ -716,6 +716,29 @@ pub struct ControllerConfig {
     /// This escape hatch is only appropriate for isolated local development.
     #[serde(default)]
     pub allow_insecure_dev: bool,
+}
+
+/// Redacts the database URL, which can hold a PostgreSQL password, so a `{:?}`
+/// in a log or error cannot leak it.
+impl std::fmt::Debug for ControllerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ControllerConfig")
+            .field("fleet_listener", &self.fleet_listener)
+            .field("admin_listener", &self.admin_listener)
+            .field("gateway_listener", &self.gateway_listener)
+            .field("metrics_listener", &self.metrics_listener)
+            .field("database_url", &"<redacted>")
+            .field("oidc", &self.oidc)
+            .field("enrollment_tokens", &self.enrollment_tokens)
+            .field("daemon_config", &self.daemon_config)
+            .field("gateway_jwt", &self.gateway_jwt)
+            .field("usage", &self.usage)
+            .field("audit", &self.audit)
+            .field("tls", &self.tls)
+            .field("allow_insecure_dev", &self.allow_insecure_dev)
+            .finish()
+    }
 }
 
 /// Authentication and exposure policy for the management API and UI.
@@ -2664,6 +2687,17 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn controller_config_debug_output_redacts_the_database_url() {
+        let mut document = admin_document();
+        document["databaseUrl"] =
+            serde_json::json!("postgres://agentdesktop:db-secret@db.example/agentdesktop");
+        let config = parse_controller(&document.to_string()).expect("controller config");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("db-secret"), "{debug}");
+        assert!(debug.contains("enrollment.example"), "{debug}");
     }
 
     #[test]

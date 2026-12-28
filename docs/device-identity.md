@@ -242,6 +242,13 @@ native app (RFC 8252):
      the browser opens does not prevent a later attempt from opening it.
 
    `agentdesktop enrollment` prints the same URL.
+
+   The daemon and the desktop app only hand `https` URLs, and `http` URLs on
+   a loopback host, to the browser; anything else (`file:`, UNC paths,
+   `ms-settings:` and other protocol handlers) is refused. Builds with the
+   `dev-mode` cargo feature also open `http` URLs on any host, for the local
+   examples whose Dex serves plain http. Release builds never include it, and
+   such a build says `(dev-mode)` in `--version` and warns when it starts.
 4. After the user authenticates, the IdP redirects to the loopback callback.
    The daemon rejects the callback unless `state` matches, then exchanges the
    code and PKCE verifier at the IdP token endpoint, and requires the ID

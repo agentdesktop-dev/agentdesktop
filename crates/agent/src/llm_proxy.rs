@@ -1,10 +1,12 @@
 mod cache;
 mod routes;
 
-pub(crate) use routes::{CAPI_ROUTE, CODEX_ROUTE, PAIRING_HEADER};
+pub(crate) use routes::{
+    CAPI_ROUTE, CODEX_ROUTE, PAIRING_HEADER, constant_time_eq, host_is_loopback,
+};
 use routes::{
-    RouteCredential, Upstream, bearer_or_header, constant_time_eq, host_is_loopback, match_route,
-    path_escapes_base, resembles_route, split_path_pairing, upstream_base,
+    RouteCredential, Upstream, bearer_or_header, match_route, path_escapes_base, resembles_route,
+    split_path_pairing, upstream_base,
 };
 
 pub(crate) use cache::CredentialCache;
