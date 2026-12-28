@@ -26,6 +26,7 @@ data:
       issuer: {{ required "oidc.issuer is required" .Values.oidc.issuer | quote }}
       clientId: {{ required "oidc.clientId is required" .Values.oidc.clientId | quote }}
       redirectUri: {{ .Values.oidc.redirectUri | quote }}
+      deviceAuthorization: {{ ne .Values.oidc.deviceAuthorization false }}
     {{- with .Values.gatewayJwt }}
     gatewayJwt:
 {{ toYaml . | indent 6 }}

@@ -64,6 +64,7 @@
 |`metricsListener.listen`|string|Address on which the metrics listener accepts connections, such as `0.0.0.0:9464` for a scraper in another pod. The metrics are served over plain HTTP, so bind an address that only the scraper can reach.|
 |`oidc`|object|OpenID Connect settings used for device enrollment and authorization.|
 |`oidc.clientId`|string|Public OpenID Connect client identifier.|
+|`oidc.deviceAuthorization`|boolean|Whether devices may sign in with the OAuth device authorization grant<br>(RFC 8628), when the identity provider offers it.<br><br>That grant cannot carry the `nonce` that binds a browser sign-in to the<br>device key, so while it is allowed the controller also accepts ID tokens<br>without a nonce, such as one obtained with a refresh token. Set to<br>`false` to require every enrollment and sign-in to be bound to the<br>device key; devices then sign in with the browser flow only.<br><br>Recommended: `false`. Leave it `true` only if some devices cannot open<br>a browser, such as servers reached over SSH, and sign in with the<br>daemon's `controller.deviceAuthorization`. It defaults to `true` only<br>so that existing deployments keep working.|
 |`oidc.issuer`|string|Exact OpenID Connect issuer URL.|
 |`oidc.redirectUri`|string|Redirect URI registered for the native enrollment client.|
 |`tls`|string|TLS identities used by the device-facing fleet API.<br><br>A string selects a directory containing `controller.pem`,<br>`controller-key.pem`, `device-ca.pem`, and `device-ca-key.pem`.|

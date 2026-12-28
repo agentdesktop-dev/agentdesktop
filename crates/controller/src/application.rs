@@ -73,6 +73,7 @@ pub async fn run(
         oidc.issuer.clone(),
         oidc.client_id.clone(),
         oidc.redirect_uri.clone(),
+        oidc.device_authorization,
     )
     .await
     .context("initialize OIDC enrollment")?;
@@ -155,6 +156,7 @@ pub async fn run(
     .with_fleet_metrics(metrics.fleet.clone())
     .with_enrollment_tokens(enrollment_tokens)
     .with_usage_collection(usage_ingest.is_some());
+    let admin_state = admin_state.with_device_streams(service.device_streams());
 
     let certificate = std::fs::read(&tls.certificate)
         .with_context(|| format!("read TLS certificate from {}", tls.certificate.display()))?;
