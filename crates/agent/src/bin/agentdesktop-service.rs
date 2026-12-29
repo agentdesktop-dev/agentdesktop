@@ -66,10 +66,6 @@ mod windows {
             ))
             .context("report Windows service startup")?;
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .context("create Windows service runtime")?;
         status_handle
             .set_service_status(service_status(
                 ServiceState::Running,
@@ -99,11 +95,14 @@ mod windows {
                 .context("report Windows service stopping")?;
             Ok(())
         };
-        let daemon_result = runtime.block_on(daemon::run_until_shutdown(
+        // Waits a bounded time for blocking work at the end, so the service
+        // reports Stopped even when a discovery scan is stuck.
+        let daemon_result = agentdesktop_agent::block_on(daemon::run_until_shutdown(
             args.daemon,
             args.socket,
             shutdown,
-        ));
+        ))
+        .and_then(|result| result);
         let exit_code = if daemon_result.is_ok() {
             ServiceExitCode::Win32(0)
         } else {

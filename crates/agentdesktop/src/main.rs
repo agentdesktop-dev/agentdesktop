@@ -772,21 +772,18 @@ fn run_desktop() -> anyhow::Result<()> {
 }
 
 fn run_command(command: Command, socket: Option<PathBuf>) -> anyhow::Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async move {
-            match command {
-                Command::Daemon(args) => {
-                    let socket = socket.unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
-                    daemon::run(*args, socket).await
-                }
-                Command::Client(command) => {
-                    let socket = socket.unwrap_or_else(client_socket_path);
-                    cli::run(command, socket).await
-                }
+    agentdesktop_agent::block_on(async move {
+        match command {
+            Command::Daemon(args) => {
+                let socket = socket.unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
+                daemon::run(*args, socket).await
             }
-        })
+            Command::Client(command) => {
+                let socket = socket.unwrap_or_else(client_socket_path);
+                cli::run(command, socket).await
+            }
+        }
+    })?
 }
 
 #[cfg(windows)]

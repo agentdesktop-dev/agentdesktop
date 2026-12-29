@@ -27,17 +27,18 @@ enum Command {
     Client(ClientCommand),
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    match args.command {
-        Command::Daemon(daemon) => {
-            let socket = args.socket.unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
-            daemon::run(*daemon, socket).await
+    agentdesktop_agent::block_on(async move {
+        match args.command {
+            Command::Daemon(daemon) => {
+                let socket = args.socket.unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
+                daemon::run(*daemon, socket).await
+            }
+            Command::Client(command) => {
+                let socket = args.socket.unwrap_or_else(client_socket_path);
+                cli::run(command, socket).await
+            }
         }
-        Command::Client(command) => {
-            let socket = args.socket.unwrap_or_else(client_socket_path);
-            cli::run(command, socket).await
-        }
-    }
+    })?
 }
