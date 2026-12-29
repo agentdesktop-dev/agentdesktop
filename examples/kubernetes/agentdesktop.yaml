@@ -1,4 +1,10 @@
 # yaml-language-server: $schema=../../schema/daemon-config.json
+daemon:
+  controllerLimits:
+    # The example gateway has no TLS. Listing its http:// origin lets the
+    # controller point the gateway at it; use HTTPS in production.
+    allowedGatewayOrigins:
+    - http://agentgateway-proxy.agentgateway-system.svc.cluster.local
 controller:
   address: https://agentdesktop.agentdesktop.svc.cluster.local
   caCertificatePath: /tmp/agentdesktop-kubernetes-device-ca.pem

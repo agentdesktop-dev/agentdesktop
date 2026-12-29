@@ -12,6 +12,8 @@ gatewayJwt:
 daemonConfig:
   llmGateway:
     url: http://agentgateway-proxy.agentgateway-system.svc.cluster.local
+    # Plain HTTP is accepted only because the device's local configuration
+    # (agentdesktop.yaml) lists this origin in allowedGatewayOrigins.
     authentication:
       type: controllerJwt
       audience: agentgateway
