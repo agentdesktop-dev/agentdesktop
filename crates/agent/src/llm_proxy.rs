@@ -1,10 +1,12 @@
 mod cache;
 mod routes;
 
-pub(crate) use routes::{CAPI_ROUTE, CODEX_ROUTE, PAIRING_HEADER};
+pub(crate) use routes::{
+    CAPI_ROUTE, CODEX_ROUTE, PAIRING_HEADER, constant_time_eq, host_is_loopback,
+};
 use routes::{
-    RouteCredential, Upstream, bearer_or_header, constant_time_eq, host_is_loopback, match_route,
-    path_escapes_base, resembles_route, split_path_pairing, upstream_base,
+    RouteCredential, Upstream, bearer_or_header, match_route, path_escapes_base, resembles_route,
+    split_path_pairing, upstream_base,
 };
 
 pub(crate) use cache::CredentialCache;
@@ -25,9 +27,9 @@ use hyper::{
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 
 use agentdesktop_core::config::GitHubTokenSource;
 
@@ -54,6 +56,17 @@ const RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(600);
 /// front of it. Applies to controller-issued credentials only: an OIDC
 /// credential may need a browser login.
 const CREDENTIAL_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a client has to send a request's headers, on a new connection or
+/// between requests on a kept-alive one. Without it, a local process could hold
+/// connections open forever by trickling header bytes (slowloris).
+const HEADER_READ_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(30)
+};
+/// Most client connections served at once; further connections are closed
+/// as soon as they are accepted. Far above what local tools open.
+const MAX_CONNECTIONS: usize = if cfg!(test) { 16 } else { 512 };
 /// File under the daemon state directory that holds the pairing value.
 const PAIRING_FILE: &str = "llm-proxy-pairing";
 
@@ -237,6 +250,7 @@ pub(crate) async fn serve_with_cache(
     let config = Arc::new(config);
     // Dropping the server cancels active connections and their upstream streams.
     let mut connections = JoinSet::new();
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -251,11 +265,17 @@ pub(crate) async fn serve_with_cache(
                         continue;
                     }
                 };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    tracing::warn!(limit = MAX_CONNECTIONS, "LLM proxy connection limit reached; closing new connection");
+                    drop(stream);
+                    continue;
+                };
                 let client = client.clone();
                 let state = state.clone();
                 let config = config.clone();
                 let cache = cache.clone();
                 connections.spawn(async move {
+                    let _permit = permit;
                     let pending: PendingTunnel = Arc::default();
                     let slot = pending.clone();
                     let service = service_fn(move |request| {
@@ -276,6 +296,8 @@ pub(crate) async fn serve_with_cache(
                         }
                     });
                     if let Err(error) = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
                         .await

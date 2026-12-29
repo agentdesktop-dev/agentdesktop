@@ -216,6 +216,16 @@ jobs:
         shell: bash
         run: cargo build --locked --release --package agentdesktop --target "${{ matrix.target }}"
 
+      - name: Verify release build excludes dev-mode
+        shell: bash
+        run: |
+          version="$("target/${{ matrix.target }}/release/agentdesktop" --version)"
+          echo "${version}"
+          if [[ "${version}" == *dev-mode* ]]; then
+            echo "::error::release binary was built with the dev-mode feature"
+            exit 1
+          fi
+
       - name: Stage binary and checksum
         shell: bash
         env:
@@ -276,6 +286,16 @@ jobs:
       - name: Verify static linking
         shell: bash
         run: .github/scripts/verify-static-binary.sh "target/${{ matrix.target }}/release/agentdesktop-headless"
+
+      - name: Verify release build excludes dev-mode
+        shell: bash
+        run: |
+          version="$("target/${{ matrix.target }}/release/agentdesktop-headless" --version)"
+          echo "${version}"
+          if [[ "${version}" == *dev-mode* ]]; then
+            echo "::error::release binary was built with the dev-mode feature"
+            exit 1
+          fi
 
       - name: Stage binary and checksum
         shell: bash

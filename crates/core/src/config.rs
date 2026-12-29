@@ -666,7 +666,7 @@ pub fn validate_device_labels<'a>(
 }
 
 /// Startup configuration for the Agentdesktop fleet controller.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControllerConfig {
@@ -716,6 +716,29 @@ pub struct ControllerConfig {
     /// This escape hatch is only appropriate for isolated local development.
     #[serde(default)]
     pub allow_insecure_dev: bool,
+}
+
+/// Redacts the database URL, which can hold a PostgreSQL password, so a `{:?}`
+/// in a log or error cannot leak it.
+impl std::fmt::Debug for ControllerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ControllerConfig")
+            .field("fleet_listener", &self.fleet_listener)
+            .field("admin_listener", &self.admin_listener)
+            .field("gateway_listener", &self.gateway_listener)
+            .field("metrics_listener", &self.metrics_listener)
+            .field("database_url", &"<redacted>")
+            .field("oidc", &self.oidc)
+            .field("enrollment_tokens", &self.enrollment_tokens)
+            .field("daemon_config", &self.daemon_config)
+            .field("gateway_jwt", &self.gateway_jwt)
+            .field("usage", &self.usage)
+            .field("audit", &self.audit)
+            .field("tls", &self.tls)
+            .field("allow_insecure_dev", &self.allow_insecure_dev)
+            .finish()
+    }
 }
 
 /// Authentication and exposure policy for the management API and UI.
@@ -977,6 +1000,21 @@ pub struct ControllerOidcConfig {
     /// Redirect URI registered for the native enrollment client.
     #[serde(default = "default_oidc_redirect_uri")]
     pub redirect_uri: String,
+    /// Whether devices may sign in with the OAuth device authorization grant
+    /// (RFC 8628), when the identity provider offers it.
+    ///
+    /// That grant cannot carry the `nonce` that binds a browser sign-in to the
+    /// device key, so while it is allowed the controller also accepts ID tokens
+    /// without a nonce, such as one obtained with a refresh token. Set to
+    /// `false` to require every enrollment and sign-in to be bound to the
+    /// device key; devices then sign in with the browser flow only.
+    ///
+    /// Recommended: `false`. Leave it `true` only if some devices cannot open
+    /// a browser, such as servers reached over SSH, and sign in with the
+    /// daemon's `controller.deviceAuthorization`. It defaults to `true` only
+    /// so that existing deployments keep working.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub device_authorization: bool,
 }
 
 /// Enrollment tokens are JWTs with `iss`, `aud`, `jti` and `iat` claims; `exp`
@@ -2684,6 +2722,17 @@ mod tests {
     }
 
     #[test]
+    fn controller_config_debug_output_redacts_the_database_url() {
+        let mut document = admin_document();
+        document["databaseUrl"] =
+            serde_json::json!("postgres://agentdesktop:db-secret@db.example/agentdesktop");
+        let config = parse_controller(&document.to_string()).expect("controller config");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("db-secret"), "{debug}");
+        assert!(debug.contains("enrollment.example"), "{debug}");
+    }
+
+    #[test]
     fn daemon_config_file_mode_keeps_the_legacy_revision_default() {
         let mut document = admin_document();
         document["daemonConfig"] = serde_json::json!({"path": "daemon.yaml"});
@@ -3472,6 +3521,14 @@ oidc:
             controller.tls.files().certificate,
             std::path::PathBuf::from("/etc/agentdesktop/tls/controller.pem")
         );
+    }
+
+    #[test]
+    fn controller_oidc_device_authorization_defaults_to_allowed() {
+        let base = "tls: /etc/agentdesktop/tls\noidc:\n  issuer: https://idp.example.com\n  clientId: agentdesktop\n";
+        assert!(parse_controller(base).unwrap().oidc.device_authorization);
+        let disabled = parse_controller(&format!("{base}  deviceAuthorization: false\n")).unwrap();
+        assert!(!disabled.oidc.device_authorization);
     }
 
     #[test]

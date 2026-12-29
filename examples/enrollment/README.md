@@ -181,3 +181,6 @@ sandbox cannot start in an unprivileged container.
 `Dockerfile` builds both device images. For faster rebuilds while changing
 the daemon or app, build with
 `docker compose -f examples/enrollment/compose.yaml build --build-arg BUILD_PROFILE=debug`.
+Both device binaries are built with the development-only `dev-mode` cargo
+feature: the lab's Dex serves plain http at `http://dex:5556`, and release
+builds only open https and loopback http sign-in pages in the browser.

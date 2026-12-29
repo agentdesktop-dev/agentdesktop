@@ -69,6 +69,25 @@ jobs:
           )
           & .github/scripts/verify-windows-version.ps1 -Path $binaries -Version $env:AGENTDESKTOP_VERSION
 
+      - name: Verify release build excludes dev-mode
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          foreach ($binary in @(
+            "target/$env:TARGET/release/agentdesktop.exe"
+            "target/$env:TARGET/release/agentdesktop-service.exe"
+          )) {
+            $version = (& $binary --version) -join "`n"
+            if ($LASTEXITCODE -ne 0) {
+              throw "$binary --version exited with $LASTEXITCODE"
+            }
+            Write-Output $version
+            if ($version -match "dev-mode") {
+              throw "$binary was built with the dev-mode feature"
+            }
+          }
+
       - name: Stage unsigned Windows binaries
         shell: pwsh
         env:

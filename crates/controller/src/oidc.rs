@@ -151,6 +151,7 @@ impl OidcProvider {
         issuer: String,
         client_id: String,
         redirect_uri: String,
+        allow_device_authorization: bool,
     ) -> anyhow::Result<Self> {
         let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
         let http = idp_client(IDP_REQUEST_TIMEOUT)?;
@@ -179,7 +180,11 @@ impl OidcProvider {
                 authorization_endpoint: document.authorization_endpoint,
                 token_endpoint: document.token_endpoint,
                 userinfo_endpoint: document.userinfo_endpoint,
-                device_authorization_endpoint: document.device_authorization_endpoint,
+                // Without the device authorization grant, devices are not told
+                // about it, and a token without a nonce never enrolls.
+                device_authorization_endpoint: document
+                    .device_authorization_endpoint
+                    .filter(|_| allow_device_authorization),
                 jwks: JwksCache::new(http.clone(), document.jwks_uri, jwks, JWKS_REFRESH_COOLDOWN),
                 http,
             }),
@@ -270,7 +275,8 @@ impl OidcProvider {
         // A browser sign-in carries the nonce the agent derived from the device
         // key, so only a sign-in made for this key is accepted for it. The device
         // authorization grant has no nonce; tokens without one are accepted only
-        // when the IdP offers that grant, as they were before.
+        // while that grant is offered: the IdP advertises it and
+        // `oidc.deviceAuthorization` is not turned off.
         match claims.nonce.as_deref() {
             Some(nonce) if nonce == device_key_nonce => {}
             Some(_) => {
@@ -730,6 +736,56 @@ pub(crate) mod tests {
                 .device_authorization_endpoint
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn turning_off_device_authorization_hides_it_and_requires_a_nonce() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let document = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "userinfo_endpoint": format!("{issuer}/userinfo"),
+            "jwks_uri": format!("{issuer}/keys"),
+            "device_authorization_endpoint": format!("{issuer}/device"),
+        });
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(move || async move { axum::Json(document) }),
+            )
+            .route(
+                "/keys",
+                axum::routing::get(|| async { axum::Json(jwks(&["key"])) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let discover = |allow| {
+            OidcProvider::discover(
+                issuer.clone(),
+                "client".to_owned(),
+                "http://127.0.0.1/callback".to_owned(),
+                allow,
+            )
+        };
+
+        let allowed = discover(true).await.unwrap();
+        assert_eq!(
+            allowed.login_configuration().device_authorization_endpoint,
+            format!("{issuer}/device")
+        );
+        let disallowed = discover(false).await.unwrap();
+        assert!(
+            disallowed
+                .login_configuration()
+                .device_authorization_endpoint
+                .is_empty(),
+            "devices must not be offered a grant the controller refuses"
+        );
+        assert!(disallowed.inner.device_authorization_endpoint.is_none());
+        server.abort();
+        // Without the endpoint, a token without a nonce does not enroll: see
+        // `enrollment_requires_a_sign_in_bound_to_the_device_key`.
     }
 
     #[tokio::test]

@@ -19,6 +19,11 @@ path = "tests/integration.rs"
 name = "agentdesktop-service"
 path = "src/bin/agentdesktop-service.rs"
 
+[features]
+# Development builds for the local examples: also opens plain-http sign-in
+# pages on hosts other than loopback. Release builds never enable it.
+dev-mode = []
+
 [dependencies]
 async-trait = "0.1"
 agentdesktop-client.workspace = true

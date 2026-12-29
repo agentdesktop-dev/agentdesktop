@@ -51,12 +51,24 @@ const DETACH_USER_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// is used once and a refresh never stores a session that just ended.
 static REFRESH: Mutex<()> = Mutex::const_new(());
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OAuthCredentials {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at_unix_seconds: u64,
+}
+
+/// Redacts the tokens, so a `{:?}` in a log or error cannot leak them.
+impl std::fmt::Debug for OAuthCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthCredentials")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
+            .finish()
+    }
 }
 
 /// A signed-in user's OIDC session.
@@ -589,6 +601,27 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn debug_output_redacts_session_tokens() {
+        let session = super::Session {
+            id: "session-1".to_owned(),
+            oauth: super::OAuthCredentials {
+                access_token: "access-secret".to_owned(),
+                refresh_token: "refresh-secret".to_owned(),
+                expires_at_unix_seconds: 123,
+            },
+            token_endpoint: "https://issuer.example/token".to_owned(),
+            client_id: "agentdesktop".to_owned(),
+        };
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("access-secret"), "{debug}");
+        assert!(!debug.contains("refresh-secret"), "{debug}");
+        assert!(
+            debug.contains("session-1") && debug.contains("123"),
+            "{debug}"
+        );
+    }
 
     use agentdesktop_proto::fleet::{
         fleet_agent_server::{FleetAgent, FleetAgentServer},

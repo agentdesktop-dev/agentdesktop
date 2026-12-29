@@ -108,6 +108,12 @@ pub struct FleetLimits {
     /// Each open checks the access token with the identity provider.
     pub stream_open_burst: u32,
     pub stream_open_refill: Duration,
+    /// How often a device may renew its certificate: up to `renewal_burst` in
+    /// a burst, refilled at one per `renewal_refill`. A device renews its
+    /// 30-day certificate about once a month, and each renewal writes two
+    /// rows to the append-only audit log.
+    pub renewal_burst: u32,
+    pub renewal_refill: Duration,
 }
 
 /// Default limits. The controller configuration replaces `configured` (see
@@ -127,6 +133,8 @@ const FLEET_LIMITS: FleetLimits = FleetLimits {
     enrollment_completion_wait: Duration::from_secs(10),
     stream_open_burst: 20,
     stream_open_refill: Duration::from_secs(60),
+    renewal_burst: 5,
+    renewal_refill: Duration::from_secs(60 * 60),
 };
 
 impl FleetLimits {
@@ -686,7 +694,8 @@ impl EnrollmentLimiter {
 /// new stream tells the device's previous one to close, so a device that
 /// reconnects (after sleep, for example) is never blocked by a stream the
 /// controller has not yet noticed is dead. The device's message budget and its
-/// budget for opening streams live here too, so reconnecting does not reset them.
+/// budget for opening streams live here too, so reconnecting does not reset
+/// them, and so does its budget for certificate renewals.
 #[derive(Clone)]
 pub(crate) struct DeviceStreams {
     devices: Arc<Mutex<HashMap<String, DeviceState>>>,
@@ -697,11 +706,12 @@ pub(crate) struct DeviceStreams {
 
 struct DeviceState {
     /// The open stream's generation and the signal that replaces it.
-    current: Option<(u64, oneshot::Sender<()>)>,
+    current: Option<(u64, oneshot::Sender<StreamEnd>)>,
     /// Shared with the device's open stream, which spends it per message
     /// without taking the registry lock.
     messages: Arc<Mutex<Bucket>>,
     opens: Bucket,
+    renewals: Bucket,
 }
 
 impl DeviceState {
@@ -715,6 +725,7 @@ impl DeviceState {
                 now,
             ))),
             opens: Bucket::full(limits.stream_open_burst, limits.stream_open_refill, now),
+            renewals: Bucket::full(limits.renewal_burst, limits.renewal_refill, now),
         }
     }
 }
@@ -778,6 +789,60 @@ impl DeviceStreams {
     }
 }
 
+impl DeviceStreams {
+    /// Admits one `RenewDeviceCertificate` from `device_id`, or rejects it with
+    /// `RESOURCE_EXHAUSTED` when the device renews too often. Call this before
+    /// checking the access token, which calls the identity provider.
+    pub(crate) fn admit_renewal(&self, device_id: &str) -> Result<(), Status> {
+        if self.with_device(device_id, |device| device.renewals.take(Instant::now())) {
+            return Ok(());
+        }
+        self.metrics.hit(Limit::RenewalRate, Outcome::Rejected);
+        if let Some(refused) = RENEWALS.event(Instant::now()) {
+            tracing::warn!(
+                latest_device_id = device_id,
+                refused_since_last_warning = refused,
+                "refused certificate renewals from devices that renew too often"
+            );
+        }
+        Err(Status::resource_exhausted(
+            "this device renewed its certificate too often; retry later",
+        ))
+    }
+}
+
+impl DeviceStreams {
+    /// Tells the open stream of `device_id`, if any, to close because the
+    /// device was removed. The device keeps its budgets.
+    pub(crate) fn remove(&self, device_id: &str) {
+        let current = self
+            .devices
+            .lock()
+            .expect("device stream registry lock poisoned")
+            .get_mut(device_id)
+            .and_then(|device| device.current.take());
+        if let Some((_, current)) = current {
+            let _ = current.send(StreamEnd::Removed);
+        }
+    }
+}
+
+/// Why a device's open stream was told to end.
+#[derive(Clone, Copy, Debug)]
+enum StreamEnd {
+    Superseded,
+    Removed,
+}
+
+impl StreamEnd {
+    fn event<T>(self) -> StreamEvent<T> {
+        match self {
+            Self::Superseded => StreamEvent::Superseded,
+            Self::Removed => StreamEvent::Removed,
+        }
+    }
+}
+
 /// Permission to open one `Connect` stream for a device, from
 /// `DeviceStreams::admit_open`.
 pub(crate) struct StreamPermit {
@@ -799,11 +864,11 @@ impl StreamPermit {
             )
         });
         if let Some((_, previous)) = previous {
-            let _ = previous.send(());
+            let _ = previous.send(StreamEnd::Superseded);
         }
         DeviceStream {
             inbound: request.into_inner(),
-            superseded: Some(superseded),
+            ending: Ok(superseded),
             registration: Registration {
                 streams: self.streams,
                 device_id: self.device_id,
@@ -822,8 +887,9 @@ impl StreamPermit {
 /// Dropping it gives up both.
 pub(crate) struct DeviceStream<S = tonic::Streaming<AgentMessage>> {
     inbound: S,
-    /// Resolves when the device opens a newer stream; `None` once it has.
-    superseded: Option<oneshot::Receiver<()>>,
+    /// Resolves when the stream must end: the device opened a newer stream,
+    /// or was removed. Once it has, why.
+    ending: Result<oneshot::Receiver<StreamEnd>, StreamEnd>,
     registration: Registration,
     _busy: Option<ReleaseOnDrop>,
 }
@@ -835,6 +901,8 @@ pub(crate) enum StreamEvent<T> {
     Message(T),
     /// The device opened a newer stream, so this one should close.
     Superseded,
+    /// The device was removed from the controller, so this stream should close.
+    Removed,
     /// The device closed its request stream.
     Ended,
     /// The device's request stream failed.
@@ -843,7 +911,7 @@ pub(crate) enum StreamEvent<T> {
 
 impl<S> DeviceStream<S> {
     /// Waits for the device's next message, or for a newer stream from the
-    /// device to replace this one. A device that has spent its message budget
+    /// device to replace this one, or for the device to be removed. A device that has spent its message budget
     /// is not read from until the budget refills; HTTP/2 flow control then
     /// makes it wait to send, so a busy device is slowed down rather than
     /// disconnected. A message the device had already sent when the budget
@@ -859,12 +927,13 @@ impl<S> DeviceStream<S> {
     {
         let Self {
             inbound,
-            superseded,
+            ending,
             registration,
             ..
         } = self;
-        let Some(replaced) = superseded else {
-            return StreamEvent::Superseded;
+        let receiver = match ending {
+            Ok(receiver) => receiver,
+            Err(ended) => return ended.event(),
         };
         // Also says whether the message was held back: already sent when the
         // budget refilled.
@@ -884,9 +953,11 @@ impl<S> DeviceStream<S> {
             }
         };
         tokio::select! {
-            _ = replaced => {
-                *superseded = None;
-                StreamEvent::Superseded
+            end = receiver => {
+                // A signal dropped unsent ends the stream as replaced.
+                let end = end.unwrap_or(StreamEnd::Superseded);
+                *ending = Err(end);
+                end.event()
             }
             (held, message) = read => match message {
                 Some(Ok(message)) => {
@@ -1021,6 +1092,7 @@ impl ThrottledWarning {
 static ENROLLMENT_RATE: ThrottledWarning = ThrottledWarning::new();
 static ENROLLMENT_IN_FLIGHT: ThrottledWarning = ThrottledWarning::new();
 static STREAM_OPENS: ThrottledWarning = ThrottledWarning::new();
+static RENEWALS: ThrottledWarning = ThrottledWarning::new();
 static DEVICE_MESSAGES: ThrottledWarning = ThrottledWarning::new();
 
 #[cfg(test)]
