@@ -873,6 +873,7 @@ Every series a listener can record is served from startup, at 0.
 | `stream_open_rate` | fleet | `rejected` | A `Connect` stream refused because its device opens them too often |
 | `renewal_rate` | fleet | `rejected` | A `RenewDeviceCertificate` refused because its device renews too often (5 in a burst, then one an hour) |
 | `device_message_rate` | fleet | `throttled` | A device message held back by `deviceMessageBurst` and `deviceMessageRefill`: the device had sent it before its budget refilled |
+| `device_telemetry_rate` | fleet | `dropped` | A telemetry event dropped because its device is over `telemetry.deviceRateLimit` |
 | `max_message_bytes` | fleet | `rejected` | A device message over `maxMessageBytes` |
 | `unauthenticated_message_bytes` | fleet | `rejected` | A request over 64 KiB from a caller without a device certificate, such as enrollment |
 | `request_timeout` | fleet | `timed_out` | A request whose handler took over 30 s to respond |
