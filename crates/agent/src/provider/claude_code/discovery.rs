@@ -282,7 +282,10 @@ mod tests {
         );
 
         assert_eq!(servers[0].transport, "http");
-        assert_eq!(servers[0].url.as_deref(), Some("https://example.test/mcp"));
+        assert_eq!(
+            servers[0].url.as_deref(),
+            Some("https://example.test/mcp?token=")
+        );
     }
 
     #[test]

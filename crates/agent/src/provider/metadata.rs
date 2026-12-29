@@ -386,23 +386,39 @@ fn skill_front_matter(contents: &str) -> Option<BTreeMap<String, serde_json::Val
     agentdesktop_core::serdes::yamlviajson::from_str(yaml).ok()
 }
 
-/// An MCP server URL as reported in the inventory: its scheme, host, port and
-/// path, without the user information, query or fragment that commonly carry
-/// credentials (`https://user:token@host/mcp?api_key=...`).
+/// An MCP server URL as reported in the inventory: its scheme, host, port,
+/// path and the names of its query parameters, without the user information,
+/// query values or fragment that commonly carry credentials
+/// (`https://user:token@host/mcp?tenant=acme&api_key=...` is reported as
+/// `https://host/mcp?tenant=&api_key=`). Keeping the names shows admins how a
+/// URL is built and tells apart servers that differ only by their query,
+/// without any value leaving the device.
 ///
 /// This works on the text rather than a parsed URL so that unparsable values,
 /// such as ones with `${input:...}` placeholders, are still stripped and
 /// reported URLs are not otherwise rewritten.
 pub(super) fn mcp_endpoint(url: &str) -> String {
-    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let url = url.split('#').next().unwrap_or_default();
+    let (url, query) = url.split_once('?').unwrap_or((url, ""));
+    let names: Vec<_> = query
+        .split('&')
+        .map(|pair| pair.split('=').next().unwrap_or_default())
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("{name}="))
+        .collect();
+    let query = if names.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", names.join("&"))
+    };
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
+        return format!("{url}{query}");
     };
     let (authority, path) = rest.split_at(rest.find(['/', '\\']).unwrap_or(rest.len()));
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}{path}")
+    format!("{scheme}://{host}{path}{query}")
 }
 
 #[cfg(test)]
@@ -471,18 +487,27 @@ mod tests {
             ("http://localhost:3000", "http://localhost:3000"),
             (
                 "https://user:secret@example.test:8443/mcp?token=secret#key=secret",
-                "https://example.test:8443/mcp",
+                "https://example.test:8443/mcp?token=",
             ),
             ("https://secret@example.test", "https://example.test"),
             (
-                "https://example.test/sse?api_key=secret",
-                "https://example.test/sse",
+                "https://example.test/sse?tenant=acme&api_key=secret",
+                "https://example.test/sse?tenant=&api_key=",
+            ),
+            (
+                "https://example.test/mcp?verbose&&key=a=b&=secret",
+                "https://example.test/mcp?verbose=&key=",
+            ),
+            ("https://example.test/mcp?", "https://example.test/mcp"),
+            (
+                "https://example.test/mcp#secret",
+                "https://example.test/mcp",
             ),
             (
                 "https://${input:host}/mcp?key=${input:key}",
-                "https://${input:host}/mcp",
+                "https://${input:host}/mcp?key=",
             ),
-            ("not a url?token=secret", "not a url"),
+            ("not a url?token=secret", "not a url?token="),
         ] {
             assert_eq!(mcp_endpoint(url), expected, "{url}");
         }

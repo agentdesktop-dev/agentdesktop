@@ -442,7 +442,7 @@ mod tests {
         let user_server = servers.iter().find(|server| server.name == "user-server");
         assert_eq!(
             user_server.and_then(|server| server.url.as_deref()),
-            Some("https://mcp.example.com/mcp")
+            Some("https://mcp.example.com/mcp?api_key=")
         );
 
         assert_eq!(
