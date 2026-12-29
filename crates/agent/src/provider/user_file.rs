@@ -26,7 +26,35 @@ const MAX_JSON5_DEPTH: usize = 128;
 
 /// Opens `path` for reading only if it is a regular file (following
 /// symlinks). On Unix the open does not block on a FIFO.
+///
+/// On Windows a path, or a link it follows, can name a named pipe
+/// (`\\.\pipe\...`), which `metadata().is_file()` does not rule out: it only
+/// looks at the directory and reparse-point attributes. Opening a pipe
+/// connects to whoever serves it, so the open allows the server only
+/// anonymous access to this process's identity (the default would let it
+/// impersonate the daemon, SYSTEM included), and anything but a disk file is
+/// refused before it is read: a read would wait for the server to write.
 pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    let file = open_options().open(path)?;
+    #[cfg(windows)]
+    if !is_disk_file(&file) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// How [`open_regular`] opens a path: for reading, without blocking on a
+/// FIFO, and without letting a pipe server act as this process.
+fn open_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -35,14 +63,28 @@ pub(super) fn open_regular(path: &Path) -> io::Result<File> {
         // A FIFO without a writer would otherwise block the open itself.
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("not a regular file: {}", path.display()),
-        ));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // SECURITY_ANONYMOUS; setting any quality-of-service flags also sets
+        // SECURITY_SQOS_PRESENT, without which a pipe server may impersonate
+        // the client.
+        const SECURITY_ANONYMOUS: u32 = 0;
+        options.security_qos_flags(SECURITY_ANONYMOUS);
     }
-    Ok(file)
+    options
+}
+
+/// Whether `file` is a file on disk, not a pipe, console or other character
+/// device.
+#[cfg(windows)]
+fn is_disk_file(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+
+    // SAFETY: the handle is open for the duration of the call.
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
 }
 
 /// Reads a regular file of at most `max_bytes`.
@@ -192,6 +234,96 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
 
         assert!(read_config(&path).is_err());
+    }
+
+    #[cfg(windows)]
+    fn test_pipe_name() -> std::path::PathBuf {
+        std::path::PathBuf::from(format!(
+            r"\\.\pipe\agentdesktop-test-{:016x}",
+            rand::random::<u64>()
+        ))
+    }
+
+    /// A named pipe is refused rather than read: a read would wait for its
+    /// server to write.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rejects_a_named_pipe_without_blocking() {
+        use std::time::Duration;
+
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let path = test_pipe_name();
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&path)
+            .unwrap();
+        let hold = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let read = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || read_config(&path)
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("reading a pipe must not wait for its server")
+            .unwrap()
+            .expect_err("a named pipe is not a regular file");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        hold.abort();
+    }
+
+    /// A pipe server that a path leads the daemon to cannot impersonate it:
+    /// the daemon may be SYSTEM.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_pipe_server_cannot_impersonate_the_reader() {
+        use std::os::windows::io::AsRawHandle;
+
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            Security::{RevertToSelf, TOKEN_QUERY},
+            System::{
+                Pipes::ImpersonateNamedPipeClient,
+                Threading::{GetCurrentThread, OpenThreadToken},
+            },
+        };
+
+        let path = test_pipe_name();
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&path)
+            .unwrap();
+        // Opened the way discovery opens files, and kept open while the
+        // server looks.
+        let client = super::open_options().open(&path).unwrap();
+        server.connect().await.unwrap();
+
+        let usable_token = tokio::task::spawn_blocking(move || {
+            // SAFETY: server is a connected pipe handle for these calls; the
+            // thread reverts before it returns.
+            unsafe {
+                if ImpersonateNamedPipeClient(server.as_raw_handle()) == 0 {
+                    return false;
+                }
+                // An anonymous client's token cannot be opened at all.
+                let mut token = std::ptr::null_mut();
+                let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) != 0;
+                RevertToSelf();
+                if opened {
+                    CloseHandle(token);
+                }
+                opened
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        assert!(!usable_token, "the pipe server got a token for the reader");
     }
 
     #[test]
