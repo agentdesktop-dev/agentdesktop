@@ -1,4 +1,5 @@
 pub mod application;
+pub mod assignments;
 pub mod audit;
 pub mod daemon_config;
 pub mod database;

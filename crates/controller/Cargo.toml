@@ -12,6 +12,7 @@ agentdesktop-proto.workspace = true
 agentdesktop-usage.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"
+cel = { version = "0.16", default-features = false, features = ["regex"] }
 aws-lc-rs.workspace = true
 axum.workspace = true
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }

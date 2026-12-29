@@ -131,6 +131,24 @@ export const ShowsNoClaimsForATokenEnrolledBeforeTheyWereKept: Story = {
   },
 };
 
+export const ShowsTheAssignedConfiguration: Story = {
+  args: { device: deviceDetail },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("Assigned configuration")).toBeVisible();
+    await expect(canvas.getByText("engineering-next")).toBeVisible();
+  },
+};
+
+export const ShowsNoAssignedConfigurationBeforeOneIsSent: Story = {
+  args: { device: { ...deviceDetail, daemon_config_name: null } },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("Assigned configuration")).toBeVisible();
+    await expect(
+      canvas.queryByText("engineering-next"),
+    ).not.toBeInTheDocument();
+  },
+};
+
 export const ShowsNoTokenClaimsForAUserEnrolledDevice: Story = {
   args: { device: deviceDetail },
   play: async ({ canvas }) => {

@@ -134,6 +134,7 @@ export function DeviceView({
           </div>
           <DefinitionList
             entries={[
+              ["Assigned configuration", device.daemon_config_name ?? "—"],
               ["Last update", formatTime(device.config_updated_at)],
               [
                 "Desired revision",

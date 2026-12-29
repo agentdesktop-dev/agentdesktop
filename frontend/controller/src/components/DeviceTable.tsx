@@ -89,10 +89,17 @@ export function DeviceTable({
                 <ToolAvatarGroup kinds={device.installed_tools} />
               </td>
               <td>
-                <ConfigBadge
-                  state={device.config_state}
-                  revision={device.config_revision}
-                />
+                <div className="cell-stack">
+                  <ConfigBadge
+                    state={device.config_state}
+                    revision={device.config_revision}
+                  />
+                  {device.daemon_config_name && (
+                    <span title="Configuration assigned to the device">
+                      {device.daemon_config_name}
+                    </span>
+                  )}
+                </div>
               </td>
               <td>
                 <ChevronRight size={16} className="row-arrow" />

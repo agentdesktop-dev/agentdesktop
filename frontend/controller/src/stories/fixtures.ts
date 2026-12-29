@@ -30,6 +30,7 @@ export const macDevice: Device = {
   enrolled_by_name: "developer@example.com",
   enrollment_token_issuer: null,
   labels: { department: "Engineering", ring: "pilot" },
+  daemon_config_name: "engineering-next",
   config_revision: 4,
   config_state: 1,
   config_error: null,
@@ -47,6 +48,7 @@ export const linuxDevice: Device = {
   // Enrolled with an identity that carries no readable name: the row must still render.
   enrolled_by_name: null,
   labels: {},
+  daemon_config_name: null,
   last_seen_at: null,
   config_revision: null,
   config_state: null,
