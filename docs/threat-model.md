@@ -79,7 +79,7 @@ does not help, because the attacker speaks through the real controller.
 - Most program sections pass arbitrary keys through to the tool's managed
   settings: the flattened Claude Code and Claude Desktop settings, the
   flattened Cursor policy, and `managedConfig` for Codex, OpenCode, Grok
-  Build, and Pi. Agentdesktop does
+  Build, Pi, and oh-my-pi. Agentdesktop does
   not check these keys, except that its own generated values take precedence
   where they overlap.
 - The `sha256` field of `DaemonConfig` is computed by the controller. It
@@ -101,8 +101,9 @@ involved and no prompt shown to the user. Examples:
   plugins.
 - Codex `notify`.
 - OpenCode `formatter` and `lsp` commands.
-- Pi model `apiKey` values that start with `!`, which Pi runs as a shell
-  command. Agentdesktop itself uses this form for the credential helper.
+- Pi and oh-my-pi model `apiKey` values that start with `!`, which the tool
+  runs as a shell command. Agentdesktop itself uses this form for the
+  credential helper.
 - Environment variables, such as Claude Code `env` setting `NODE_OPTIONS` or
   `LD_PRELOAD`.
 

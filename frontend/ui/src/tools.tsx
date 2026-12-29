@@ -14,6 +14,7 @@ import copilotIcon from "./assets/copilot.svg";
 import cursorIcon from "./assets/cursor.svg";
 import grokIcon from "./assets/grok.svg";
 import ollamaIcon from "./assets/ollama.svg";
+import ompIcon from "./assets/omp.svg";
 import openCodeIcon from "./assets/opencode.svg";
 import piIcon from "./assets/pi.svg";
 
@@ -55,6 +56,7 @@ const toolIcons: Record<string, string> = {
   cursor: cursorIcon,
   opencode: openCodeIcon,
   pi: piIcon,
+  omp: ompIcon,
   vscode: copilotIcon,
   "vscode-copilot": copilotIcon,
   copilot: copilotIcon,
@@ -72,6 +74,7 @@ export function friendlyTool(kind: string) {
     "grok-build": "Grok Build",
     opencode: "OpenCode",
     pi: "Pi",
+    omp: "oh-my-pi",
     vscode: "VS Code",
     "vscode-copilot": "VS Code",
     cursor: "Cursor",
