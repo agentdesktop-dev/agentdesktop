@@ -1,13 +1,12 @@
 use std::{
     collections::BTreeSet,
-    fs,
     path::{Path, PathBuf},
 };
 
 use agentdesktop_core::model::{Agent, McpServer};
 use serde::Deserialize;
 
-use crate::provider::metadata;
+use crate::provider::{metadata, user_file};
 
 use super::Grok;
 
@@ -93,7 +92,7 @@ fn version_from_json(path: &Path) -> Option<String> {
         version: String,
     }
 
-    let contents = fs::read(path).ok()?;
+    let contents = user_file::read(path, user_file::MAX_MANIFEST_BYTES).ok()?;
     let metadata: VersionFile = serde_json::from_slice(&contents).ok()?;
     (!metadata.version.is_empty()).then_some(metadata.version)
 }
@@ -136,7 +135,7 @@ fn skill_roots() -> Vec<PathBuf> {
 }
 
 fn mcp_servers_from_toml(path: &Path) -> Vec<McpServer> {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(contents) = user_file::read_config_string(path) else {
         return Vec::new();
     };
     let Ok(document) = toml::from_str::<toml::Value>(&contents) else {
@@ -167,7 +166,7 @@ fn mcp_servers_from_value(document: &toml::Value, source: &Path) -> Vec<McpServe
             let url = server
                 .get("url")
                 .and_then(toml::Value::as_str)
-                .map(str::to_owned);
+                .map(metadata::mcp_endpoint);
             let transport = server
                 .get("type")
                 .and_then(toml::Value::as_str)

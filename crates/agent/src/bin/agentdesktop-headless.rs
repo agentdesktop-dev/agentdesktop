@@ -27,17 +27,25 @@ enum Command {
     Client(ClientCommand),
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    match args.command {
-        Command::Daemon(daemon) => {
-            let socket = args.socket.unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
-            daemon::run(*daemon, socket).await
+    // Not #[tokio::main]: when its runtime is dropped at the end of main, Tokio
+    // waits, with no time limit, for every spawn_blocking thread to finish, and
+    // main cannot return until it does. A discovery scan that timed out but is
+    // still stuck in a read (a hung network share, say) keeps such a thread, so
+    // the process would never exit. block_on waits at most a few seconds for
+    // these leftover discovery tasks; once main returns, exiting the process
+    // ends the stuck threads.
+    agentdesktop_agent::block_on(async move {
+        match args.command {
+            Command::Daemon(daemon) => {
+                let socket = args.socket.unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
+                daemon::run(*daemon, socket).await
+            }
+            Command::Client(command) => {
+                let socket = args.socket.unwrap_or_else(client_socket_path);
+                cli::run(command, socket).await
+            }
         }
-        Command::Client(command) => {
-            let socket = args.socket.unwrap_or_else(client_socket_path);
-            cli::run(command, socket).await
-        }
-    }
+    })?
 }

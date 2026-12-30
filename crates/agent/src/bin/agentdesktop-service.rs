@@ -66,10 +66,6 @@ mod windows {
             ))
             .context("report Windows service startup")?;
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .context("create Windows service runtime")?;
         status_handle
             .set_service_status(service_status(
                 ServiceState::Running,
@@ -99,11 +95,19 @@ mod windows {
                 .context("report Windows service stopping")?;
             Ok(())
         };
-        let daemon_result = runtime.block_on(daemon::run_until_shutdown(
+        // Not a plain Tokio runtime: when one is dropped, Tokio waits, with no
+        // time limit, for every spawn_blocking thread to finish. A discovery
+        // scan that timed out but is still stuck in a read (a hung network
+        // share, say) keeps such a thread, so the service would never report
+        // Stopped. block_on waits at most a few seconds for these leftover
+        // discovery tasks; once the service exits, the stuck threads end with
+        // the process.
+        let daemon_result = agentdesktop_agent::block_on(daemon::run_until_shutdown(
             args.daemon,
             args.socket,
             shutdown,
-        ));
+        ))
+        .and_then(|result| result);
         let exit_code = if daemon_result.is_ok() {
             ServiceExitCode::Win32(0)
         } else {

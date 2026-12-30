@@ -9,7 +9,7 @@ use std::{
 use agentdesktop_core::model::{Agent, McpServer};
 use serde_json::Value;
 
-use crate::provider::metadata;
+use crate::provider::{metadata, user_file};
 
 /// Product name recorded in Visual Studio Code's packaged `package.json`.
 const PRODUCT_NAME: &str = "Code";
@@ -99,10 +99,10 @@ pub(super) fn user_profile_root(home: &Path) -> PathBuf {
 }
 
 pub(in crate::provider) fn mcp_servers_from_json(path: &Path) -> Vec<McpServer> {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(contents) = user_file::read_config_string(path) else {
         return Vec::new();
     };
-    let Ok(document) = json5::from_str::<Value>(&contents) else {
+    let Ok(document) = user_file::parse_json5::<Value>(&contents) else {
         return Vec::new();
     };
     mcp_servers_from_value(&document, path)
@@ -127,7 +127,10 @@ pub(in crate::provider) fn mcp_servers_from_value(
                 .get("command")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let url = server.get("url").and_then(Value::as_str).map(str::to_owned);
+            let url = server
+                .get("url")
+                .and_then(Value::as_str)
+                .map(metadata::mcp_endpoint);
             let transport = server
                 .get("type")
                 .and_then(Value::as_str)

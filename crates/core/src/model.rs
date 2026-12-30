@@ -9,9 +9,55 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Discovery {
+    /// Every program's agents, as in `programs`, in one list.
+    pub agents: Vec<Agent>,
+    /// Every program's model runtimes, as in `programs`, in one list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_runtimes: Vec<ModelRuntime>,
+    /// How the latest scan of each program the daemon scans went, and what
+    /// it found.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<ProgramScan>,
+}
+
+/// How the latest scan of one program went, and what it found.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramScan {
+    /// The program's id, for example `cursor`.
+    pub program: String,
+    pub state: ScanState,
+    /// For a stale program, when its scan last finished, in seconds since the
+    /// Unix epoch; 0 if it has not since the daemon started, and for a
+    /// program whose scan finished.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_scanned_unix_seconds: u64,
+    /// For a stale program, why its latest scan did not finish, for example
+    /// `timed out after 60s`; empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// What the scan found; for a stale program, what its last finished scan
+    /// found, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<Agent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_runtimes: Vec<ModelRuntime>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanState {
+    /// The scan finished and found the program or its models.
+    Found,
+    /// The scan finished and found nothing.
+    NotFound,
+    /// The scan failed, timed out, or was still running from an earlier
+    /// scan. The program's entries are from its last finished scan, if any.
+    Stale,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

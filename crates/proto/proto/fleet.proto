@@ -193,8 +193,42 @@ message Heartbeat {
 }
 
 message Inventory {
-  repeated Discovery discoveries = 1;
-  repeated ModelRuntime model_runtimes = 2;
+  // Deprecated: every program's entries from `programs`, in one list, kept
+  // for controllers that predate `programs`.
+  repeated Discovery discoveries = 1 [deprecated = true];
+  repeated ModelRuntime model_runtimes = 2 [deprecated = true];
+  // How the latest scan of every program the agent scans went, and what it
+  // found: one entry per program, each report covering them all.
+  repeated ProgramScan programs = 3;
+}
+
+enum ScanState {
+  SCAN_STATE_UNSPECIFIED = 0;
+  // The scan finished and found the program or its models.
+  SCAN_STATE_FOUND = 1;
+  // The scan finished and found nothing.
+  SCAN_STATE_NOT_FOUND = 2;
+  // The scan failed, timed out, or was still running from an earlier scan.
+  // The entries below, if any, are from the program's last finished scan;
+  // with none, the agent has no finished scan of it since it started.
+  SCAN_STATE_STALE = 3;
+}
+
+message ProgramScan {
+  // The program's id, e.g. "cursor".
+  string program = 1;
+  ScanState state = 2;
+  // For a STALE program, when its scan last finished; 0 if it has not since
+  // the agent started. 0 for a program whose scan finished: the report itself
+  // is that scan, and leaving the time out means an unchanged inventory is
+  // not sent again.
+  uint64 last_scanned_unix_seconds = 3;
+  // For a STALE program, why its latest scan did not finish, e.g.
+  // "timed out after 60s".
+  string reason = 4;
+  // What this program's scan found (last-known for STALE).
+  repeated Discovery discoveries = 5;
+  repeated ModelRuntime model_runtimes = 6;
 }
 
 message ModelRuntime {

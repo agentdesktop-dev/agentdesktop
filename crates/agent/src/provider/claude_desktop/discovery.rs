@@ -147,7 +147,7 @@ fn managed_settings(path: &Path) -> Option<Value> {
     #[cfg(target_os = "macos")]
     return plist::from_file(path).ok();
     #[cfg(not(target_os = "macos"))]
-    return serde_json::from_slice(&std::fs::read(path).ok()?).ok();
+    return serde_json::from_slice(&crate::provider::user_file::read_config(path).ok()?).ok();
 }
 
 #[cfg(test)]
