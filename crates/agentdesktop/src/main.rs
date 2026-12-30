@@ -772,6 +772,13 @@ fn run_desktop() -> anyhow::Result<()> {
 }
 
 fn run_command(command: Command, socket: Option<PathBuf>) -> anyhow::Result<()> {
+    // Not a plain Tokio runtime: when one is dropped, Tokio waits, with no
+    // time limit, for every spawn_blocking thread to finish, and main cannot
+    // return until it does. A discovery scan that timed out but is still stuck
+    // in a read (a hung network share, say) keeps such a thread, so the daemon
+    // would never exit. block_on waits at most a few seconds for these leftover
+    // discovery tasks; once main returns, exiting the process ends the stuck
+    // threads.
     agentdesktop_agent::block_on(async move {
         match command {
             Command::Daemon(args) => {

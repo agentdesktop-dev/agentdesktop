@@ -95,8 +95,13 @@ mod windows {
                 .context("report Windows service stopping")?;
             Ok(())
         };
-        // Waits a bounded time for blocking work at the end, so the service
-        // reports Stopped even when a discovery scan is stuck.
+        // Not a plain Tokio runtime: when one is dropped, Tokio waits, with no
+        // time limit, for every spawn_blocking thread to finish. A discovery
+        // scan that timed out but is still stuck in a read (a hung network
+        // share, say) keeps such a thread, so the service would never report
+        // Stopped. block_on waits at most a few seconds for these leftover
+        // discovery tasks; once the service exits, the stuck threads end with
+        // the process.
         let daemon_result = agentdesktop_agent::block_on(daemon::run_until_shutdown(
             args.daemon,
             args.socket,
