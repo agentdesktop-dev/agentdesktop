@@ -67,7 +67,7 @@ RUN --mount=type=cache,id=agentdesktop-lab-target-${TARGETARCH},target=/app/targ
     cargo build --locked ${flags} --features dev-mode --package agentdesktop --bin agentdesktop && \
     cp "target/${BUILD_PROFILE}/agentdesktop" /usr/local/bin/
 
-FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS headless
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS headless
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
@@ -76,7 +76,7 @@ COPY --from=headless-builder /usr/local/bin/agentdesktop-headless /usr/local/bin
 ENTRYPOINT ["/usr/local/bin/agentdesktop-headless"]
 CMD ["daemon", "--config", "/demo/agentdesktop.yaml"]
 
-FROM docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS desktop
+FROM docker.io/library/debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c AS desktop
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         ca-certificates \
