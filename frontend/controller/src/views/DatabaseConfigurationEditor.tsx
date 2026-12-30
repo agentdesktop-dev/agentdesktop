@@ -22,6 +22,7 @@ import type {
   DaemonConfigRevisionSummary,
   Device,
   SaveDaemonConfig,
+  SavedDaemonConfig,
 } from "../types";
 import { ConfigurationView } from "./ConfigurationView";
 
@@ -44,7 +45,7 @@ export interface DatabaseConfigurationEditorProps {
   previousRevisionLoading: boolean;
   onLoadMore: () => void;
   onSelectRevision: (revision: number | null) => void;
-  onSave: (request: SaveDaemonConfig) => Promise<ActiveDaemonConfig>;
+  onSave: (request: SaveDaemonConfig) => Promise<SavedDaemonConfig>;
   onLoadLatest: () => Promise<ActiveDaemonConfig>;
   onSaved: (revision: number | null) => void;
 }
@@ -270,7 +271,7 @@ export function DatabaseConfigurationEditor({
       // The controller stores what was submitted; edits made since stay.
       setBase(submittedDraft);
       setBaseRevision(saved.revision ?? baseRevision);
-      setActiveConfig(saved);
+      setActiveConfig((current) => ({ ...current, ...saved }));
       setMessage((current) => (current === submittedMessage ? "" : current));
       setReviewOpen(false);
       setConflict(null);

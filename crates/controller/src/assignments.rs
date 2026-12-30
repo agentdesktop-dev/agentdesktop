@@ -1,12 +1,13 @@
 //! Assigning named daemon configurations to devices with CEL selectors.
 //!
 //! The assignments file, or a stored revision in database mode, lists named
-//! configurations in order, each with a CEL expression over two variables, `device` and `user`. A device gets the
-//! configuration of the first assignment whose expression evaluates to
-//! `true`, and the default configuration (named [`DEFAULT_NAME`]) when none
-//! does. An expression that fails, for example because it reads a key the
-//! device does not have, does not match. Fields `device` and `user` do not
-//! have are rejected when the file is loaded; other failures are logged.
+//! configurations in order, each with a CEL expression over two variables,
+//! `device` and `user`. A device gets the configuration of the first
+//! assignment whose expression evaluates to `true`, and the default
+//! configuration (named [`DEFAULT_NAME`]) when none does. An expression that
+//! fails, for example because it reads a key the device does not have, does
+//! not match. Fields `device` and `user` do not have are rejected when the
+//! file is loaded; other failures are logged.
 
 use std::{
     collections::{BTreeMap, HashSet},

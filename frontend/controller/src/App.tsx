@@ -20,6 +20,7 @@ import type {
   DeviceDetail,
   Overview,
   SaveDaemonConfig,
+  SavedDaemonConfig,
   UsageRange,
   UsageReport,
 } from "./types";
@@ -447,7 +448,10 @@ function ConfigurationPage() {
     setDevicesRefreshKey((current) => current + 1);
   }
 
-  async function saveConfiguration({ config, ...input }: SaveDaemonConfig) {
+  async function saveConfiguration({
+    config,
+    ...input
+  }: SaveDaemonConfig): Promise<SavedDaemonConfig> {
     const path =
       config === undefined
         ? "/api/v1/daemon-config"
@@ -457,7 +461,9 @@ function ConfigurationPage() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(input),
     });
-    return (await response.json()) as ActiveDaemonConfig;
+    const saved = (await response.json()) as SavedDaemonConfig;
+    // A save by name returns that configuration, not the whole set.
+    return config === undefined ? saved : { revision: saved.revision };
   }
 
   async function loadLatestConfiguration() {

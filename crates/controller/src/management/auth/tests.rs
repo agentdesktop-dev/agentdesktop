@@ -912,10 +912,20 @@ async fn database_mode_saves_assignments_and_single_configurations() {
     let edit = json!({"base_revision": 2, "yaml": "programs: {}\n"});
     let (status, saved) = call(Method::PUT, "/configs/pilot", edit.clone()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(saved["revision"], 3);
-    assert_eq!(saved["yaml"], default);
-    assert_eq!(saved["assignments"][0]["match"], pilot["match"]);
-    assert_eq!(saved["assignments"][0]["yaml"], "programs: {}\n");
+    // Only that one is returned: the caller may not be allowed to read others.
+    assert_eq!(
+        saved,
+        json!({
+            "name": "pilot",
+            "match": pilot["match"],
+            "yaml": "programs: {}\n",
+            "revision": 3,
+            "changed": true,
+        })
+    );
+    let stored = database.latest_daemon_config().await.unwrap().unwrap();
+    assert_eq!(stored.yaml, default);
+    assert_eq!(stored.assignments[0].yaml, "programs: {}\n");
     let audit = database.list_audit_events(None, 1).await.unwrap();
     assert_eq!(audit[0].event["target"]["id"], "pilot");
 
@@ -931,6 +941,15 @@ async fn database_mode_saves_assignments_and_single_configurations() {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "config_not_found");
     }
+
+    // `null` could mean to keep or to remove them, so it is refused.
+    let (status, _) = call(
+        Method::PUT,
+        "",
+        json!({"base_revision": 3, "yaml": default, "assignments": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // History keeps each set; an empty list removes the assignments.
     let (_, first) = call(Method::GET, "/revisions/1", json!(null)).await;

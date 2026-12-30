@@ -1166,13 +1166,14 @@ The management API has two ways to save:
 
 | Request | Changes | Permission checked |
 | --- | --- | --- |
-| `PUT /api/v1/daemon-config` with `base_revision`, `yaml` and `assignments` (a list of `name`, `match` and `yaml`) | Everything. Without `assignments`, those of `base_revision` are kept; `[]` removes them | `daemon-config.update` on no particular resource |
+| `PUT /api/v1/daemon-config` with `base_revision`, `yaml` and `assignments` (a list of `name`, `match` and `yaml`) | Everything. Without `assignments`, those of `base_revision` are kept; `[]` removes them, `null` is refused | `daemon-config.update` on no particular resource |
 | `PUT /api/v1/daemon-config/configs/{name}` with `base_revision` and `yaml` | The document of one configuration (`default` for the default one), not its name, selector or place | `daemon-config.update` on the resource `{name}` |
 
 `GET /api/v1/daemon-config/configs/{name}` returns one configuration and checks
-`daemon-config.read` on `{name}`. The Configuration page saves by name when
-only one document changed, so the audit log names it. A revision holds at most
-256 KiB per configuration and 1 MiB in total.
+`daemon-config.read` on `{name}`; a save by name returns only that
+configuration too. The Configuration page saves by name when only one document
+changed, so the audit log names it. A revision holds at most 256 KiB per
+configuration and 1 MiB in total.
 
 Upgrade every controller replica before adding the first assignment: an older
 replica sends every device the default configuration, and drops the

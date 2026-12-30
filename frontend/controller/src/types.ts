@@ -244,6 +244,10 @@ export type DaemonConfigAuthor = {
   display: string | null;
 };
 
+/** The new state after a save, as far as the response tells it. */
+export type SavedDaemonConfig = Pick<ActiveDaemonConfig, "revision"> &
+  Partial<ActiveDaemonConfig>;
+
 export type DaemonConfigRevisionSummary = {
   revision: number;
   sha256: string;

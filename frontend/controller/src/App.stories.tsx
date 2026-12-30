@@ -79,7 +79,13 @@ const meta = {
           init?.method === "PUT"
         ) {
           const input = JSON.parse(String(init.body)) as { yaml: string };
-          return Response.json({ ...active, revision: 8, yaml: input.yaml });
+          return Response.json({
+            name: "default",
+            match: null,
+            yaml: input.yaml,
+            revision: 8,
+            changed: true,
+          });
         }
         if (path === "/api/v1/daemon-config") {
           activeRequests += 1;

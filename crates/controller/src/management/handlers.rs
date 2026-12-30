@@ -253,11 +253,21 @@ struct UpdateDaemonConfigRequest {
     base_revision: i64,
     yaml: String,
     /// Left out, the assignments of `base_revision` are kept, so a client
-    /// that does not know them cannot remove them.
-    #[serde(default)]
+    /// that does not know them cannot remove them. `null` is refused: it
+    /// could mean either to keep or to remove them.
+    #[serde(default, deserialize_with = "not_null")]
     assignments: Option<Vec<StoredAssignment>>,
     #[serde(default)]
     message: Option<String>,
+}
+
+/// Reads an optional field that may be left out but not be `null`.
+fn not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -305,18 +315,24 @@ pub(super) async fn update_daemon_config(
         assignments,
         message: request.message.unwrap_or_default(),
     };
-    save_daemon_config(&state, &auth, permit, revision).await
+    let (revision, changed) = save_daemon_config(&state, &auth, permit, revision).await?;
+    Ok(Json(active_database_daemon_config(
+        &state,
+        revision,
+        Some(changed),
+    )))
 }
 
 /// Replaces the document of one configuration, `default` or an assignment's,
 /// and saves the result as a new revision. Names, selectors and their order
-/// are changed with [`update_daemon_config`].
+/// are changed with [`update_daemon_config`]. Returns only that configuration:
+/// the caller may not be allowed to read the others.
 pub(super) async fn update_named_daemon_config(
     State(state): State<ManagementState>,
     auth: Context,
     Path(name): Path<String>,
     request: Request,
-) -> Result<Json<ActiveDaemonConfig>, HandlerError> {
+) -> Result<Json<NamedDaemonConfig>, HandlerError> {
     let permit = auth
         .authorize_mutation(AccessRequest {
             verb: Verb::Update,
@@ -344,7 +360,11 @@ pub(super) async fn update_named_daemon_config(
         assignments,
         message: request.message.unwrap_or_default(),
     };
-    save_daemon_config(&state, &auth, permit, revision).await
+    let (saved, changed) = save_daemon_config(&state, &auth, permit, revision).await?;
+    let revision = u64::try_from(saved.summary.revision)
+        .context("daemon configuration revision is out of range")?;
+    NamedDaemonConfig::select(name, revision, saved.yaml, saved.assignments, Some(changed))
+        .map(Json)
 }
 
 /// Reads the body of an update, once the caller is allowed to make it.
@@ -379,7 +399,7 @@ async fn save_daemon_config(
     auth: &Context,
     permit: MutationPermit<'_>,
     revision: NewRevision,
-) -> Result<Json<ActiveDaemonConfig>, HandlerError> {
+) -> Result<(DaemonConfigRevision, bool), HandlerError> {
     if revision.base_revision < 0 || revision.message.len() > MAX_DAEMON_CONFIG_MESSAGE_BYTES {
         return Err(HandlerError::BadRequest("invalid_request"));
     }
@@ -424,11 +444,7 @@ async fn save_daemon_config(
             "daemon configuration saved"
         );
     }
-    Ok(Json(active_database_daemon_config(
-        state,
-        revision,
-        Some(changed),
-    )))
+    Ok((revision, changed))
 }
 
 async fn insert_daemon_config(
@@ -472,6 +488,36 @@ pub(super) struct NamedDaemonConfig {
     yaml: String,
     /// The revision to base an update on.
     revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<bool>,
+}
+
+impl NamedDaemonConfig {
+    /// The configuration called `name` of a revision.
+    fn select(
+        name: String,
+        revision: u64,
+        default: String,
+        assignments: Vec<StoredAssignment>,
+        changed: Option<bool>,
+    ) -> Result<Self, HandlerError> {
+        let (selector, yaml) = if name == DEFAULT_NAME {
+            (None, default)
+        } else {
+            assignments
+                .into_iter()
+                .find(|assignment| assignment.name == name)
+                .map(|assignment| (Some(assignment.selector), assignment.yaml))
+                .ok_or(HandlerError::ConfigNotFound)?
+        };
+        Ok(Self {
+            name,
+            selector,
+            yaml,
+            revision,
+            changed,
+        })
+    }
 }
 
 pub(super) async fn named_daemon_config(
@@ -489,22 +535,7 @@ pub(super) async fn named_daemon_config(
     let (Some(revision), Some(default)) = (active.revision, active.yaml) else {
         return Err(HandlerError::ConfigNotFound);
     };
-    let (selector, yaml) = if name == DEFAULT_NAME {
-        (None, default)
-    } else {
-        active
-            .assignments
-            .into_iter()
-            .find(|assignment| assignment.name == name)
-            .map(|assignment| (Some(assignment.selector), assignment.yaml))
-            .ok_or(HandlerError::ConfigNotFound)?
-    };
-    Ok(Json(NamedDaemonConfig {
-        name,
-        selector,
-        yaml,
-        revision,
-    }))
+    NamedDaemonConfig::select(name, revision, default, active.assignments, None).map(Json)
 }
 
 /// The assignments a file-mode controller serves, as stored ones are returned.
