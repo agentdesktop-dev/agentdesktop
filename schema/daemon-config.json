@@ -638,15 +638,33 @@
       },
       "additionalProperties": false
     },
+    "OmpApi": {
+      "description": "API dialect oh-my-pi uses for the managed LLM gateway provider.\n\noh-my-pi rejects the whole `models.yml`, including the user's own\nproviders, when it does not know a provider's `api`. These are its chat\ndialects; the ones only some of its versions accept are left out.",
+      "type": "string",
+      "enum": [
+        "anthropic-messages",
+        "openai-completions",
+        "openai-responses",
+        "openai-codex-responses",
+        "azure-openai-responses",
+        "bedrock-converse-stream",
+        "google-generative-ai",
+        "google-vertex"
+      ]
+    },
     "OmpConfig": {
       "description": "Settings reconciled into oh-my-pi's user `models.yml` and `config.yml`.\n\nGenerated `providers.agentdesktop` and `modelRoles` values take precedence\nover overlapping `managedConfig` keys. oh-my-pi stores configuration under\n`~/.omp/agent` (or `PI_CODING_AGENT_DIR`), so management requires `--user`.\nSystem daemons skip it. Both files are rewritten as plain YAML: comments\nand key order are not kept.",
       "type": "object",
       "properties": {
         "api": {
           "description": "oh-my-pi API dialect for the managed provider. Defaults to `anthropic-messages`.",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OmpApi"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "managedConfig": {
