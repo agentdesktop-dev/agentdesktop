@@ -16,15 +16,17 @@ use tracing::info;
 use super::{
     Settings, State as ManagementState,
     auth::{
-        Context, Error, MutateError,
+        Context, Error, MutateError, MutationPermit,
         authorization::{self, AccessRequest, Verb},
     },
 };
 use crate::{
+    assignments::DEFAULT_NAME,
     audit::Outcome,
+    daemon_config::{DaemonConfigSet, build_set},
     database::{
         DaemonConfigAuthor, DaemonConfigRevision, DaemonConfigRevisionSummary, Database,
-        DeviceDetail, DeviceSummary, audit::AuditRow,
+        DeviceDetail, DeviceSummary, StoredAssignment, audit::AuditRow,
     },
     usage,
 };
@@ -202,8 +204,11 @@ pub(super) async fn usage_report(
 #[derive(Serialize)]
 pub(super) struct ActiveDaemonConfig {
     controller_version: &'static str,
+    /// The default configuration, for devices no assignment matches.
     config: Option<serde_json::Value>,
     yaml: Option<String>,
+    /// The named configurations, in the order their selectors are tried.
+    assignments: Vec<StoredAssignment>,
     revision: Option<u64>,
     sha256: Option<String>,
     source: Option<&'static str>,
@@ -234,6 +239,9 @@ pub(super) async fn daemon_config(
 }
 
 const MAX_DAEMON_CONFIG_BYTES: usize = 256 * 1024;
+/// The most a revision may hold: its configurations and selectors together.
+/// Encoded as JSON it has to fit in a request body to stay editable.
+const MAX_DAEMON_CONFIG_SET_BYTES: usize = 1024 * 1024;
 const MAX_DAEMON_CONFIG_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DAEMON_CONFIG_MESSAGE_BYTES: usize = 1024;
 const DEFAULT_REVISION_PAGE_SIZE: u32 = 50;
@@ -244,53 +252,159 @@ const MAX_REVISION_PAGE_SIZE: u32 = 100;
 struct UpdateDaemonConfigRequest {
     base_revision: i64,
     yaml: String,
+    /// Left out, the assignments of `base_revision` are kept, so a client
+    /// that does not know them cannot remove them.
+    #[serde(default)]
+    assignments: Option<Vec<StoredAssignment>>,
     #[serde(default)]
     message: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateNamedDaemonConfigRequest {
+    base_revision: i64,
+    yaml: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// A revision to save, complete and not yet validated.
+struct NewRevision {
+    base_revision: i64,
+    yaml: String,
+    assignments: Vec<StoredAssignment>,
+    message: String,
+}
+
+/// Saves the default configuration and the assignments as one revision. It
+/// can change any configuration, so it is checked as an operation on all of
+/// them; [`update_named_daemon_config`] is checked for the one it names.
 pub(super) async fn update_daemon_config(
     State(state): State<ManagementState>,
     auth: Context,
     request: Request,
 ) -> Result<Json<ActiveDaemonConfig>, HandlerError> {
-    let access = AccessRequest {
-        verb: Verb::Update,
-        resource_class: authorization::DAEMON_CONFIG,
-        resource: None,
+    let permit = auth
+        .authorize_mutation(AccessRequest {
+            verb: Verb::Update,
+            resource_class: authorization::DAEMON_CONFIG,
+            resource: None,
+        })
+        .await?;
+    let request: UpdateDaemonConfigRequest = read_update(&state, request).await?;
+    let assignments = match request.assignments {
+        Some(assignments) => assignments,
+        None => base_revision(&state, request.base_revision)
+            .await?
+            .map_or_else(Vec::new, |base| base.assignments),
     };
-    let author = principal_as_config_author(auth.principal());
-    let permit = auth.authorize_mutation(access).await?;
+    let revision = NewRevision {
+        base_revision: request.base_revision,
+        yaml: request.yaml,
+        assignments,
+        message: request.message.unwrap_or_default(),
+    };
+    save_daemon_config(&state, &auth, permit, revision).await
+}
+
+/// Replaces the document of one configuration, `default` or an assignment's,
+/// and saves the result as a new revision. Names, selectors and their order
+/// are changed with [`update_daemon_config`].
+pub(super) async fn update_named_daemon_config(
+    State(state): State<ManagementState>,
+    auth: Context,
+    Path(name): Path<String>,
+    request: Request,
+) -> Result<Json<ActiveDaemonConfig>, HandlerError> {
+    let permit = auth
+        .authorize_mutation(AccessRequest {
+            verb: Verb::Update,
+            resource_class: authorization::DAEMON_CONFIG,
+            resource: Some(&name),
+        })
+        .await?;
+    let request: UpdateNamedDaemonConfigRequest = read_update(&state, request).await?;
+    let base = base_revision(&state, request.base_revision).await?;
+    let (mut yaml, mut assignments) = base
+        .map(|base| (base.yaml, base.assignments))
+        .unwrap_or_default();
+    if name == DEFAULT_NAME {
+        yaml = request.yaml;
+    } else {
+        assignments
+            .iter_mut()
+            .find(|assignment| assignment.name == name)
+            .ok_or(HandlerError::ConfigNotFound)?
+            .yaml = request.yaml;
+    }
+    let revision = NewRevision {
+        base_revision: request.base_revision,
+        yaml,
+        assignments,
+        message: request.message.unwrap_or_default(),
+    };
+    save_daemon_config(&state, &auth, permit, revision).await
+}
+
+/// Reads the body of an update, once the caller is allowed to make it.
+async fn read_update<T: serde::de::DeserializeOwned>(
+    state: &ManagementState,
+    request: Request,
+) -> Result<T, HandlerError> {
     if state.daemon_config_source != super::DaemonConfigSource::Database {
         return Err(HandlerError::ReadOnlySource);
     }
-
     let body = to_bytes(request.into_body(), MAX_DAEMON_CONFIG_BODY_BYTES)
         .await
         .map_err(|error| {
             tracing::warn!(%error, "failed to read daemon configuration request body");
             HandlerError::TooLarge
         })?;
-    let request: UpdateDaemonConfigRequest =
-        serde_json::from_slice(&body).map_err(|_| HandlerError::BadRequest("invalid_request"))?;
-    if request.base_revision < 0 {
+    serde_json::from_slice(&body).map_err(|_| HandlerError::BadRequest("invalid_request"))
+}
+
+/// The revision an edit started from. Revisions never change, so what it
+/// holds stays right until the save, which fails unless it is still the
+/// latest. `None` for the first save, or for a revision that does not exist.
+async fn base_revision(
+    state: &ManagementState,
+    revision: i64,
+) -> Result<Option<DaemonConfigRevision>, HandlerError> {
+    Ok(state.database.daemon_config_revision(revision).await?)
+}
+
+async fn save_daemon_config(
+    state: &ManagementState,
+    auth: &Context,
+    permit: MutationPermit<'_>,
+    revision: NewRevision,
+) -> Result<Json<ActiveDaemonConfig>, HandlerError> {
+    if revision.base_revision < 0 || revision.message.len() > MAX_DAEMON_CONFIG_MESSAGE_BYTES {
         return Err(HandlerError::BadRequest("invalid_request"));
     }
-    if request.yaml.len() > MAX_DAEMON_CONFIG_BYTES {
+    let documents = || {
+        std::iter::once(&revision.yaml).chain(revision.assignments.iter().map(|named| &named.yaml))
+    };
+    let selectors: usize = revision
+        .assignments
+        .iter()
+        .map(|assignment| assignment.selector.len())
+        .sum();
+    if documents().any(|yaml| yaml.len() > MAX_DAEMON_CONFIG_BYTES)
+        || documents().map(String::len).sum::<usize>() + selectors > MAX_DAEMON_CONFIG_SET_BYTES
+    {
         return Err(HandlerError::TooLarge);
     }
-    if request
-        .message
-        .as_ref()
-        .is_some_and(|message| message.len() > MAX_DAEMON_CONFIG_MESSAGE_BYTES)
-    {
-        return Err(HandlerError::BadRequest("invalid_request"));
-    }
-    agentdesktop_core::config::parse_daemon(&request.yaml)
+    // Every configuration and selector, also the ones this save keeps: the
+    // controller only serves a set it can load as a whole.
+    build_set(0, revision.yaml.clone(), revision.assignments.clone())
         .map_err(|error| HandlerError::InvalidDaemonConfig(format!("{error:#}")))?;
 
-    let saved = permit
+    let author = principal_as_config_author(auth.principal());
+    let (revision, changed) = permit
         .mutate(move |mut transaction| async move {
-            let result = save_daemon_config(request, &author, &mut transaction).await;
+            let result = insert_daemon_config(revision, &author, &mut transaction).await;
             let outcome = if result.is_ok() {
                 Outcome::Succeeded
             } else {
@@ -299,35 +413,36 @@ pub(super) async fn update_daemon_config(
             Ok((transaction, result, outcome))
         })
         .await??;
-    let (revision, changed) = saved;
     if changed {
-        let proto =
-            crate::daemon_config::from_database(revision.summary.revision, revision.yaml.clone())?;
-        state.daemon_config.publish(proto);
+        state
+            .daemon_config
+            .publish_set(crate::daemon_config::from_database(revision.clone())?);
         info!(
             new_revision = revision.summary.revision,
             sha256 = %revision.summary.sha256,
+            assignments = revision.assignments.len(),
             "daemon configuration saved"
         );
     }
     Ok(Json(active_database_daemon_config(
-        &state,
+        state,
         revision,
         Some(changed),
     )))
 }
 
-async fn save_daemon_config(
-    request: UpdateDaemonConfigRequest,
+async fn insert_daemon_config(
+    revision: NewRevision,
     author: &DaemonConfigAuthor,
     transaction: &mut sqlx::AnyConnection,
 ) -> Result<(DaemonConfigRevision, bool), HandlerError> {
     let inserted = Database::insert_daemon_config_revision_in(
         transaction,
-        request.base_revision,
-        &request.yaml,
+        revision.base_revision,
+        &revision.yaml,
+        &revision.assignments,
         author,
-        request.message.as_deref().unwrap_or_default(),
+        &revision.message,
         true,
     )
     .await?;
@@ -336,15 +451,75 @@ async fn save_daemon_config(
     }
     let latest = Database::latest_daemon_config_in(transaction).await?;
     let latest_revision = latest.as_ref().map_or(0, |row| row.summary.revision);
-    if request.base_revision == latest_revision
+    if revision.base_revision == latest_revision
         && let Some(latest) = latest
-        && latest.yaml == request.yaml
+        && latest.yaml == revision.yaml
+        && latest.assignments == revision.assignments
     {
         return Ok((latest, false));
     }
     Err(HandlerError::RevisionConflict {
         revision: latest_revision,
     })
+}
+
+#[derive(Serialize)]
+pub(super) struct NamedDaemonConfig {
+    name: String,
+    /// The selector that assigns it; `None` for the default configuration.
+    #[serde(rename = "match")]
+    selector: Option<String>,
+    yaml: String,
+    /// The revision to base an update on.
+    revision: u64,
+}
+
+pub(super) async fn named_daemon_config(
+    State(state): State<ManagementState>,
+    auth: Context,
+    Path(name): Path<String>,
+) -> Result<Json<NamedDaemonConfig>, HandlerError> {
+    auth.require(AccessRequest {
+        verb: Verb::Read,
+        resource_class: authorization::DAEMON_CONFIG,
+        resource: Some(&name),
+    })
+    .await?;
+    let active = active_daemon_config(&state).await?;
+    let (Some(revision), Some(default)) = (active.revision, active.yaml) else {
+        return Err(HandlerError::ConfigNotFound);
+    };
+    let (selector, yaml) = if name == DEFAULT_NAME {
+        (None, default)
+    } else {
+        active
+            .assignments
+            .into_iter()
+            .find(|assignment| assignment.name == name)
+            .map(|assignment| (Some(assignment.selector), assignment.yaml))
+            .ok_or(HandlerError::ConfigNotFound)?
+    };
+    Ok(Json(NamedDaemonConfig {
+        name,
+        selector,
+        yaml,
+        revision,
+    }))
+}
+
+/// The assignments a file-mode controller serves, as stored ones are returned.
+fn served_assignments(set: &DaemonConfigSet) -> anyhow::Result<Vec<StoredAssignment>> {
+    set.assignments()
+        .iter()
+        .map(|assignment| {
+            Ok(StoredAssignment {
+                name: assignment.name.clone(),
+                selector: assignment.selector.source().to_owned(),
+                yaml: String::from_utf8(assignment.config.yaml.clone())
+                    .context("daemon config is not UTF-8")?,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -423,6 +598,7 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
                 controller_version: agentdesktop_core::VERSION,
                 config: None,
                 yaml: None,
+                assignments: Vec::new(),
                 revision: None,
                 sha256: None,
                 source: Some("database"),
@@ -436,9 +612,11 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
             }),
         },
         super::DaemonConfigSource::File => {
-            let active = state.daemon_config.current();
-            match active {
-                Some(active) => {
+            let set = state.daemon_config.current_set();
+            match set {
+                Some(set) => {
+                    let assignments = served_assignments(&set)?;
+                    let active = set.default_config().clone();
                     let yaml =
                         String::from_utf8(active.yaml).context("daemon config is not UTF-8")?;
                     let config = agentdesktop_core::config::parse_daemon(&yaml)?;
@@ -446,6 +624,7 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
                         controller_version: agentdesktop_core::VERSION,
                         config: Some(serde_json::to_value(config)?),
                         yaml: Some(yaml),
+                        assignments,
                         revision: Some(active.revision),
                         sha256: Some(hex(&active.sha256)),
                         source: Some("file"),
@@ -462,6 +641,7 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
                     controller_version: agentdesktop_core::VERSION,
                     config: None,
                     yaml: None,
+                    assignments: Vec::new(),
                     revision: None,
                     sha256: None,
                     source: Some("file"),
@@ -479,6 +659,7 @@ async fn active_daemon_config(state: &ManagementState) -> Result<ActiveDaemonCon
             controller_version: agentdesktop_core::VERSION,
             config: None,
             yaml: None,
+            assignments: Vec::new(),
             revision: None,
             sha256: None,
             source: None,
@@ -509,6 +690,7 @@ fn active_database_daemon_config(
         controller_version: agentdesktop_core::VERSION,
         config,
         yaml: Some(revision.yaml),
+        assignments: revision.assignments,
         revision: u64::try_from(revision.summary.revision).ok(),
         sha256: Some(revision.summary.sha256),
         source: Some("database"),
@@ -618,6 +800,7 @@ pub(super) enum HandlerError {
     ReadOnlySource,
     HistoryUnavailable,
     RevisionNotFound,
+    ConfigNotFound,
     RevisionConflict { revision: i64 },
     TooLarge,
     InvalidDaemonConfig(String),
@@ -690,6 +873,11 @@ impl IntoResponse for HandlerError {
             Self::RevisionNotFound => (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({ "error": "revision_not_found" })),
+            )
+                .into_response(),
+            Self::ConfigNotFound => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "config_not_found" })),
             )
                 .into_response(),
             Self::RevisionConflict { revision } => (

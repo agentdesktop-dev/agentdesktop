@@ -19,6 +19,7 @@ import type {
   Device,
   DeviceDetail,
   Overview,
+  SaveDaemonConfig,
   UsageRange,
   UsageReport,
 } from "./types";
@@ -446,12 +447,12 @@ function ConfigurationPage() {
     setDevicesRefreshKey((current) => current + 1);
   }
 
-  async function saveConfiguration(input: {
-    base_revision: number;
-    yaml: string;
-    message?: string;
-  }) {
-    const response = await request("/api/v1/daemon-config", {
+  async function saveConfiguration({ config, ...input }: SaveDaemonConfig) {
+    const path =
+      config === undefined
+        ? "/api/v1/daemon-config"
+        : `/api/v1/daemon-config/configs/${encodeURIComponent(config)}`;
+    const response = await request(path, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(input),

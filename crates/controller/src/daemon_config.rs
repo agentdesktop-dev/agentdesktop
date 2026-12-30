@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use crate::assignments::{self, DEFAULT_NAME, DeviceFacts, Selector};
+use crate::{
+    assignments::{self, DEFAULT_NAME, DeviceFacts, Selector},
+    database::{DaemonConfigRevision, StoredAssignment},
+};
 
 /// The daemon configurations the controller serves under one revision: the
 /// default one, and the named ones assigned to devices by selectors.
@@ -129,6 +132,7 @@ impl DaemonConfigStore {
             .clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn publish(&self, next: DaemonConfig) -> bool {
         self.publish_set(DaemonConfigSet::single(next))
     }
@@ -169,19 +173,39 @@ impl DaemonConfigStore {
     }
 }
 
-pub(crate) fn from_database(revision: i64, yaml: String) -> anyhow::Result<DaemonConfig> {
-    let revision =
-        u64::try_from(revision).context("daemon configuration revision is out of range")?;
-    let yaml = yaml.into_bytes();
-    let text = std::str::from_utf8(&yaml).context("stored daemon configuration is not UTF-8")?;
-    agentdesktop_core::config::parse_daemon(text)
-        .context("validate stored daemon configuration")?;
-    let sha256 = Sha256::digest(&yaml).to_vec();
-    Ok(DaemonConfig {
-        revision,
-        yaml,
-        sha256,
-    })
+/// The set stored as one revision in database mode. All of its configurations
+/// and selectors are validated; one failure fails the set.
+pub(crate) fn from_database(stored: DaemonConfigRevision) -> anyhow::Result<DaemonConfigSet> {
+    let revision = u64::try_from(stored.summary.revision)
+        .context("daemon configuration revision is out of range")?;
+    build_set(revision, stored.yaml, stored.assignments)
+}
+
+/// Validates a default configuration and its assignments, as [`load_set`]
+/// does for files.
+pub(crate) fn build_set(
+    revision: u64,
+    yaml: String,
+    assignments: Vec<StoredAssignment>,
+) -> anyhow::Result<DaemonConfigSet> {
+    let default = validated(revision, yaml.into_bytes())?;
+    let entries = assignments
+        .into_iter()
+        .map(|assignment| (assignment.name, assignment.selector, assignment.yaml))
+        .collect();
+    let assignments = assignments::compile(entries)?
+        .into_iter()
+        .map(|(name, selector, yaml)| {
+            let config = validated(revision, yaml.into_bytes())
+                .with_context(|| format!("load the configuration of assignment {name:?}"))?;
+            Ok(Assignment {
+                name,
+                selector,
+                config,
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(DaemonConfigSet::new(default, assignments))
 }
 
 /// The files a file-mode controller serves daemon configurations from.
@@ -503,6 +527,10 @@ fn nearest_existing_ancestor(file: &Path) -> Option<PathBuf> {
 pub fn load(path: &Path, revision: u64) -> anyhow::Result<DaemonConfig> {
     let yaml = std::fs::read(path)
         .with_context(|| format!("read daemon configuration from {}", path.display()))?;
+    validated(revision, yaml)
+}
+
+fn validated(revision: u64, yaml: Vec<u8>) -> anyhow::Result<DaemonConfig> {
     let text = std::str::from_utf8(&yaml).context("daemon configuration is not UTF-8")?;
     agentdesktop_core::config::parse_daemon(text).context("validate daemon configuration")?;
     let sha256 = Sha256::digest(&yaml).to_vec();

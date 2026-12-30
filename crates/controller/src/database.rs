@@ -16,7 +16,7 @@ use crate::{
     enrollment_token::EnrollmentToken,
     oidc::{CompletedEnrollment, EnrolledUser, EnrollmentCredential},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod audit;
@@ -53,6 +53,18 @@ pub struct DaemonConfigRevisionSummary {
 pub struct DaemonConfigRevision {
     #[serde(flatten)]
     pub summary: DaemonConfigRevisionSummary,
+    /// The default configuration, for devices no assignment matches.
+    pub yaml: String,
+    /// The named configurations, in the order their selectors are tried.
+    pub assignments: Vec<StoredAssignment>,
+}
+
+/// A named configuration of a revision and the CEL selector that assigns it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAssignment {
+    pub name: String,
+    #[serde(rename = "match")]
+    pub selector: String,
     pub yaml: String,
 }
 
@@ -123,6 +135,7 @@ struct DeviceRow {
 struct DaemonConfigRevisionRow {
     revision: i64,
     yaml: String,
+    assignments_json: String,
     sha256: String,
     created_at: i64,
     author_kind: String,
@@ -133,9 +146,13 @@ struct DaemonConfigRevisionRow {
     message: String,
 }
 
-impl From<DaemonConfigRevisionRow> for DaemonConfigRevision {
-    fn from(row: DaemonConfigRevisionRow) -> Self {
-        Self {
+impl TryFrom<DaemonConfigRevisionRow> for DaemonConfigRevision {
+    type Error = anyhow::Error;
+
+    fn try_from(row: DaemonConfigRevisionRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            assignments: serde_json::from_str(&row.assignments_json)
+                .context("decode daemon configuration assignments")?,
             summary: DaemonConfigRevisionSummary {
                 revision: row.revision,
                 sha256: row.sha256,
@@ -150,7 +167,7 @@ impl From<DaemonConfigRevisionRow> for DaemonConfigRevision {
                 message: row.message,
             },
             yaml: row.yaml,
-        }
+        })
     }
 }
 
@@ -466,14 +483,14 @@ impl Database {
         connection: &mut sqlx::AnyConnection,
     ) -> anyhow::Result<Option<DaemonConfigRevision>> {
         let row: Option<DaemonConfigRevisionRow> = sqlx::query_as(
-            "SELECT revision, yaml, sha256, created_at, author_kind, author_issuer,
+            "SELECT revision, yaml, assignments_json, sha256, created_at, author_kind, author_issuer,
                     author_subject, author_client_id, author_display, message
              FROM daemon_config_revisions ORDER BY revision DESC LIMIT 1",
         )
         .fetch_optional(connection)
         .await
         .context("load latest daemon configuration revision")?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     pub async fn latest_daemon_config_revision(&self) -> anyhow::Result<Option<i64>> {
@@ -488,7 +505,7 @@ impl Database {
         revision: i64,
     ) -> anyhow::Result<Option<DaemonConfigRevision>> {
         let row: Option<DaemonConfigRevisionRow> = sqlx::query_as(
-            "SELECT revision, yaml, sha256, created_at, author_kind, author_issuer,
+            "SELECT revision, yaml, assignments_json, sha256, created_at, author_kind, author_issuer,
                     author_subject, author_client_id, author_display, message
              FROM daemon_config_revisions WHERE revision = $1",
         )
@@ -496,7 +513,7 @@ impl Database {
         .fetch_optional(&self.pool)
         .await
         .context("load daemon configuration revision")?;
-        Ok(row.map(Into::into))
+        row.map(TryInto::try_into).transpose()
     }
 
     pub async fn list_daemon_config_revisions(
@@ -525,6 +542,7 @@ impl Database {
         &self,
         base_revision: i64,
         yaml: &str,
+        assignments: &[StoredAssignment],
         author: &DaemonConfigAuthor,
         message: &str,
     ) -> anyhow::Result<Option<DaemonConfigRevision>> {
@@ -533,6 +551,7 @@ impl Database {
             &mut connection,
             base_revision,
             yaml,
+            assignments,
             author,
             message,
             false,
@@ -544,6 +563,7 @@ impl Database {
         connection: &mut sqlx::AnyConnection,
         base_revision: i64,
         yaml: &str,
+        assignments: &[StoredAssignment],
         author: &DaemonConfigAuthor,
         message: &str,
         skip_unchanged: bool,
@@ -551,6 +571,8 @@ impl Database {
         let next_revision = base_revision
             .checked_add(1)
             .context("daemon configuration revision overflow")?;
+        let assignments_json = serde_json::to_string(assignments)
+            .context("encode daemon configuration assignments")?;
         let created_at = unix_time_seconds();
         let sha256 = Sha256::digest(yaml.as_bytes())
             .iter()
@@ -559,12 +581,13 @@ impl Database {
         let result = sqlx::query(
             "INSERT INTO daemon_config_revisions (
                  revision, yaml, sha256, created_at, author_kind, author_issuer,
-                 author_subject, author_client_id, author_display, message
+                 author_subject, author_client_id, author_display, message, assignments_json
              )
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13
              WHERE COALESCE((SELECT MAX(revision) FROM daemon_config_revisions), 0) = $11
                AND ($12 = 0 OR NOT EXISTS (
-                   SELECT 1 FROM daemon_config_revisions WHERE revision = $11 AND yaml = $2
+                   SELECT 1 FROM daemon_config_revisions
+                   WHERE revision = $11 AND yaml = $2 AND assignments_json = $13
                ))
              ON CONFLICT(revision) DO NOTHING",
         )
@@ -580,6 +603,7 @@ impl Database {
         .bind(message)
         .bind(base_revision)
         .bind(i64::from(skip_unchanged))
+        .bind(&assignments_json)
         .execute(connection)
         .await
         .context("insert daemon configuration revision")?;
@@ -595,6 +619,7 @@ impl Database {
                 message: message.to_owned(),
             },
             yaml: yaml.to_owned(),
+            assignments: assignments.to_vec(),
         }))
     }
 
@@ -1375,7 +1400,7 @@ mod tests {
         ProgramState, ProgramStatus, Skill, TelemetryEvent, ToolUseEvent, telemetry_event,
     };
 
-    use super::{DaemonConfigAuthor, Database, readable_name};
+    use super::{DaemonConfigAuthor, Database, StoredAssignment, readable_name};
 
     #[test]
     fn each_database_runs_shared_and_its_own_migrations_once_per_version() {
@@ -1681,7 +1706,13 @@ mod tests {
             display: Some("admin@example.com".to_owned()),
         };
         let first = database
-            .insert_daemon_config_revision(0, "programs: {}\n", &author, "Initial configuration")
+            .insert_daemon_config_revision(
+                0,
+                "programs: {}\n",
+                &[],
+                &author,
+                "Initial configuration",
+            )
             .await
             .expect("insert initial revision")
             .expect("initial revision inserted");
@@ -1697,13 +1728,19 @@ mod tests {
 
         assert!(
             database
-                .insert_daemon_config_revision(0, "programs: {}\n", &author, "")
+                .insert_daemon_config_revision(0, "programs: {}\n", &[], &author, "")
                 .await
                 .expect("stale revision check")
                 .is_none()
         );
         let second = database
-            .insert_daemon_config_revision(1, "programs:\n  claudeCode: {}\n", &author, "Enable")
+            .insert_daemon_config_revision(
+                1,
+                "programs:\n  claudeCode: {}\n",
+                &[],
+                &author,
+                "Enable",
+            )
             .await
             .expect("insert second revision")
             .expect("second revision inserted");
@@ -1733,6 +1770,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_daemon_config_revision_keeps_its_assignments_in_order() {
+        let (database, path) = test_database("daemon-config-assignments").await;
+        let author = DaemonConfigAuthor {
+            kind: "local".to_owned(),
+            issuer: String::new(),
+            subject: "test".to_owned(),
+            client_id: None,
+            display: None,
+        };
+        let assignment = |name: &str| StoredAssignment {
+            name: name.to_owned(),
+            selector: "device.bucket < 10".to_owned(),
+            yaml: "programs: {}\n".to_owned(),
+        };
+        let yaml = "programs: {}\n";
+        let mut assignments = vec![assignment("b"), assignment("a")];
+        database
+            .insert_daemon_config_revision(0, yaml, &assignments, &author, "")
+            .await
+            .unwrap()
+            .expect("inserted");
+        let latest = database.latest_daemon_config().await.unwrap().unwrap();
+        assert_eq!(latest.assignments, assignments);
+
+        // Only an identical set is unchanged: the order matters.
+        let mut connection = database.pool().acquire().await.unwrap();
+        for (expected, reorder) in [(None, false), (Some(2), true)] {
+            if reorder {
+                assignments.reverse();
+            }
+            let inserted = Database::insert_daemon_config_revision_in(
+                &mut connection,
+                1,
+                yaml,
+                &assignments,
+                &author,
+                "",
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(inserted.map(|row| row.summary.revision), expected);
+        }
+        drop(connection);
+        let first = database.daemon_config_revision(1).await.unwrap().unwrap();
+        assert_eq!(first.assignments[0].name, "b");
+
+        // A revision stored before the column existed has no assignments.
+        sqlx::query(
+            "INSERT INTO daemon_config_revisions (
+                 revision, yaml, sha256, created_at, author_kind, author_issuer, author_subject
+             ) VALUES (3, 'programs: {}', '', 0, 'local', '', 'test')",
+        )
+        .execute(database.pool())
+        .await
+        .unwrap();
+        let latest = database.latest_daemon_config().await.unwrap().unwrap();
+        assert!(latest.assignments.is_empty());
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn concurrent_daemon_config_saves_from_one_base_have_one_winner() {
         let (database, path) = test_database("daemon-config-concurrent").await;
         let author = DaemonConfigAuthor {
@@ -1743,7 +1844,7 @@ mod tests {
             display: None,
         };
         database
-            .insert_daemon_config_revision(0, "programs: {}\n", &author, "")
+            .insert_daemon_config_revision(0, "programs: {}\n", &[], &author, "")
             .await
             .expect("seed first revision")
             .expect("first revision inserted");
@@ -1752,10 +1853,17 @@ mod tests {
             database.insert_daemon_config_revision(
                 1,
                 "programs:\n  claudeCode: {}\n",
+                &[],
                 &author,
                 "left"
             ),
-            database.insert_daemon_config_revision(1, "programs:\n  codex: {}\n", &author, "right")
+            database.insert_daemon_config_revision(
+                1,
+                "programs:\n  codex: {}\n",
+                &[],
+                &author,
+                "right"
+            )
         );
         let left = left.expect("left save");
         let right = right.expect("right save");

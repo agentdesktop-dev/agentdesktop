@@ -1,9 +1,19 @@
 import { CircleAlert, RotateCcw, Save } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { lt, valid } from "semver";
 import { parseDocument } from "yaml";
 
 import { ApiError } from "../auth";
+import { ConfigurationSetDiff } from "../components/ConfigurationDiff";
+import { ConfigurationList } from "../components/ConfigurationList";
+import {
+  type ConfigurationSet,
+  configurationChange,
+  DEFAULT_CONFIG,
+  type DraftAssignment,
+  sameConfigurationSet,
+  toConfigurationSet,
+} from "../configurationSet";
 import { registerNavigationGuard } from "../router";
 import type {
   ActiveDaemonConfig,
@@ -11,16 +21,9 @@ import type {
   DaemonConfigRevision,
   DaemonConfigRevisionSummary,
   Device,
+  SaveDaemonConfig,
 } from "../types";
 import { ConfigurationView } from "./ConfigurationView";
-
-type SaveDaemonConfig = {
-  base_revision: number;
-  yaml: string;
-  message?: string;
-};
-
-type DiffLine = { kind: "added" | "removed"; text: string };
 
 export interface DatabaseConfigurationEditorProps {
   active: ActiveDaemonConfig;
@@ -69,8 +72,14 @@ export function DatabaseConfigurationEditor({
   onLoadLatest,
   onSaved,
 }: DatabaseConfigurationEditorProps) {
-  const [baseYaml, setBaseYaml] = useState(active.yaml ?? "");
-  const [draft, setDraft] = useState(active.yaml ?? "");
+  const [base, setBase] = useState(() => toConfigurationSet(active));
+  const [draftSet, setDraftSet] = useState(base);
+  // Key of the assignment being edited; null for the default configuration.
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const nextKey = useRef(0);
+  const selected =
+    draftSet.assignments.find(({ key }) => key === selectedKey) ?? null;
+  const draft = selected ? selected.yaml : draftSet.yaml;
   const [baseRevision, setBaseRevision] = useState(active.revision ?? 0);
   const [activeConfig, setActiveConfig] = useState(active);
   const [tab, setTab] = useState<"yaml" | "builder">("yaml");
@@ -85,7 +94,7 @@ export function DatabaseConfigurationEditor({
   const [reauthenticate, setReauthenticate] = useState(false);
   const [conflict, setConflict] = useState<ActiveDaemonConfig | null>(null);
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
-  const dirty = draft !== baseYaml;
+  const dirty = !sameConfigurationSet(base, draftSet);
   const hasUnsavedChanges = dirty || builderDirty || Boolean(message.trim());
   const devicesOnline = (devices ?? []).filter((device) => {
     const now = Math.floor(Date.now() / 1000);
@@ -136,6 +145,78 @@ export function DatabaseConfigurationEditor({
     return () => window.removeEventListener("beforeunload", warnBeforeUnload);
   }, [hasUnsavedChanges]);
 
+  function setDraft(yaml: string) {
+    if (selected) updateSelected({ yaml });
+    else setDraftSet((current) => ({ ...current, yaml }));
+  }
+
+  function updateSelected(change: Partial<DraftAssignment>) {
+    setDraftSet((current) => ({
+      ...current,
+      assignments: current.assignments.map((assignment) =>
+        assignment.key === selectedKey
+          ? { ...assignment, ...change }
+          : assignment,
+      ),
+    }));
+    setError(null);
+  }
+
+  /** Replaces the draft, staying on the same configuration if it has it. */
+  function replaceDraft(next: ConfigurationSet) {
+    setDraftSet(next);
+    setSelectedKey(
+      next.assignments.find(({ name }) => name === selected?.name)?.key ?? null,
+    );
+    setTab("yaml");
+    setError(null);
+  }
+
+  function selectConfiguration(key: string | null) {
+    if (key === (selected?.key ?? null)) return;
+    if (!discardBuilderChanges()) return;
+    setSelectedKey(key);
+    setTab("yaml");
+  }
+
+  function addConfiguration() {
+    if (!discardBuilderChanges()) return;
+    nextKey.current += 1;
+    const key = `new:${nextKey.current}`;
+    // Starts as a copy of the configuration being edited, to change from.
+    setDraftSet((current) => ({
+      ...current,
+      assignments: [
+        ...current.assignments,
+        { key, name: "", match: "", yaml: draft },
+      ],
+    }));
+    setSelectedKey(key);
+    setTab("yaml");
+  }
+
+  function moveConfiguration(key: string, offset: -1 | 1) {
+    setDraftSet((current) => {
+      const assignments = [...current.assignments];
+      const index = assignments.findIndex((item) => item.key === key);
+      const [moved] = assignments.splice(index, 1);
+      assignments.splice(index + offset, 0, moved);
+      return { ...current, assignments };
+    });
+  }
+
+  function removeConfiguration(key: string) {
+    if (key === selected?.key) {
+      if (!discardBuilderChanges()) return;
+      setSelectedKey(null);
+      setTab("yaml");
+    }
+    setDraftSet((current) => ({
+      ...current,
+      assignments: current.assignments.filter((item) => item.key !== key),
+    }));
+  }
+
   function openBuilder() {
     if (tab === "builder") return;
     setBuilderError(null);
@@ -173,7 +254,7 @@ export function DatabaseConfigurationEditor({
 
   async function save() {
     if (!canUpdate || !dirty || builderDirty || saving) return;
-    const submittedDraft = draft;
+    const submittedDraft = draftSet;
     const submittedMessage = message;
     setSaving(true);
     setError(null);
@@ -181,14 +262,13 @@ export function DatabaseConfigurationEditor({
     try {
       const saved = await onSave({
         base_revision: baseRevision,
-        yaml: submittedDraft,
+        ...configurationChange(base, submittedDraft),
         ...(submittedMessage.trim()
           ? { message: submittedMessage.trim() }
           : {}),
       });
-      const savedYaml = saved.yaml ?? submittedDraft;
-      setBaseYaml(savedYaml);
-      setDraft((current) => (current === submittedDraft ? savedYaml : current));
+      // The controller stores what was submitted; edits made since stay.
+      setBase(submittedDraft);
       setBaseRevision(saved.revision ?? baseRevision);
       setActiveConfig(saved);
       setMessage((current) => (current === submittedMessage ? "" : current));
@@ -223,11 +303,10 @@ export function DatabaseConfigurationEditor({
   function reloadConflict() {
     if (!conflict) return;
     if (!discardBuilderChanges()) return;
-    const latestYaml = conflict.yaml ?? "";
+    const latest = toConfigurationSet(conflict);
     setActiveConfig(conflict);
-    setBaseYaml(latestYaml);
-    setDraft(latestYaml);
-    setTab("yaml");
+    setBase(latest);
+    replaceDraft(latest);
     setBaseRevision(conflict.revision ?? 0);
     setConflict(null);
     setMessage("");
@@ -237,18 +316,16 @@ export function DatabaseConfigurationEditor({
   function rebaseDraft() {
     if (!conflict) return;
     setActiveConfig(conflict);
-    setBaseYaml(conflict.yaml ?? "");
+    setBase(toConfigurationSet(conflict));
     setBaseRevision(conflict.revision ?? 0);
     setConflict(null);
     setError(null);
   }
 
-  function restoreRevision(yaml: string) {
+  function restoreRevision(revision: DaemonConfigRevision) {
     if (!discardBuilderChanges()) return;
-    setDraft(yaml);
-    setTab("yaml");
+    replaceDraft(toConfigurationSet(revision));
     setReviewOpen(false);
-    setError(null);
   }
 
   function discardBuilderChanges() {
@@ -334,12 +411,27 @@ export function DatabaseConfigurationEditor({
               Keep my draft
             </button>
           </div>
-          <DiffView before={conflict.yaml ?? ""} after={draft} />
+          <ConfigurationSetDiff
+            before={toConfigurationSet(conflict)}
+            after={draftSet}
+          />
         </section>
       )}
 
       <div className="configuration-workspace">
         <div className="config-editor-column">
+          {(canUpdate || draftSet.assignments.length > 0) && (
+            <ConfigurationList
+              set={draftSet}
+              selected={selected?.key ?? null}
+              devices={devices}
+              canUpdate={canUpdate}
+              onSelect={selectConfiguration}
+              onAdd={addConfiguration}
+              onMove={moveConfiguration}
+              onRemove={removeConfiguration}
+            />
+          )}
           <section className="config-editor">
             <header className="config-editor-header">
               <div
@@ -381,6 +473,40 @@ export function DatabaseConfigurationEditor({
                 </span>
               )}
             </header>
+
+            {selected && (
+              <div className="config-assignment">
+                <label className="field">
+                  <span>Name</span>
+                  <input
+                    value={selected.name}
+                    maxLength={63}
+                    readOnly={!canUpdate}
+                    onChange={(event) =>
+                      updateSelected({ name: event.target.value })
+                    }
+                    placeholder="engineering-pilot"
+                  />
+                </label>
+                <label className="field">
+                  <span>Match</span>
+                  <textarea
+                    rows={2}
+                    spellCheck={false}
+                    value={selected.match}
+                    readOnly={!canUpdate}
+                    onChange={(event) =>
+                      updateSelected({ match: event.target.value })
+                    }
+                    placeholder={'device.labels.?ring.orValue("") == "pilot"'}
+                  />
+                  <small>
+                    A CEL expression over <code>device</code> and{" "}
+                    <code>user</code>.
+                  </small>
+                </label>
+              </div>
+            )}
 
             <div
               id="database-config-panel"
@@ -478,7 +604,7 @@ export function DatabaseConfigurationEditor({
                     : `${olderDaemons} enrolled daemons are older than this controller and may not understand the new configuration.`}
                 </p>
               )}
-              <DiffView before={baseYaml} after={draft} />
+              <ConfigurationSetDiff before={base} after={draftSet} />
               <details className="config-message-disclosure">
                 <summary>
                   {message.trim() ? "Edit revision note" : "Add revision note"}
@@ -523,6 +649,21 @@ export function DatabaseConfigurationEditor({
                   <span>{rejected ?? 0} rejected</span>
                   <span>{waiting ?? 0} not reported</span>
                 </div>
+              )}
+              {devices && base.assignments.length > 0 && (
+                <ul aria-label="Rollout by configuration">
+                  {[
+                    ...base.assignments.map(({ name }) => name),
+                    DEFAULT_CONFIG,
+                  ].map((name) => (
+                    <li key={name}>
+                      <strong>{name}</strong>
+                      <span>
+                        {rolloutSummary(devices, name, savedRevision)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
               )}
               {devicesError && (
                 <p className="config-history-error">
@@ -618,7 +759,10 @@ export function DatabaseConfigurationEditor({
               {selectedRevisionData && (
                 <>
                   {selectedRevision === 1 ? (
-                    <DiffView before="" after={selectedRevisionData.yaml} />
+                    <ConfigurationSetDiff
+                      before={toConfigurationSet({ yaml: null })}
+                      after={toConfigurationSet(selectedRevisionData)}
+                    />
                   ) : previousRevisionLoading ? (
                     <p>Loading revision {selectedRevision - 1}…</p>
                   ) : previousRevisionError ? (
@@ -627,9 +771,9 @@ export function DatabaseConfigurationEditor({
                       {previousRevisionError}
                     </p>
                   ) : previousRevisionData ? (
-                    <DiffView
-                      before={previousRevisionData.yaml}
-                      after={selectedRevisionData.yaml}
+                    <ConfigurationSetDiff
+                      before={toConfigurationSet(previousRevisionData)}
+                      after={toConfigurationSet(selectedRevisionData)}
                     />
                   ) : (
                     <p className="config-history-error" role="alert">
@@ -641,12 +785,21 @@ export function DatabaseConfigurationEditor({
                     <pre className="config-history-yaml">
                       <code>{selectedRevisionData.yaml}</code>
                     </pre>
+                    {selectedRevisionData.assignments?.map((assignment) => (
+                      <div key={assignment.name}>
+                        <h4 className="config-diff-name">{assignment.name}</h4>
+                        <code>{assignment.match}</code>
+                        <pre className="config-history-yaml">
+                          <code>{assignment.yaml}</code>
+                        </pre>
+                      </div>
+                    ))}
                   </details>
                   {canUpdate && (
                     <button
                       type="button"
                       className="button secondary"
-                      onClick={() => restoreRevision(selectedRevisionData.yaml)}
+                      onClick={() => restoreRevision(selectedRevisionData)}
                     >
                       <RotateCcw size={14} /> Restore to draft
                     </button>
@@ -661,59 +814,21 @@ export function DatabaseConfigurationEditor({
   );
 }
 
-function DiffView({ before, after }: { before: string; after: string }) {
-  const lines = lineDiff(before, after);
-  const occurrences = new Map<string, number>();
-  return lines.length === 0 ? (
-    <p className="config-diff-empty">No content changes.</p>
-  ) : (
-    <pre className="config-diff">
-      <code>
-        {lines.map((line) => {
-          const baseKey = `${line.kind}-${line.text}`;
-          const occurrence = occurrences.get(baseKey) ?? 0;
-          occurrences.set(baseKey, occurrence + 1);
-          return (
-            <span className={line.kind} key={`${baseKey}-${occurrence}`}>
-              {line.kind === "added" ? "+" : "-"} {line.text}
-              {"\n"}
-            </span>
-          );
-        })}
-      </code>
-    </pre>
+/** How the devices last sent the configuration `name` reported `revision`. */
+function rolloutSummary(devices: Device[], name: string, revision: number) {
+  const assigned = devices.filter(
+    (device) => device.daemon_config_name === name,
   );
-}
-
-function lineDiff(before: string, after: string): DiffLine[] {
-  if (before === after) return [];
-  const oldLines = before.split("\n");
-  const newLines = after.split("\n");
-  let prefix = 0;
-  while (
-    prefix < oldLines.length &&
-    prefix < newLines.length &&
-    oldLines[prefix] === newLines[prefix]
-  ) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < oldLines.length - prefix &&
-    suffix < newLines.length - prefix &&
-    oldLines[oldLines.length - suffix - 1] ===
-      newLines[newLines.length - suffix - 1]
-  ) {
-    suffix += 1;
-  }
-  return [
-    ...oldLines
-      .slice(prefix, oldLines.length - suffix)
-      .map((text) => ({ kind: "removed" as const, text })),
-    ...newLines
-      .slice(prefix, newLines.length - suffix)
-      .map((text) => ({ kind: "added" as const, text })),
-  ];
+  const reported = assigned.filter(
+    (device) => device.config_revision === revision,
+  );
+  const applied = reported.filter((device) => device.config_state === 1).length;
+  const failed = reported.filter(
+    (device) => device.config_state === 2 || device.config_state === 3,
+  ).length;
+  return `${applied} of ${assigned.length} applied${
+    failed > 0 ? `, ${failed} failed or rejected` : ""
+  }`;
 }
 
 function parseDaemonConfig(yaml: string): DaemonConfigDocument {

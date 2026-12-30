@@ -1,7 +1,7 @@
 //! Assigning named daemon configurations to devices with CEL selectors.
 //!
-//! The assignments file lists named configurations in order, each with a CEL
-//! expression over two variables, `device` and `user`. A device gets the
+//! The assignments file, or a stored revision in database mode, lists named
+//! configurations in order, each with a CEL expression over two variables, `device` and `user`. A device gets the
 //! configuration of the first assignment whose expression evaluates to
 //! `true`, and the default configuration (named [`DEFAULT_NAME`]) when none
 //! does. An expression that fails, for example because it reads a key the
@@ -31,7 +31,7 @@ use crate::database::DevicePrincipal;
 
 /// Name of the configuration a device gets when it matches no assignment.
 pub const DEFAULT_NAME: &str = "default";
-/// The most assignments one file may hold.
+/// The most assignments one file or stored revision may hold.
 pub const MAX_ASSIGNMENTS: usize = 256;
 const MAX_NAME_CHARS: usize = 63;
 /// The variables a selector may read.
@@ -72,24 +72,37 @@ pub fn parse(contents: &str) -> anyhow::Result<Vec<AssignmentSpec>> {
     let file: Option<AssignmentsFile> = agentdesktop_core::serdes::yamlviajson::from_str(contents)
         .context("parse daemon configuration assignments")?;
     let entries = file.and_then(|file| file.assignments).unwrap_or_default();
+    let entries = entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.selector, entry.path))
+        .collect();
+    Ok(compile(entries)?
+        .into_iter()
+        .map(|(name, selector, path)| AssignmentSpec {
+            name,
+            selector,
+            path,
+        })
+        .collect())
+}
+
+/// Checks the name and compiles the selector of each `(name, match, _)`, as
+/// described for [`parse`], keeping the order.
+pub fn compile<T>(entries: Vec<(String, String, T)>) -> anyhow::Result<Vec<(String, Selector, T)>> {
     if entries.len() > MAX_ASSIGNMENTS {
         bail!("at most {MAX_ASSIGNMENTS} assignments are allowed");
     }
     let mut names = HashSet::new();
     entries
         .into_iter()
-        .map(|entry| {
-            validate_name(&entry.name)?;
-            if !names.insert(entry.name.clone()) {
-                bail!("assignment {:?} is listed more than once", entry.name);
+        .map(|(name, selector, configuration)| {
+            validate_name(&name)?;
+            if !names.insert(name.clone()) {
+                bail!("assignment {name:?} is listed more than once");
             }
-            let selector = Selector::compile(&entry.selector)
-                .with_context(|| format!("assignment {:?} has an invalid match", entry.name))?;
-            Ok(AssignmentSpec {
-                name: entry.name,
-                selector,
-                path: entry.path,
-            })
+            let selector = Selector::compile(&selector)
+                .with_context(|| format!("assignment {name:?} has an invalid match"))?;
+            Ok((name, selector, configuration))
         })
         .collect()
 }

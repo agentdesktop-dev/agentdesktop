@@ -51,6 +51,11 @@ until every device reports the new revision, for up to five minutes. Apply build
 discarding unapplied changes. If a save requires fresh authentication, sign in
 in the new tab and return to the editor to retry without losing the draft.
 
+Assignments, which give some devices another configuration, are edited on the
+same page and stored in the same revisions. Upgrade every replica before adding
+the first one; see
+[Assignments in database mode](../README.md#assignments-in-database-mode).
+
 When using `existingConfigSecret`, include `daemonConfig: { database: {} }` in
 the Secret's `controller.yaml` to enable database mode. To seed from a separate
 Secret, set `daemonConfigSeedSecret` and (if needed) `daemonConfigSeedKey`; the

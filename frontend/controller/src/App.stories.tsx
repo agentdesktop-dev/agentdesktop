@@ -74,7 +74,10 @@ const meta = {
         if (path === "/api/v1/daemon-config/revisions") {
           return Response.json({ revisions: [] });
         }
-        if (path === "/api/v1/daemon-config" && init?.method === "PUT") {
+        if (
+          path === "/api/v1/daemon-config/configs/default" &&
+          init?.method === "PUT"
+        ) {
           const input = JSON.parse(String(init.body)) as { yaml: string };
           return Response.json({ ...active, revision: 8, yaml: input.yaml });
         }

@@ -630,6 +630,16 @@ async fn management_routes_check_precise_operations() {
         (Method::PUT, "/api/v1/daemon-config", "daemon-config.update"),
         (
             Method::GET,
+            "/api/v1/daemon-config/configs/pilot",
+            "daemon-config.read pilot",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/daemon-config/configs/default",
+            "daemon-config.update default",
+        ),
+        (
+            Method::GET,
             "/api/v1/daemon-config/revisions",
             "daemon-config.list",
         ),
@@ -813,6 +823,140 @@ async fn database_mode_saves_valid_configs_and_reports_rejections() {
         1
     );
 
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn database_mode_saves_assignments_and_single_configurations() {
+    let (database, path) = database().await;
+    let state = state_with_source(database.clone(), super::super::DaemonConfigSource::Database);
+    let store = state.daemon_config.clone();
+    let router = super::super::router(
+        state,
+        &ControllerAdminAccess::Local,
+        super::super::Extensions::default(),
+    )
+    .unwrap();
+    let call = async |method: Method, path: &str, body: serde_json::Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/daemon-config{path}"))
+            .header(header::HOST, "127.0.0.1:8080")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        )
+    };
+    let default = "programs: {}\n";
+    let pilot = json!({
+        "name": "pilot",
+        "match": "device.bucket < 10",
+        "yaml": "programs:\n  codex: {}\n",
+    });
+
+    // One invalid name, selector or document fails the whole save.
+    for (field, value, detail) in [
+        ("name", "default", "reserved"),
+        ("match", "device.hostnme == 'x'", "hostnme"),
+        ("yaml", "programs: [", r#"assignment "pilot""#),
+    ] {
+        let mut invalid = pilot.clone();
+        invalid[field] = value.into();
+        let (status, body) = call(
+            Method::PUT,
+            "",
+            json!({"base_revision": 0, "yaml": default, "assignments": [invalid]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        assert!(body["detail"].as_str().unwrap().contains(detail), "{body}");
+    }
+    assert!(database.latest_daemon_config().await.unwrap().is_none());
+
+    let (status, saved) = call(
+        Method::PUT,
+        "",
+        json!({"base_revision": 0, "yaml": default, "assignments": [pilot]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["assignments"], json!([pilot]));
+    let set = store.current_set().expect("published");
+    assert_eq!(set.revision(), 1);
+    assert_eq!(set.assignments()[0].name, "pilot");
+    assert_eq!(set.assignments()[0].config.revision, 1);
+
+    // A client that does not send the assignments keeps them.
+    let default = "programs:\n  claudeCode: {}\n";
+    let (status, saved) = call(
+        Method::PUT,
+        "",
+        json!({"base_revision": 1, "yaml": default}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["assignments"], json!([pilot]));
+
+    // One configuration, audited under its name.
+    let (_, read) = call(Method::GET, "/configs/pilot", json!(null)).await;
+    assert_eq!(read["match"], pilot["match"]);
+    assert_eq!(read["yaml"], pilot["yaml"]);
+    assert_eq!(read["revision"], 2);
+    let edit = json!({"base_revision": 2, "yaml": "programs: {}\n"});
+    let (status, saved) = call(Method::PUT, "/configs/pilot", edit.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["revision"], 3);
+    assert_eq!(saved["yaml"], default);
+    assert_eq!(saved["assignments"][0]["match"], pilot["match"]);
+    assert_eq!(saved["assignments"][0]["yaml"], "programs: {}\n");
+    let audit = database.list_audit_events(None, 1).await.unwrap();
+    assert_eq!(audit[0].event["target"]["id"], "pilot");
+
+    let (status, _) = call(Method::PUT, "/configs/pilot", edit).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for method in [Method::GET, Method::PUT] {
+        let (status, body) = call(
+            method,
+            "/configs/missing",
+            json!({"base_revision": 3, "yaml": default}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "config_not_found");
+    }
+
+    // History keeps each set; an empty list removes the assignments.
+    let (_, first) = call(Method::GET, "/revisions/1", json!(null)).await;
+    assert_eq!(first["assignments"], json!([pilot]));
+    let (_, saved) = call(
+        Method::PUT,
+        "",
+        json!({"base_revision": 3, "yaml": default, "assignments": []}),
+    )
+    .await;
+    assert_eq!(saved["revision"], 4);
+    assert_eq!(saved["changed"], true);
+    assert!(store.current_set().unwrap().assignments().is_empty());
+
+    // The whole set is bounded, not only each document.
+    let large = format!("# {}\n", "x".repeat(250 * 1024));
+    let assignments: Vec<_> = (0..5)
+        .map(|index| json!({"name": format!("n{index}"), "match": "true", "yaml": large}))
+        .collect();
+    let (status, _) = call(
+        Method::PUT,
+        "",
+        json!({"base_revision": 4, "yaml": default, "assignments": assignments}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     std::fs::remove_file(path).unwrap();
 }
 

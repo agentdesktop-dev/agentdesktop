@@ -1839,6 +1839,7 @@ code {
 }
 
 .config-editor,
+.config-set,
 .config-review,
 .config-conflict,
 .config-history {
@@ -1857,6 +1858,108 @@ code {
   justify-content: space-between;
   gap: 12px;
   border-bottom: 1px solid var(--border-soft);
+}
+
+.config-set h3 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.config-set header p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.config-set header .button {
+  gap: 7px;
+}
+
+.config-set-list {
+  max-height: 320px;
+  margin: 0;
+  padding: 4px 8px;
+  overflow: auto;
+  list-style: none;
+}
+
+.config-set-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 6px;
+  border-radius: 4px;
+}
+
+.config-set-list li:hover,
+.config-set-list li.selected {
+  background: var(--surface);
+}
+
+.config-set-select {
+  min-width: 0;
+  flex: 1;
+  padding: 9px 7px;
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 12px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.config-set-select strong {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.config-set-select > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-set-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.config-set-actions button {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.config-set-actions button:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.config-set-actions button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.config-set-select:focus-visible,
+.config-set-actions button:focus-visible {
+  outline: 2px solid var(--focus-border);
+  outline-offset: -2px;
+}
+
+.config-assignment {
+  padding: 13px 13px 0;
+  display: grid;
+  gap: 12px;
 }
 
 .config-tabs {
@@ -2067,6 +2170,21 @@ code {
   color: var(--red);
 }
 
+.config-diff-name {
+  margin: 12px 0 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.config-diff-name small {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.config-diff-order,
 .config-diff-empty,
 .config-history-empty {
   color: var(--muted);
@@ -2233,6 +2351,23 @@ code {
   gap: 14px;
   color: var(--muted);
   font-size: 11px;
+}
+
+.config-rollout > ul {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+  list-style: none;
+}
+
+.config-rollout li {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
 }
 
 .config-file-banner {

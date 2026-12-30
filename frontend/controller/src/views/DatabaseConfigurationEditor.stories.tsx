@@ -124,6 +124,7 @@ export const EditsAndSaves: Story = {
     );
     await expect(args.onSave).toHaveBeenCalledWith({
       base_revision: 7,
+      config: "default",
       yaml: "programs:\n  claudeCode: {}\n",
     });
     await expect(canvas.getByText("Revision 8 saved")).toBeVisible();
@@ -184,6 +185,7 @@ export const WarnsAboutOlderDaemonsWithoutBlocking: Story = {
     );
     await expect(args.onSave).toHaveBeenCalledWith({
       base_revision: 7,
+      config: "default",
       yaml: "programs: {}\n",
     });
   },
@@ -447,6 +449,7 @@ export const KeepsDraftAfterConflict: Story = {
     await reviewAndSave(canvas);
     await expect(args.onSave).toHaveBeenLastCalledWith({
       base_revision: 8,
+      config: "default",
       yaml: draftYaml,
     });
     await expect(await canvas.findByText("Revision 9 saved")).toBeVisible();
@@ -524,8 +527,156 @@ export const RestoresRevisionAsADraft: Story = {
     await reviewAndSave(canvas);
     await expect(args.onSave).toHaveBeenCalledWith({
       base_revision: 7,
+      config: "default",
       yaml: draftYaml,
     });
     await expect(await canvas.findByText("Revision 8 saved")).toBeVisible();
+  },
+};
+
+const pilot = {
+  name: "pilot",
+  match: 'device.labels.?ring.orValue("") == "pilot"',
+  yaml: "programs:\n  codex: {}\n",
+};
+const sales = {
+  name: "sales",
+  match: '"sales" in user.claims.?groups.orValue([])',
+  yaml: "programs: {}\n",
+};
+const assigned = { ...active, assignments: [pilot, sales] };
+const assignedDevices = ["pilot", "default", "default"].map((name, index) => ({
+  ...macDevice,
+  id: `device-${index}`,
+  daemon_config_name: name,
+  config_revision: 8,
+  config_state: index === 2 ? 2 : 1,
+}));
+
+export const SavesOneAssignedConfigurationByName: Story = {
+  args: {
+    active: assigned,
+    devices: assignedDevices,
+    onSave: fn<Save>(async () => ({ ...assigned, revision: 8 })),
+  },
+  play: async ({ args, canvas }) => {
+    await userEvent.click(canvas.getByRole("button", { name: /^pilot/ }));
+    await expect(draftEditor(canvas)).toHaveValue(pilot.yaml);
+    await expect(canvas.getByRole("textbox", { name: /Match/ })).toHaveValue(
+      pilot.match,
+    );
+    fireEvent.change(draftEditor(canvas), { target: { value: draftYaml } });
+    await reviewAndSave(canvas);
+    await expect(args.onSave).toHaveBeenCalledWith({
+      base_revision: 7,
+      config: "pilot",
+      yaml: draftYaml,
+    });
+    await expect(await canvas.findByText("Revision 8 saved")).toBeVisible();
+    await expect(canvas.queryByText("Unsaved")).not.toBeInTheDocument();
+    await expect(canvas.getByText("1 of 1 applied")).toBeVisible();
+    await expect(
+      canvas.getByText("1 of 2 applied, 1 failed or rejected"),
+    ).toBeVisible();
+  },
+};
+
+export const AddsReordersAndRemovesConfigurations: Story = {
+  args: { active: assigned, devices: assignedDevices },
+  play: async ({ args, canvas }) => {
+    await userEvent.click(canvas.getByRole("button", { name: /^sales/ }));
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Add configuration" }),
+    );
+    // A copy of the configuration that was open.
+    await expect(draftEditor(canvas)).toHaveValue(sales.yaml);
+    fireEvent.change(canvas.getByRole("textbox", { name: "Name" }), {
+      target: { value: "build-mac" },
+    });
+    fireEvent.change(canvas.getByRole("textbox", { name: /Match/ }), {
+      target: { value: 'device.hostname == "build-mac"' },
+    });
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Move build-mac up" }),
+    );
+    await userEvent.click(canvas.getByRole("button", { name: "Remove pilot" }));
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Review changes" }),
+    );
+    const added = canvas.getByRole("region", { name: "Changes to build-mac" });
+    await expect(added).toHaveTextContent("added");
+    await expect(added.querySelector(".removed")).toBeNull();
+    await expect(
+      canvas.getByRole("region", { name: "Changes to pilot" }),
+    ).toHaveTextContent("removed");
+    await expect(
+      canvas.queryByRole("region", { name: "Changes to sales" }),
+    ).not.toBeInTheDocument();
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Save configuration" }),
+    );
+    await expect(args.onSave).toHaveBeenCalledWith({
+      base_revision: 7,
+      yaml,
+      assignments: [
+        {
+          name: "build-mac",
+          match: 'device.hostname == "build-mac"',
+          yaml: sales.yaml,
+        },
+        sales,
+      ],
+    });
+  },
+};
+
+export const RestoresTheAssignmentsOfARevision: Story = {
+  args: {
+    active: assigned,
+    selectedRevision: 1,
+    selectedRevisionData: {
+      ...history[0],
+      revision: 1,
+      yaml,
+      assignments: [sales, pilot],
+    },
+  },
+  play: async ({ args, canvas }) => {
+    await userEvent.click(canvas.getByRole("button", { name: /^pilot/ }));
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Restore to draft" }),
+    );
+    // Still on the same configuration.
+    await expect(draftEditor(canvas)).toHaveValue(pilot.yaml);
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Review changes" }),
+    );
+    await expect(
+      canvas.getByText(
+        "New order of the existing configurations: sales, pilot",
+      ),
+    ).toBeVisible();
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Save configuration" }),
+    );
+    await expect(args.onSave).toHaveBeenCalledWith({
+      base_revision: 7,
+      yaml,
+      assignments: [sales, pilot],
+    });
+  },
+};
+
+export const ReadOnlyAssignments: Story = {
+  args: { active: assigned, devices: assignedDevices, canUpdate: false },
+  play: async ({ canvas }) => {
+    await userEvent.click(canvas.getByRole("button", { name: /^pilot/ }));
+    await expect(draftEditor(canvas)).toHaveAttribute("readonly");
+    await expect(canvas.getByRole("textbox", { name: "Name" })).toHaveAttribute(
+      "readonly",
+    );
+    await expect(
+      canvas.queryByRole("button", { name: "Add configuration" }),
+    ).not.toBeInTheDocument();
   },
 };
