@@ -1,4 +1,8 @@
-import { useTheme } from "@agentdesktop/ui";
+import {
+  type ProductVersion,
+  SidebarVersion,
+  useTheme,
+} from "@agentdesktop/ui";
 import agentdesktopLogo from "@brand/logo.svg";
 import agentdesktopLogoLight from "@brand/logo-light.svg";
 import agentdesktopMark from "@brand/mark.svg";
@@ -19,12 +23,15 @@ export interface DesktopShellProps {
   fullWidth: boolean;
   isRefreshing: boolean;
   notice: Notice;
-  onNavigate: (view: View) => void;
+  /** `section` scrolls the new view to that section. */
+  onNavigate: (view: View, section?: "about") => void;
   onRefresh: () => void;
   pageTitle: string;
   refreshError: string | null;
   /** Whether this device has controller usage to show. */
   showUsage?: boolean;
+  /** The app version; `null` while it loads. */
+  version?: ProductVersion | null;
   view: View;
 }
 
@@ -38,6 +45,7 @@ export function DesktopShell({
   pageTitle,
   refreshError,
   showUsage = false,
+  version = null,
   view,
 }: DesktopShellProps) {
   const { theme } = useTheme();
@@ -95,6 +103,10 @@ export function DesktopShell({
               <span className="desktop-nav-label">Settings</span>
             </button>
           </nav>
+          <SidebarVersion
+            version={version}
+            onOpen={() => onNavigate("settings", "about")}
+          />
         </aside>
       ) : null}
 

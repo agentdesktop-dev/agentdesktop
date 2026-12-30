@@ -13,6 +13,10 @@ export interface Settings {
 export interface Bootstrap {
   settings: Settings;
   version: string;
+  /** Full commit sha; empty when the build had no git. */
+  commit: string;
+  /** Commit date as `YYYY-MM-DD`; empty when the build had no git. */
+  commitDate: string;
   platform: string;
 }
 

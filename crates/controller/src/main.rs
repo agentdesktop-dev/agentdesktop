@@ -5,7 +5,7 @@ use agentdesktop_core::{DEFAULT_CONTROLLER_CONFIG_PATH, config, telemetry};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(about = "Agentdesktop fleet controller")]
+#[command(about = "Agentdesktop fleet controller", version = agentdesktop_controller::BUILD_VERSION)]
 struct Args {
     /// Path to the controller YAML configuration file.
     #[arg(long, default_value = DEFAULT_CONTROLLER_CONFIG_PATH)]

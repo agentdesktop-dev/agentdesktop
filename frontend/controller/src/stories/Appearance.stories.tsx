@@ -249,8 +249,13 @@ export const WorksWhenStorageIsBlocked: Story = {
       "data-theme",
       "dark",
     );
-    await expect(canvas.getByRole("status")).toHaveTextContent(
-      "This browser couldn’t save your preference.",
-    );
+    // The About card has its own Copy status, so find this one by its text.
+    await expect(
+      canvas
+        .getByText("This browser couldn’t save your preference.", {
+          exact: false,
+        })
+        .closest("[role=status]"),
+    ).not.toBeNull();
   },
 };

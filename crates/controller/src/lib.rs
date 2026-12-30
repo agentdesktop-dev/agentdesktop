@@ -15,6 +15,9 @@ pub mod service;
 mod telemetry_retention;
 pub mod usage;
 
+/// Version reported by the settings API and `--version`, embedded by build.rs.
+pub const BUILD_VERSION: &str = env!("AGENTDESKTOP_BUILD_VERSION");
+
 /// Makes aws-lc-rs rustls's process-wide crypto provider, unless one is
 /// already installed. Call it before building any TLS configuration that uses
 /// the process default.

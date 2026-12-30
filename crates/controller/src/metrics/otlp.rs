@@ -42,6 +42,7 @@ pub(super) fn resource(
 ) -> Resource {
     let mut builder = Resource::builder_empty()
         .with_attribute(KeyValue::new("service.name", "agentdesktop-controller"))
+        // Not the build version, which would start new series on every commit.
         .with_attribute(KeyValue::new("service.version", agentdesktop_core::VERSION))
         .with_detectors(detectors);
     if let Some(name) = service_name_env.filter(|name| !name.is_empty()) {

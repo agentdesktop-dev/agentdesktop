@@ -3,7 +3,7 @@ import { expect, fireEvent, spyOn, userEvent, waitFor } from "storybook/test";
 
 import { App } from "./App";
 import { navigate } from "./router";
-import { macDevice } from "./stories/fixtures";
+import { controllerSettings, macDevice } from "./stories/fixtures";
 import type { ActiveDaemonConfig, AdminSession } from "./types";
 
 const session: AdminSession = {
@@ -32,6 +32,7 @@ let reported = false;
 let devicesFail = false;
 let activeRequests = 0;
 let deviceRequests = 0;
+let settingsRequests = 0;
 
 const meta = {
   title: "Controller/Configuration page",
@@ -46,6 +47,7 @@ const meta = {
     devicesFail = false;
     activeRequests = 0;
     deviceRequests = 0;
+    settingsRequests = 0;
     const interval = globalThis.setInterval.bind(globalThis);
     const timer = spyOn(globalThis, "setInterval").mockImplementation(
       (handler, timeout, ...args) =>
@@ -55,6 +57,12 @@ const meta = {
       async (input, init) => {
         const path = new URL(String(input), window.location.origin).pathname;
         if (path === "/auth/session") return Response.json(session);
+        if (path === "/api/v1/settings") {
+          settingsRequests += 1;
+          return session.permissions?.includes("settings.read") === false
+            ? Response.json({ error: "forbidden" }, { status: 403 })
+            : Response.json(controllerSettings);
+        }
         if (path === "/api/v1/devices") {
           deviceRequests += 1;
           if (devicesFail) {
@@ -168,5 +176,24 @@ export const GuardsBackAndForward: Story = {
     } finally {
       confirm.mockRestore();
     }
+  },
+};
+
+export const SkipsVersionWithoutSettingsPermission: Story = {
+  beforeEach: () => {
+    session.permissions = ["daemon-config.read", "devices.list"];
+    return () => {
+      delete session.permissions;
+    };
+  },
+  play: async ({ canvas }) => {
+    await canvas.findByRole("textbox", { name: "Daemon configuration YAML" });
+    await expect(settingsRequests).toBe(0);
+    await expect(canvas.queryByRole("button", { name: /^Version/ })).toBeNull();
+    await expect(canvas.queryByRole("alert")).toBeNull();
+    // Settings still asks for itself, so its 403 shows only there.
+    navigate("/settings");
+    await waitFor(() => expect(settingsRequests).toBe(1));
+    await expect(await canvas.findByRole("alert")).toBeVisible();
   },
 };

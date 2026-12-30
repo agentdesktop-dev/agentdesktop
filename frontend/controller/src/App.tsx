@@ -1,4 +1,4 @@
-import type { UsageDimension } from "@agentdesktop/ui";
+import { parseProductVersion, type UsageDimension } from "@agentdesktop/ui";
 import { useEffect, useRef, useState } from "react";
 
 import { useApi } from "./api";
@@ -8,7 +8,7 @@ import { SessionScreen } from "./components/SessionScreen";
 import { ErrorState, NotFound, PageSkeleton } from "./components/ViewStates";
 import { readDeviceQuery, writeDeviceQuery } from "./deviceFilters";
 import type { ControllerExtension } from "./extensions";
-import { navigate, usePath } from "./router";
+import { navigate, type RouteLocation, useLocation } from "./router";
 import type {
   ActiveDaemonConfig,
   AuditPage as AuditPageData,
@@ -49,7 +49,7 @@ function AuthenticatedApp({
 }: {
   extensions: ControllerExtension[];
 }) {
-  const path = usePath();
+  const location = useLocation();
   const auth = useAuth();
 
   if (auth.loading || auth.error || !auth.session?.authenticated) {
@@ -62,10 +62,38 @@ function AuthenticatedApp({
     );
   }
 
+  return <ControllerFrame location={location} extensions={extensions} />;
+}
+
+/** The signed-in app. Settings load once here for the sidebar version and the Settings page. */
+function ControllerFrame({
+  location,
+  extensions,
+}: {
+  location: RouteLocation;
+  extensions: ControllerExtension[];
+}) {
+  const { path } = location;
+  const auth = useAuth();
+  // Without settings.read the version stays unknown, so no page shows a 403 notice for it.
+  const canReadSettings = auth.session?.permissions
+    ? auth.session.permissions.includes("settings.read")
+    : true;
+  const settings = useApi<ControllerSettings>(
+    canReadSettings ? "/api/v1/settings" : null,
+  );
+  const version = settings.loading
+    ? null
+    : parseProductVersion(settings.data?.version);
+  // A key is 0 on a fresh page load, so add 1 to always request a scroll.
+  const aboutScrollRequest =
+    location.hash === "#about" ? location.key + 1 : undefined;
+
   return (
     <ControllerShell
       path={path}
-      session={auth.session}
+      version={version}
+      session={auth.session ?? undefined}
       onLogout={auth.logout}
       onRefresh={() => window.location.reload()}
       extensions={extensions.filter((extension) =>
@@ -84,17 +112,28 @@ function AuthenticatedApp({
           </button>
         </div>
       )}
-      <ControllerRoute path={path} extensions={extensions} />
+      <ControllerRoute
+        path={path}
+        extensions={extensions}
+        settings={settings}
+        aboutScrollRequest={aboutScrollRequest}
+      />
     </ControllerShell>
   );
 }
 
+type SettingsQuery = ReturnType<typeof useApi<ControllerSettings>>;
+
 function ControllerRoute({
   path,
   extensions,
+  settings,
+  aboutScrollRequest,
 }: {
   path: string;
   extensions: ControllerExtension[];
+  settings: SettingsQuery;
+  aboutScrollRequest?: number;
 }) {
   const { session } = useAuth();
   const extension = extensions.find((extension) => extension.path === path);
@@ -116,7 +155,11 @@ function ControllerRoute({
   if (path === "/configuration") return <ConfigurationPage />;
   if (path === "/usage") return <UsagePage />;
   if (path === "/audit") return <AuditPage />;
-  if (path === "/settings") return <SettingsPage />;
+  if (path === "/settings") {
+    return (
+      <SettingsPage query={settings} aboutScrollRequest={aboutScrollRequest} />
+    );
+  }
   return <NotFound />;
 }
 
@@ -519,15 +562,26 @@ function ConfigurationPage() {
   return <ConfigurationView initialConfig={query.data.config} />;
 }
 
-function SettingsPage() {
+function SettingsPage({
+  query,
+  aboutScrollRequest,
+}: {
+  query: SettingsQuery;
+  aboutScrollRequest?: number;
+}) {
   const { session } = useAuth();
-  const query = useApi<ControllerSettings>("/api/v1/settings");
+  // When the shared request was skipped, this page asks for itself and shows the error.
+  const own = useApi<ControllerSettings>(
+    query.path === null ? "/api/v1/settings" : null,
+  );
+  const settings = query.path === null ? own : query;
   return (
     <SettingsView
       authMode={session?.mode}
-      data={query.data}
-      loading={query.loading}
-      error={query.error}
+      data={settings.data}
+      loading={settings.loading}
+      error={settings.error}
+      aboutScrollRequest={aboutScrollRequest}
     />
   );
 }

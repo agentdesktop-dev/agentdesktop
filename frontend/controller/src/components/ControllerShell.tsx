@@ -1,4 +1,8 @@
-import { useTheme } from "@agentdesktop/ui";
+import {
+  type ProductVersion,
+  SidebarVersion,
+  useTheme,
+} from "@agentdesktop/ui";
 import agentdesktopLogo from "@brand/logo.svg";
 import agentdesktopLogoLight from "@brand/logo-light.svg";
 import agentdesktopMark from "@brand/mark.svg";
@@ -13,7 +17,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import type { ControllerExtension } from "../extensions";
-import { Link } from "../router";
+import { Link, navigate } from "../router";
 import type { AdminSession } from "../types";
 
 const navigation: Array<{
@@ -42,6 +46,7 @@ export function ControllerShell({
   session,
   onLogout,
   extensions = [],
+  version = null,
 }: {
   children: ReactNode;
   onRefresh: () => void;
@@ -49,6 +54,8 @@ export function ControllerShell({
   session?: AdminSession;
   onLogout?: () => Promise<void>;
   extensions?: ControllerExtension[];
+  /** The controller version; `null` while it loads. */
+  version?: ProductVersion | null;
 }) {
   const { theme } = useTheme();
   const [loggingOut, setLoggingOut] = useState(false);
@@ -99,6 +106,10 @@ export function ControllerShell({
             );
           })}
         </nav>
+        <SidebarVersion
+          version={version}
+          onOpen={() => navigate("/settings#about")}
+        />
       </aside>
 
       <main className="main-area">

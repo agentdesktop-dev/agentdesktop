@@ -18,6 +18,10 @@
   --nav-active: #e6e6e3;
   --border: #d8dee4;
   --border-soft: #eaeef2;
+  /* Hover is half way between the resting surface and --nav-active (pressed). */
+  --card-hover-half: #f3f3f1;
+  --chip-hover: #eeefee;
+  --chip-hover-text: #3b4249;
 
   /* Text accents are independent of fills with a white foreground. */
   --accent: #5f43b2;
@@ -50,6 +54,7 @@
 
   /* Keep the existing light badge, notice, and icon treatments. */
   --green: #1a7f4b;
+  --success-strong: #156a3f;
   --success-soft: #eaf7ef;
   --success-notice-surface: #f1f8f4;
   --success-badge-surface: #f1faf4;
@@ -89,6 +94,9 @@
   --theme-dark-nav-active: #393641;
   --theme-dark-border: #454954;
   --theme-dark-border-soft: #353941;
+  --theme-dark-card-hover-half: #2e2e36;
+  --theme-dark-chip-hover: #32323a;
+  --theme-dark-chip-hover-text: #ccd0d8;
   --theme-dark-accent: #c2adeb;
   --theme-dark-accent-hover: #d3c1f2;
   --theme-dark-accent-strong: #d9cced;
@@ -142,6 +150,9 @@
   --nav-active: var(--theme-dark-nav-active);
   --border: var(--theme-dark-border);
   --border-soft: var(--theme-dark-border-soft);
+  --card-hover-half: var(--theme-dark-card-hover-half);
+  --chip-hover: var(--theme-dark-chip-hover);
+  --chip-hover-text: var(--theme-dark-chip-hover-text);
   --accent: var(--theme-dark-accent);
   --accent-hover: var(--theme-dark-accent-hover);
   --accent-strong: var(--theme-dark-accent-strong);
@@ -166,6 +177,7 @@
   --danger-button-hover: var(--theme-dark-danger-button-hover);
   --danger-button-hover-strong: var(--theme-dark-danger-button-hover);
   --green: var(--theme-dark-green);
+  --success-strong: var(--theme-dark-green);
   --success-soft: var(--theme-dark-success-soft);
   --success-notice-surface: var(--theme-dark-success-subtle);
   --success-badge-surface: var(--theme-dark-success-subtle);
@@ -209,6 +221,9 @@
     --nav-active: var(--theme-dark-nav-active);
     --border: var(--theme-dark-border);
     --border-soft: var(--theme-dark-border-soft);
+    --card-hover-half: var(--theme-dark-card-hover-half);
+    --chip-hover: var(--theme-dark-chip-hover);
+    --chip-hover-text: var(--theme-dark-chip-hover-text);
     --accent: var(--theme-dark-accent);
     --accent-hover: var(--theme-dark-accent-hover);
     --accent-strong: var(--theme-dark-accent-strong);
@@ -233,6 +248,7 @@
     --danger-button-hover: var(--theme-dark-danger-button-hover);
     --danger-button-hover-strong: var(--theme-dark-danger-button-hover);
     --green: var(--theme-dark-green);
+    --success-strong: var(--theme-dark-green);
     --success-soft: var(--theme-dark-success-soft);
     --success-notice-surface: var(--theme-dark-success-subtle);
     --success-badge-surface: var(--theme-dark-success-subtle);

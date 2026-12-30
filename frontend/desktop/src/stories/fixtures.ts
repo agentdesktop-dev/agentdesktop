@@ -13,6 +13,8 @@ import type {
 export const bootstrap: Bootstrap = {
   settings: { openOnStartup: true, colorMode: "system" },
   version: "0.1.0",
+  commit: "50e84d1759eb8869f2e61d4b2a7a4a07a9af8473",
+  commitDate: "2026-12-03",
   platform: "macos",
 };
 

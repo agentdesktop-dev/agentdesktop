@@ -62,6 +62,8 @@ p {
   color: var(--foreground-secondary);
   background: var(--sidebar);
   border-right: 1px solid var(--border);
+  /* Above the page so the version tooltip is never hidden behind it. */
+  z-index: 10;
 }
 
 .desktop-brand {
@@ -83,10 +85,13 @@ p {
 }
 
 .desktop-nav {
+  min-height: 0;
   margin-top: 22px;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
 }
 
 .desktop-nav button {
@@ -112,6 +117,12 @@ p {
   color: var(--ink);
   background: var(--nav-active);
   font-weight: 600;
+}
+
+/* Inset, because the scrolling nav clips anything drawn outside an item. */
+.desktop-nav button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .desktop-main {
@@ -1082,13 +1093,13 @@ p {
   }
 
   .desktop-sidebar {
-    position: static;
+    position: relative;
     width: 100%;
     min-height: 56px;
     padding: 8px 12px;
     flex-direction: row;
     align-items: center;
-    justify-content: space-between;
+    gap: 12px;
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
@@ -1120,14 +1131,32 @@ p {
 
   .desktop-nav {
     margin-top: 0;
+    flex: none;
     flex-direction: row;
     gap: 2px;
+    overflow: visible;
   }
 
   .desktop-nav button {
     min-height: 40px;
     padding: 0 7px;
     gap: 6px;
+  }
+
+  /* The version sits at the right end of the top bar, with its tooltip below.
+     Scoped to the sidebar to win over the shared stylesheet, which loads later. */
+  .desktop-sidebar .sidebar-version {
+    container-type: inline-size;
+    flex: 1 1 0;
+    padding: 0;
+    justify-content: flex-end;
+  }
+
+  .desktop-sidebar .version-tooltip {
+    top: calc(100% + 6px);
+    right: 0;
+    bottom: auto;
+    left: auto;
   }
 
   .desktop-main {

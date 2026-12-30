@@ -1,4 +1,9 @@
-import { AppearancePreference, CardHeader } from "@agentdesktop/ui";
+import {
+  AboutVersion,
+  AppearancePreference,
+  CardHeader,
+  parseProductVersion,
+} from "@agentdesktop/ui";
 
 import { ErrorState, PageSkeleton } from "../components/ViewStates";
 import type { ControllerSettings } from "../types";
@@ -8,11 +13,14 @@ export function SettingsView({
   loading = false,
   error,
   authMode,
+  aboutScrollRequest,
 }: {
   data?: ControllerSettings | null;
   loading?: boolean;
   error?: string | null;
   authMode?: "local" | "authenticated";
+  /** Each new value scrolls to the About card. */
+  aboutScrollRequest?: number;
 }) {
   return (
     <div className="stack">
@@ -36,12 +44,6 @@ export function SettingsView({
         <ErrorState message={error} />
       ) : (
         <section className="settings-list">
-          <div className="setting-row">
-            <div>
-              <strong>Controller version</strong>
-              <span>{data.version}</span>
-            </div>
-          </div>
           <SettingRow
             title="Fleet API"
             description={data.fleet_listen}
@@ -88,6 +90,13 @@ export function SettingsView({
           </span>
         </div>
       </section>
+      {/* Outside the loading branch so the scroll target exists right away. */}
+      <AboutVersion
+        version={loading ? null : parseProductVersion(data?.version)}
+        commit={data?.commit}
+        commitDate={data?.commit_date}
+        scrollRequest={aboutScrollRequest}
+      />
     </div>
   );
 }
