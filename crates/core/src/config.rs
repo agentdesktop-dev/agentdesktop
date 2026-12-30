@@ -150,6 +150,12 @@ pub struct ControllerLimits {
     /// in this list; their paths may change freely. Omit to allow any origin;
     /// an empty list allows no gateway.
     ///
+    /// Listing an `http://` origin is also the only way to let the controller
+    /// point `llmGateway.url` or `proxyUrl` at plain HTTP on a host that is not
+    /// loopback, such as an in-cluster service without client-originated TLS: gateway
+    /// credentials are then sent to it in cleartext. Without it, such a
+    /// configuration is refused even when this list is unset.
+    ///
     /// This does not cover URLs in programs' free-form settings, such as
     /// Claude Code `env.ANTHROPIC_BASE_URL` or a base URL in a Codex
     /// `managedConfig`.
@@ -179,20 +185,39 @@ impl ControllerLimits {
 
     /// Checks a controller-delivered configuration against these limits. A
     /// violation is an [`OutsideControllerLimits`] error.
+    ///
+    /// Plain HTTP `llmGateway.url` and `proxyUrl` values for a non-loopback
+    /// host are refused unless their exact `http://` origin is listed in
+    /// `allowedGatewayOrigins`, also when that list is unset, so the
+    /// controller cannot send gateway credentials in cleartext on its own.
     pub fn check(&self, config: &DaemonConfig) -> anyhow::Result<()> {
-        let (Some(allowed), Some(gateway)) = (&self.allowed_gateway_origins, &config.llm_gateway)
-        else {
+        let Some(gateway) = &config.llm_gateway else {
             return Ok(());
         };
-        let mut urls = vec![("llmGateway.url", &gateway.url)];
-        if let Some(proxy_url) = &gateway.proxy_url {
-            urls.push(("llmGateway.proxyUrl", proxy_url));
+        let listed = |url: &Url| {
+            self.allowed_gateway_origins
+                .iter()
+                .flatten()
+                .any(|origin| origin.origin() == url.origin())
+        };
+        for (field, url) in gateway_credential_urls(gateway) {
+            if is_plain_http_to_remote_host(url) && !listed(url) {
+                return Err(OutsideControllerLimits(format!(
+                    "{field} uses plain HTTP to a host that is not loopback; use HTTPS, or list {} in daemon.controllerLimits.allowedGatewayOrigins",
+                    url.origin().ascii_serialization()
+                ))
+                .into());
+            }
         }
+        if self.allowed_gateway_origins.is_none() {
+            return Ok(());
+        }
+        let mut urls = gateway_credential_urls(gateway);
         if let Some(LlmGatewayAuthentication::Oidc { issuer, .. }) = &gateway.authentication {
             urls.push(("llmGateway.authentication.issuer", issuer));
         }
         for (field, url) in urls {
-            if !allowed.iter().any(|origin| origin.origin() == url.origin()) {
+            if !listed(url) {
                 return Err(OutsideControllerLimits(format!(
                     "{field} origin {} is not in daemon.controllerLimits.allowedGatewayOrigins",
                     url.origin().ascii_serialization()
@@ -388,6 +413,9 @@ pub struct LlmGatewayConfig {
     /// Base HTTP or HTTPS URL of the LLM gateway.
     ///
     /// The URL must include a host and cannot include credentials, a query, or a fragment.
+    /// Plain HTTP is accepted for a loopback host, and for another host only in
+    /// a controller-delivered configuration whose `http://` origin is listed in
+    /// the device's `daemon.controllerLimits.allowedGatewayOrigins`.
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub url: Url,
     /// Authentication mechanism used when connecting to this gateway.
@@ -706,6 +734,11 @@ pub struct ControllerConfig {
     /// Audit log of management actions, permission denials, device enrollment and certificate renewal.
     #[serde(default)]
     pub audit: ControllerAuditConfig,
+    /// How the controller stores the telemetry events devices send (`telemetry.events` in the daemon configuration).
+    ///
+    /// With both `deviceRateLimit` and `retention` unset (the default), an enrolled device can store events as fast as its `Connect` stream allows (`fleetListener.limits.deviceMessageBurst` and `deviceMessageRefill`), and they are kept forever, so a device can grow the telemetry table without bound.
+    #[serde(default)]
+    pub telemetry: ControllerTelemetryConfig,
     /// TLS identities used by the device-facing fleet API.
     ///
     /// A string selects a directory containing `controller.pem`,
@@ -1243,6 +1276,62 @@ pub enum ControllerAuditStream {
     Stdout,
     /// No stream. Only the database keeps records, so a SIEM gets nothing and `action.attempted` is not recorded.
     None,
+}
+
+/// How the controller stores telemetry events from devices.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerTelemetryConfig {
+    /// Telemetry events the controller stores from one device: up to `burst` at once, then one more every `refill`. Events over the limit are dropped, and a warning says how many. Not limited when unset (the default).
+    ///
+    /// Only events the controller would otherwise store count: those the configuration it sent the device collects. A device's budget survives reconnects, but each controller replica keeps its own: with several replicas, a device that reconnects to another one can store up to that many times the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_rate_limit: Option<ControllerTelemetryRateLimit>,
+    /// How long the controller keeps a telemetry event after storing it, such as `90days`. An hourly task deletes older events. Kept forever when unset (the default).
+    ///
+    /// Age counts from when the controller stored the event, not the time the device reported. Events stored before the controller recorded that time count as stored when the controller was upgraded.
+    #[serde(
+        default,
+        with = "crate::serdes::duration::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub retention: Option<Duration>,
+}
+
+/// A per-device token bucket for telemetry events.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerTelemetryRateLimit {
+    /// Telemetry events one device may send in a burst, after which it may send one more every `refill`.
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub burst: u32,
+    /// Time for a device to get back one telemetry event, such as `1s`.
+    #[serde(with = "crate::serdes::duration")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub refill: Duration,
+}
+
+impl ControllerTelemetryConfig {
+    /// Fails when a setting is zero: a zero burst would drop every event, a
+    /// zero refill would turn the limit off, and a zero retention would delete
+    /// every event.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(limit) = &self.device_rate_limit {
+            if limit.burst == 0 {
+                anyhow::bail!("telemetry.deviceRateLimit.burst must be greater than zero");
+            }
+            if limit.refill.is_zero() {
+                anyhow::bail!("telemetry.deviceRateLimit.refill must be greater than zero");
+            }
+        }
+        if self.retention.is_some_and(|retention| retention.is_zero()) {
+            anyhow::bail!("telemetry.retention must be greater than zero");
+        }
+        Ok(())
+    }
 }
 
 /// TLS configuration for the fleet API and device certificate issuer.
@@ -2040,6 +2129,17 @@ pub fn load_daemon(path: &Path) -> anyhow::Result<DaemonConfig> {
 /// here.
 fn parse_daemon_file(contents: &str) -> anyhow::Result<DaemonConfig> {
     let config = parse_local_daemon(contents)?;
+    // allowedGatewayOrigins limits the controller, so it cannot open up
+    // plain HTTP for a gateway set here.
+    if let Some(gateway) = &config.llm_gateway {
+        for (field, url) in gateway_credential_urls(gateway) {
+            if is_plain_http_to_remote_host(url) {
+                anyhow::bail!(
+                    "{field} in the local configuration must use HTTPS or a loopback host; plain HTTP to another host is not supported"
+                );
+            }
+        }
+    }
     if config.controller.is_none() && !config.telemetry.is_empty() {
         anyhow::bail!(
             "telemetry requires a controller; a daemon without one has nowhere to send the events"
@@ -2227,6 +2327,7 @@ pub fn parse_controller(contents: &str) -> anyhow::Result<ControllerConfig> {
         }
     }
     config.fleet_listener.limits.validate()?;
+    config.telemetry.validate()?;
     let admin = &config.admin_listener.limits;
     let gateway = &config.gateway_listener.limits;
     let metrics = config
@@ -2748,6 +2849,22 @@ fn validate_daemon(
 
 fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// The gateway URLs that gateway credentials (controller JWTs, OIDC tokens,
+/// subscription and GitHub tokens) are sent to, with their field names.
+fn gateway_credential_urls(gateway: &LlmGatewayConfig) -> Vec<(&'static str, &Url)> {
+    let mut urls = vec![("llmGateway.url", &gateway.url)];
+    if let Some(proxy_url) = &gateway.proxy_url {
+        urls.push(("llmGateway.proxyUrl", proxy_url));
+    }
+    urls
+}
+
+/// Returns whether `url` sends gateway credentials in cleartext over the
+/// network: plain HTTP to a host that is not loopback.
+fn is_plain_http_to_remote_host(url: &Url) -> bool {
+    url.scheme() == "http" && !url.host_str().is_some_and(is_loopback)
 }
 
 /// Returns whether a caller-provided LLM gateway client identifier is valid.
@@ -4167,6 +4284,83 @@ oidc:
     }
 
     #[test]
+    fn controller_telemetry_rate_limit_is_off_by_default_and_rejects_zero() {
+        let base = r#"
+tls: /etc/agentdesktop/tls
+oidc:
+  issuer: https://idp.example.com
+  clientId: agentdesktop
+"#;
+        assert_eq!(
+            parse_controller(base).expect("defaults").telemetry,
+            super::ControllerTelemetryConfig::default()
+        );
+        assert!(
+            parse_controller(base)
+                .unwrap()
+                .telemetry
+                .device_rate_limit
+                .is_none()
+        );
+
+        let limit = parse_controller(&format!(
+            "{base}telemetry:\n  deviceRateLimit:\n    burst: 100\n    refill: 2s\n"
+        ))
+        .expect("configured limit")
+        .telemetry
+        .device_rate_limit
+        .expect("limit set");
+        assert_eq!(limit.burst, 100);
+        assert_eq!(limit.refill, std::time::Duration::from_secs(2));
+
+        for (field, document) in [
+            ("burst", "burst: 0\n    refill: 1s"),
+            ("refill", "burst: 1\n    refill: 0s"),
+        ] {
+            let error = parse_controller(&format!(
+                "{base}telemetry:\n  deviceRateLimit:\n    {document}\n"
+            ))
+            .expect_err(field);
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("telemetry.deviceRateLimit.{field} ")),
+                "{field}: {error}"
+            );
+        }
+        assert!(
+            parse_controller(&format!(
+                "{base}telemetry:\n  deviceRateLimit:\n    burst: 1\n"
+            ))
+            .is_err(),
+            "a burst needs a refill"
+        );
+    }
+
+    #[test]
+    fn controller_telemetry_retention_is_off_by_default_and_rejects_zero() {
+        let base = r#"
+tls: /etc/agentdesktop/tls
+oidc:
+  issuer: https://idp.example.com
+  clientId: agentdesktop
+"#;
+        assert_eq!(parse_controller(base).unwrap().telemetry.retention, None);
+        assert_eq!(
+            parse_controller(&format!("{base}telemetry:\n  retention: 90days\n"))
+                .unwrap()
+                .telemetry
+                .retention,
+            Some(std::time::Duration::from_secs(90 * 24 * 60 * 60))
+        );
+        let error = parse_controller(&format!("{base}telemetry:\n  retention: 0s\n")).unwrap_err();
+        assert!(
+            error.to_string().contains("telemetry.retention "),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn rejects_an_invalid_llm_gateway_url() {
         let error = parse_daemon(
             r#"
@@ -4202,6 +4396,80 @@ llmGateway:
             .expect_err(proxy_url);
             assert!(error.to_string().contains(message), "{proxy_url}: {error}");
         }
+    }
+
+    #[test]
+    fn gateway_urls_use_https_or_loopback_in_every_configuration() {
+        let local = |extra: &str| super::parse_daemon_file(&format!("llmGateway:\n{extra}"));
+        let pushed = |extra: &str| parse_daemon(&format!("llmGateway:\n{extra}")).unwrap();
+        let no_limits = super::ControllerLimits::default();
+        let https =
+            "  url: https://gateway.example.com\n  proxyUrl: https://gateway.example.com/proxy\n";
+        local(https).unwrap();
+        no_limits.check(&pushed(https)).unwrap();
+        for host in ["127.0.0.1:4000", "localhost:4000", "[::1]:4000"] {
+            let loopback = format!("  url: http://{host}\n  proxyUrl: http://{host}/proxy\n");
+            local(&loopback).expect(host);
+            no_limits.check(&pushed(&loopback)).expect(host);
+        }
+        for (extra, field) in [
+            (
+                "  url: http://gateway.example.com\n  proxyUrl: https://gateway.example.com\n",
+                "llmGateway.url",
+            ),
+            (
+                "  url: https://gateway.example.com\n  proxyUrl: http://gateway.example.com\n",
+                "llmGateway.proxyUrl",
+            ),
+        ] {
+            // Standalone: allowedGatewayOrigins limits only the controller,
+            // so nothing opens up plain HTTP for a local gateway.
+            let error = local(extra).expect_err(extra);
+            assert!(
+                error.to_string().contains(&format!(
+                    "{field} in the local configuration must use HTTPS or a loopback host"
+                )),
+                "{extra}: {error}"
+            );
+            let error = super::parse_daemon_file(&format!(
+                "daemon:\n  controllerLimits:\n    allowedGatewayOrigins: [http://gateway.example.com, https://gateway.example.com]\nllmGateway:\n{extra}"
+            ))
+            .expect_err(extra);
+            assert!(error.to_string().contains(field), "{extra}: {error}");
+
+            // Pushed: refused without limits and when the http:// origin is
+            // not listed, accepted when it is.
+            let config = pushed(extra);
+            for limits in [no_limits.clone(), limits("[https://gateway.example.com]")] {
+                let error = limits.check(&config).expect_err(extra);
+                assert!(
+                    error
+                        .downcast_ref::<super::OutsideControllerLimits>()
+                        .is_some()
+                        && error.to_string().starts_with(&format!(
+                            "{field} uses plain HTTP to a host that is not loopback"
+                        )),
+                    "{extra}: {error}"
+                );
+            }
+            limits("[http://gateway.example.com, https://gateway.example.com]")
+                .check(&config)
+                .expect(extra);
+        }
+        // The listed origin is exact: another port is not covered.
+        let other_port = pushed("  url: http://gateway.example.com:8080\n");
+        assert!(
+            limits("[http://gateway.example.com]")
+                .check(&other_port)
+                .is_err()
+        );
+        // The scheme's default port is the same origin, written or not.
+        limits("[http://gateway.example.com]")
+            .check(&pushed("  url: http://gateway.example.com:80/v1\n"))
+            .expect("explicit default port");
+        limits("[http://gateway.example.com:80]")
+            .check(&pushed("  url: http://gateway.example.com/v1\n"))
+            .expect("implicit default port");
     }
 
     #[test]

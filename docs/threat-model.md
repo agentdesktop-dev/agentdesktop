@@ -218,7 +218,7 @@ become configurable later.
 | --- | --- |
 | 1. No code execution | Not started. |
 | 2. No lowered guardrails | Not started. |
-| 3. Gateway origin pin | Partial. `allowedGatewayOrigins` checks `llmGateway.url`, `proxyUrl`, and the OIDC issuer. Base URLs and endpoints in programs' free-form settings are not checked. |
+| 3. Gateway origin pin | Partial. `allowedGatewayOrigins` checks `llmGateway.url`, `proxyUrl`, and the OIDC issuer. A plain-HTTP `url` or `proxyUrl` on a host that is not loopback is refused unless its `http://` origin is listed, even when the list is unset. Base URLs and endpoints in programs' free-form settings are not checked. |
 | 4. Local policy is out of reach | Holds. |
 | 5. Limits apply to the cached configuration | Holds for the checks that exist. |
 | 6. Refusals are visible | Holds for the checks that exist. |
@@ -270,4 +270,11 @@ These remain even when the goals above are met:
 - **Telemetry can carry tool input.** `telemetry.events` is
   controller-settable, and `tool.use.input` sends tool arguments, such as
   commands and file contents (up to 256 KiB per event), to the controller.
-  This is exfiltration to the controller itself.
+  This is exfiltration to the controller itself. The controller stores
+  only the events its configuration collects, and tool inputs of up to
+  64 KiB.
+- **A device can grow the telemetry table.** Unless the controller
+  configuration sets `telemetry.deviceRateLimit`, an enrolled device can
+  store collected telemetry events as fast as its `Connect` stream allows,
+  and unless it sets `telemetry.retention`, they are kept forever. Both are
+  off by default, so a device can grow the telemetry table without bound.
