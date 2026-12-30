@@ -2100,10 +2100,46 @@ pub struct OmpConfig {
     pub models: BTreeMap<String, serde_json::Value>,
     /// oh-my-pi API dialect for the managed provider. Defaults to `anthropic-messages`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<String>,
+    pub api: Option<OmpApi>,
     /// Arbitrary values merged into oh-my-pi's `config.yml`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_config: BTreeMap<String, serde_json::Value>,
+}
+
+/// API dialect oh-my-pi uses for the managed LLM gateway provider.
+///
+/// oh-my-pi rejects the whole `models.yml`, including the user's own
+/// providers, when it does not know a provider's `api`. These are its chat
+/// dialects; the ones only some of its versions accept are left out.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum OmpApi {
+    #[default]
+    AnthropicMessages,
+    OpenaiCompletions,
+    OpenaiResponses,
+    OpenaiCodexResponses,
+    AzureOpenaiResponses,
+    BedrockConverseStream,
+    GoogleGenerativeAi,
+    GoogleVertex,
+}
+
+impl OmpApi {
+    /// The name oh-my-pi uses in `models.yml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::OpenaiCompletions => "openai-completions",
+            Self::OpenaiResponses => "openai-responses",
+            Self::OpenaiCodexResponses => "openai-codex-responses",
+            Self::AzureOpenaiResponses => "azure-openai-responses",
+            Self::BedrockConverseStream => "bedrock-converse-stream",
+            Self::GoogleGenerativeAi => "google-generative-ai",
+            Self::GoogleVertex => "google-vertex",
+        }
+    }
 }
 
 /// Upstream authentication selected by a managed agent.
@@ -2887,7 +2923,8 @@ fn is_true(value: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DaemonConfig, LlmGatewayAuthentication, load_controller, parse_controller, parse_daemon,
+        DaemonConfig, LlmGatewayAuthentication, OmpApi, load_controller, parse_controller,
+        parse_daemon,
     };
 
     fn admin_document() -> serde_json::Value {
@@ -4643,10 +4680,34 @@ programs:
         .expect("valid oh-my-pi configuration");
         let omp = daemon.programs.omp.expect("oh-my-pi program");
         assert!(omp.use_llm_gateway);
-        assert_eq!(omp.api.as_deref(), Some("openai-completions"));
+        assert_eq!(omp.api, Some(OmpApi::OpenaiCompletions));
         assert_eq!(omp.model_roles["plan"], "vendor/deep");
         assert!(omp.models.contains_key("vendor/fast"));
         assert_eq!(omp.managed_config["composer"]["predictions"], false);
+    }
+
+    #[test]
+    fn omp_accepts_only_known_apis() {
+        for api in [
+            "anthropic-messages",
+            "openai-completions",
+            "openai-responses",
+            "openai-codex-responses",
+            "azure-openai-responses",
+            "bedrock-converse-stream",
+            "google-generative-ai",
+            "google-vertex",
+        ] {
+            let daemon = parse_daemon(&format!("programs:\n  omp:\n    api: {api}\n"))
+                .expect("known oh-my-pi API");
+            let parsed = daemon.programs.omp.and_then(|omp| omp.api);
+            assert_eq!(parsed.map(OmpApi::as_str), Some(api));
+        }
+        let error = parse_daemon("programs:\n  omp:\n    api: openai-completion\n")
+            .expect_err("misspelled oh-my-pi API");
+        let message = format!("{error:#}");
+        assert!(message.contains("`openai-completion`"), "{message}");
+        assert!(message.contains("`openai-completions`"), "{message}");
     }
 
     #[test]

@@ -15,7 +15,6 @@ use crate::reconcile::ReconcilePlan;
 const PROVIDER_NAME: &str = "agentdesktop";
 /// How a model role names a model of the managed provider.
 const ROLE_PREFIX: &str = "agentdesktop/";
-const DEFAULT_API: &str = "anthropic-messages";
 /// `models.yml` may hold the user's own provider API keys: a file we write
 /// is owner-only, and the dry-run report shows the action and path only. The
 /// managed provider is the policy's as a whole: a key left in it, such as
@@ -133,12 +132,7 @@ fn managed_models(
     credential_helper: &Path,
     socket: &Path,
 ) -> Value {
-    let api = config
-        .api
-        .as_deref()
-        .map(str::trim)
-        .filter(|api| !api.is_empty())
-        .unwrap_or(DEFAULT_API);
+    let api = config.api.unwrap_or_default().as_str();
     let uses_credential_helper = gateway
         .authentication
         .as_ref()
