@@ -581,6 +581,72 @@ export const SavesOneAssignedConfigurationByName: Story = {
   },
 };
 
+const undistributed: ActiveDaemonConfig = {
+  ...assigned,
+  served_revision: 6,
+  reload_error: "validate stored daemon configuration: unknown field",
+};
+
+export const RefreshesDistributionStatusAfterSaveByName: Story = {
+  args: {
+    active: undistributed,
+    onSave: fn<Save>(async () => ({ revision: 8 })),
+    onLoadLatest: fn(async () => ({
+      ...undistributed,
+      revision: 8,
+      served_revision: 7,
+      reload_error: "still loading",
+    })),
+  },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByRole("alert")).toHaveTextContent(
+      "still serving revision 6",
+    );
+    fireEvent.change(draftEditor(canvas), { target: { value: draftYaml } });
+    await reviewAndSave(canvas);
+    await expect(
+      await canvas.findByText(/still serving revision 7: still loading/),
+    ).toBeVisible();
+    await expect(draftEditor(canvas)).toHaveValue(draftYaml);
+  },
+};
+
+export const SaysWhenDistributionStatusIsUnknown: Story = {
+  args: {
+    active: undistributed,
+    onSave: fn<Save>(async () => ({ revision: 8 })),
+    onLoadLatest: fn(async () => {
+      throw new Error("offline");
+    }),
+  },
+  play: async ({ canvas }) => {
+    fireEvent.change(draftEditor(canvas), { target: { value: draftYaml } });
+    await reviewAndSave(canvas);
+    await expect(
+      await canvas.findByText(/Revision 8 was saved, but .*: offline/),
+    ).toBeVisible();
+    // Neither the save nor the repaired revision is reported as failed.
+    await expect(canvas.queryByRole("alert")).not.toBeInTheDocument();
+    await expect(canvas.getByText("Revision 8 saved")).toBeVisible();
+  },
+};
+
+export const IgnoresDistributionStatusOfAnotherRevision: Story = {
+  args: {
+    active: undistributed,
+    onSave: fn<Save>(async () => ({ revision: 8 })),
+    onLoadLatest: fn(async () => ({ ...undistributed, revision: 9 })),
+  },
+  play: async ({ args, canvas }) => {
+    fireEvent.change(draftEditor(canvas), { target: { value: draftYaml } });
+    await reviewAndSave(canvas);
+    await expect(await canvas.findByText("Revision 8 saved")).toBeVisible();
+    await waitFor(() => expect(args.onLoadLatest).toHaveBeenCalled());
+    await expect(canvas.queryByRole("alert")).not.toBeInTheDocument();
+    await expect(draftEditor(canvas)).toHaveValue(draftYaml);
+  },
+};
+
 export const AddsReordersAndRemovesConfigurations: Story = {
   args: { active: assigned, devices: assignedDevices },
   play: async ({ args, canvas }) => {
@@ -606,6 +672,9 @@ export const AddsReordersAndRemovesConfigurations: Story = {
     const added = canvas.getByRole("region", { name: "Changes to build-mac" });
     await expect(added).toHaveTextContent("added");
     await expect(added.querySelector(".removed")).toBeNull();
+    await expect(
+      canvas.getByText("New order: build-mac, sales, default"),
+    ).toBeVisible();
     await expect(
       canvas.getByRole("region", { name: "Changes to pilot" }),
     ).toHaveTextContent("removed");
@@ -651,11 +720,10 @@ export const RestoresTheAssignmentsOfARevision: Story = {
     await userEvent.click(
       canvas.getByRole("button", { name: "Review changes" }),
     );
+    // In the history's diff and in the review.
     await expect(
-      canvas.getByText(
-        "New order of the existing configurations: sales, pilot",
-      ),
-    ).toBeVisible();
+      canvas.getAllByText("New order: sales, pilot, default"),
+    ).toHaveLength(2);
     await userEvent.click(
       canvas.getByRole("button", { name: "Save configuration" }),
     );

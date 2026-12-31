@@ -240,10 +240,13 @@ pub(super) async fn daemon_config(
 
 const MAX_DAEMON_CONFIG_BYTES: usize = 256 * 1024;
 /// The most a revision may hold: its configurations and selectors together.
-/// Encoded as JSON it has to fit in a request body to stay editable.
 const MAX_DAEMON_CONFIG_SET_BYTES: usize = 1024 * 1024;
 const MAX_DAEMON_CONFIG_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DAEMON_CONFIG_MESSAGE_BYTES: usize = 1024;
+/// The most a revision may take encoded as JSON, also when it is saved one
+/// configuration at a time: the whole set has to fit in one request body to
+/// stay editable, with room for the other fields and an escaped message.
+const MAX_DAEMON_CONFIG_SET_JSON_BYTES: usize = MAX_DAEMON_CONFIG_BODY_BYTES - 16 * 1024;
 const DEFAULT_REVISION_PAGE_SIZE: u32 = 50;
 const MAX_REVISION_PAGE_SIZE: u32 = 100;
 
@@ -414,6 +417,10 @@ async fn save_daemon_config(
     if documents().any(|yaml| yaml.len() > MAX_DAEMON_CONFIG_BYTES)
         || documents().map(String::len).sum::<usize>() + selectors > MAX_DAEMON_CONFIG_SET_BYTES
     {
+        return Err(HandlerError::TooLarge);
+    }
+    let encoded = serde_json::to_vec(&(&revision.yaml, &revision.assignments))?;
+    if encoded.len() > MAX_DAEMON_CONFIG_SET_JSON_BYTES {
         return Err(HandlerError::TooLarge);
     }
     // Every configuration and selector, also the ones this save keeps: the

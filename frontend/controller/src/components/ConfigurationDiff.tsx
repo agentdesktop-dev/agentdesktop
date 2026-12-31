@@ -43,16 +43,12 @@ export function ConfigurationSetDiff({
       after: after.yaml,
     },
   ].filter((change) => change.before !== change.after);
-  // Only configurations in both sets can have changed places.
-  const order = sharedNames(after, before);
-  const reordered = sharedNames(before, after) !== order;
+  // The first match wins, so the place of an added one matters too.
+  const order = nameOrder(after);
+  const reordered = order !== nameOrder(before);
   return (
     <>
-      {reordered && (
-        <p className="config-diff-order">
-          New order of the existing configurations: {order}
-        </p>
-      )}
+      {reordered && <p className="config-diff-order">New order: {order}</p>}
       {changes.map((change) => (
         <section key={change.key} aria-label={`Changes to ${change.name}`}>
           <h4 className="config-diff-name">
@@ -73,12 +69,12 @@ function withSelector({ match, yaml }: { match: string; yaml: string }) {
   return `match: ${match}\n${yaml}`;
 }
 
-/** The names in `set` that `other` has too, in the order of `set`. */
-function sharedNames(set: ConfigurationSet, other: ConfigurationSet) {
-  return set.assignments
-    .map(({ name }) => name)
-    .filter((name) => other.assignments.some((item) => item.name === name))
-    .join(", ");
+/** The names in the order they are tried; `default` is always last. */
+function nameOrder(set: ConfigurationSet) {
+  return [
+    ...set.assignments.map(({ name }) => name || "Unnamed"),
+    DEFAULT_CONFIG,
+  ].join(", ");
 }
 
 function DiffView({ before, after }: { before: string; after: string }) {

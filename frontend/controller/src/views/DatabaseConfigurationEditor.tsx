@@ -93,6 +93,11 @@ export function DatabaseConfigurationEditor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reauthenticate, setReauthenticate] = useState(false);
+  // Why the distribution status of a saved revision is not known.
+  const [statusError, setStatusError] = useState<{
+    revision: number | null;
+    message: string;
+  } | null>(null);
   const [conflict, setConflict] = useState<ActiveDaemonConfig | null>(null);
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
   const dirty = !sameConfigurationSet(base, draftSet);
@@ -271,7 +276,16 @@ export function DatabaseConfigurationEditor({
       // The controller stores what was submitted; edits made since stay.
       setBase(submittedDraft);
       setBaseRevision(saved.revision ?? baseRevision);
-      setActiveConfig((current) => ({ ...current, ...saved }));
+      // The distribution status shown so far is that of the revision before.
+      setActiveConfig((current) => ({
+        ...current,
+        served_revision: undefined,
+        reload_error: null,
+        ...saved,
+      }));
+      setStatusError(null);
+      // A save by name does not return it.
+      if (saved.reload_error === undefined) void loadStatus(saved.revision);
       setMessage((current) => (current === submittedMessage ? "" : current));
       setReviewOpen(false);
       setConflict(null);
@@ -298,6 +312,29 @@ export function DatabaseConfigurationEditor({
       }
     } finally {
       setSaving(false);
+    }
+  }
+
+  /** Loads whether the controller distributes `revision`, just saved. */
+  async function loadStatus(revision: number | null) {
+    try {
+      const latest = await onLoadLatest();
+      // Another revision may have been saved since; its status is not ours.
+      if (latest.revision !== revision) return;
+      setActiveConfig((current) =>
+        current.revision === revision
+          ? {
+              ...current,
+              served_revision: latest.served_revision,
+              reload_error: latest.reload_error,
+            }
+          : current,
+      );
+    } catch (reason) {
+      setStatusError({
+        revision,
+        message: reason instanceof Error ? reason.message : "Request failed",
+      });
     }
   }
 
@@ -361,6 +398,14 @@ export function DatabaseConfigurationEditor({
               ? `This controller is still serving revision ${activeConfig.served_revision}: `
               : ""}
           {activeConfig.reload_error}
+        </p>
+      )}
+
+      {statusError && statusError.revision === activeConfig.revision && (
+        <p className="config-notice" role="status">
+          <CircleAlert size={14} />
+          Revision {statusError.revision} was saved, but its distribution status
+          could not be loaded: {statusError.message}
         </p>
       )}
 

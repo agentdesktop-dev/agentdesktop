@@ -128,7 +128,8 @@ export const RefreshesRolloutWithoutUnmountingEditor: Story = {
     reported = true;
     await expect(await canvas.findByText("1 applied")).toBeVisible();
     await expect(canvas.getByText("Revision 8 saved")).toBeVisible();
-    await expect(activeRequests).toBe(1);
+    // Loaded once, and once more for the distribution status after the save.
+    await expect(activeRequests).toBe(2);
     const requestsAfterRollout = deviceRequests;
     await new Promise((resolve) => setTimeout(resolve, 300));
     await expect(deviceRequests).toBe(requestsAfterRollout);

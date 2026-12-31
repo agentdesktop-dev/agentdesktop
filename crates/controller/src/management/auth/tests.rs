@@ -976,6 +976,28 @@ async fn database_mode_saves_assignments_and_single_configurations() {
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Also as JSON, where quotes take two bytes: a save by name cannot make a
+    // set that no longer fits in one request.
+    let quotes = format!("# {}\n{default}", "\"".repeat(254 * 1024));
+    let mut assignments: Vec<_> = (0..4)
+        .map(|index| json!({"name": format!("n{index}"), "match": "true", "yaml": quotes}))
+        .collect();
+    assignments[3]["yaml"] = default.into();
+    let (status, _) = call(
+        Method::PUT,
+        "",
+        json!({"base_revision": 4, "yaml": default, "assignments": assignments}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        Method::PUT,
+        "/configs/n3",
+        json!({"base_revision": 5, "yaml": quotes}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     std::fs::remove_file(path).unwrap();
 }
 

@@ -1173,7 +1173,7 @@ The management API has two ways to save:
 `daemon-config.read` on `{name}`; a save by name returns only that
 configuration too. The Configuration page saves by name when only one document
 changed, so the audit log names it. A revision holds at most 256 KiB per
-configuration and 1 MiB in total.
+configuration and 1 MiB in total, and has to fit in a 2 MiB request as JSON.
 
 Upgrade every controller replica before adding the first assignment: an older
 replica sends every device the default configuration, and drops the
