@@ -257,7 +257,7 @@ async fn load_database_daemon_config(
                 display: Some("Initial seed".to_owned()),
             };
             let _ = database
-                .insert_daemon_config_revision(0, &yaml, &author, "")
+                .insert_daemon_config_revision(0, &yaml, &[], &author, "")
                 .await?;
             database.latest_daemon_config().await?
         }
@@ -288,9 +288,9 @@ async fn load_database_daemon_config(
     let store = DaemonConfigStore::new(None);
     if let Some(revision) = latest {
         let number = revision.summary.revision;
-        match daemon_config::from_database(number, revision.yaml) {
-            Ok(config) => {
-                store.publish(config);
+        match daemon_config::from_database(revision) {
+            Ok(set) => {
+                store.publish_set(set);
             }
             Err(error) => {
                 store.record_error(&error);
@@ -330,9 +330,7 @@ pub(crate) fn spawn_database_daemon_config_poller(database: Database, store: Dae
                     .daemon_config_revision(latest)
                     .await?
                     .context("latest daemon configuration revision is missing")?;
-                let config =
-                    daemon_config::from_database(revision.summary.revision, revision.yaml)?;
-                if store.publish(config) {
+                if store.publish_set(daemon_config::from_database(revision)?) {
                     info!(
                         revision = latest,
                         "loaded daemon configuration revision from database"
@@ -467,7 +465,7 @@ mod tests {
             display: None,
         };
         database
-            .insert_daemon_config_revision(1, "fieldFromANewerController: true\n", &author, "")
+            .insert_daemon_config_revision(1, "fieldFromANewerController: true\n", &[], &author, "")
             .await
             .expect("insert revision this build cannot validate")
             .expect("revision inserted");
@@ -476,6 +474,41 @@ mod tests {
             .expect("an invalid stored revision does not stop the controller");
         assert!(degraded.current().is_none());
         assert!(degraded.reload_error().is_some());
+
+        // Another replica saves assignments: the poller serves the whole set,
+        // and keeps it when a later revision has a selector it cannot load.
+        spawn_database_daemon_config_poller(database.clone(), degraded.clone());
+        let mut assignments = vec![crate::database::StoredAssignment {
+            name: "pilot".to_owned(),
+            selector: "device.bucket < 10".to_owned(),
+            yaml: "programs: {}\n".to_owned(),
+        }];
+        let mut updates = degraded.subscribe();
+        database
+            .insert_daemon_config_revision(2, "programs: {}\n", &assignments, &author, "")
+            .await
+            .expect("insert assignments")
+            .expect("revision inserted");
+        tokio::time::timeout(Duration::from_secs(10), updates.changed())
+            .await
+            .expect("the poller loads the revision")
+            .expect("store stays open");
+        assignments[0].selector = "device.fieldFromANewerController".to_owned();
+        database
+            .insert_daemon_config_revision(3, "programs: {}\n", &assignments, &author, "")
+            .await
+            .expect("insert an unknown selector")
+            .expect("revision inserted");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while degraded.reload_error().is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the poller reports the selector");
+        let served = degraded.current_set().expect("last good set");
+        assert_eq!(served.revision(), 3);
+        assert_eq!(served.assignments()[0].name, "pilot");
 
         drop(database);
         std::fs::remove_dir_all(directory).expect("remove test directory");

@@ -1077,11 +1077,11 @@ and `TRUNCATE` on `admin_audit_events` from roles that do not need them.
 
 ### Configuration assignments
 
-A file-mode controller can send different devices different daemon
-configurations: a pilot ring before the whole fleet, one policy per team, or
+The controller can send different devices different daemon configurations: a pilot ring before the whole fleet, one policy per team, or
 an exception for one device. Each configuration is a complete document; the
-controller picks one per device and merges nothing. Point
-`daemonConfig.assignmentsPath` at a YAML file next to `daemonConfig.path`:
+controller picks one per device and merges nothing. In database mode they are
+edited on the Configuration page (see [below](#assignments-in-database-mode)).
+In file mode, point `daemonConfig.assignmentsPath` at a YAML file next to `daemonConfig.path`:
 
 ```yaml
 # controller.yaml
@@ -1158,8 +1158,34 @@ issued, from the device's last `Hello` and its current user.
 
 Widening a rollout, promoting it (the candidate becomes the stable document
 and its assignment is removed) and rolling it back (the assignment is removed)
-are all edits of these files. Assignments are not available in database mode
-yet.
+are all edits of these files, or of the draft in database mode.
+
+#### Assignments in database mode
+
+With `daemonConfig.database`, the default configuration, the named ones, their
+selectors and their order are stored together as one revision. The
+Configuration page lists them in order and edits them as one draft; a save
+validates all of them, publishes them under the next revision, and is refused
+if another revision was saved in the meantime. History shows and restores
+whole sets. `daemonConfig.database.seedPath` seeds only the default
+configuration.
+
+The management API has two ways to save:
+
+| Request | Changes | Permission checked |
+| --- | --- | --- |
+| `PUT /api/v1/daemon-config` with `base_revision`, `yaml` and `assignments` (a list of `name`, `match` and `yaml`) | Everything. Without `assignments`, those of `base_revision` are kept; `[]` removes them, `null` is refused | `daemon-config.update` on no particular resource |
+| `PUT /api/v1/daemon-config/configs/{name}` with `base_revision` and `yaml` | The document of one configuration (`default` for the default one), not its name, selector or place | `daemon-config.update` on the resource `{name}` |
+
+`GET /api/v1/daemon-config/configs/{name}` returns one configuration and checks
+`daemon-config.read` on `{name}`; a save by name returns only that
+configuration too. The Configuration page saves by name when only one document
+changed, so the audit log names it. A revision holds at most 256 KiB per
+configuration and 1 MiB in total, and has to fit in a 2 MiB request as JSON.
+
+Upgrade every controller replica before adding the first assignment: an older
+replica sends every device the default configuration, and drops the
+assignments from a revision saved through it.
 
 ### Configuration status
 

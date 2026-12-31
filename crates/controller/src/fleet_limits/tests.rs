@@ -3126,7 +3126,7 @@ mod fleet_service {
 
         use crate::{application::spawn_database_daemon_config_poller, management};
 
-        async fn save(router: Router, base: u64, yaml: &str) -> Response {
+        async fn save(router: Router, body: serde_json::Value) -> Response {
             router
                 .oneshot(
                     http::Request::builder()
@@ -3134,9 +3134,7 @@ mod fleet_service {
                         .uri("/api/v1/daemon-config")
                         .header(http::header::HOST, "127.0.0.1:8080")
                         .header("sec-fetch-site", "same-origin")
-                        .body(Body::from(
-                            json!({"base_revision": base, "yaml": yaml}).to_string(),
-                        ))
+                        .body(Body::from(body.to_string()))
                         .unwrap(),
                 )
                 .await
@@ -3196,8 +3194,14 @@ mod fleet_service {
             .into_inner();
 
         let (first, second) = tokio::join!(
-            save(writer.clone(), 0, "# first draft\nprograms: {}\n"),
-            save(writer, 0, "# second draft\nprograms: {}\n"),
+            save(
+                writer.clone(),
+                json!({"base_revision": 0, "yaml": "# first draft\nprograms: {}\n"}),
+            ),
+            save(
+                writer.clone(),
+                json!({"base_revision": 0, "yaml": "# second draft\nprograms: {}\n"}),
+            ),
         );
         let (winner, loser) = if first.status() == StatusCode::OK {
             (first, second)
@@ -3226,6 +3230,33 @@ mod fleet_service {
         assert_eq!(config.sha256, hash.to_vec());
         let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(saved["sha256"], hex);
+
+        // Assignments saved on one replica are applied by the other.
+        let assigned = "# assigned\nprograms: {}\n";
+        let response = save(
+            writer,
+            json!({
+                "base_revision": 1,
+                "yaml": saved["yaml"],
+                "assignments": [{
+                    "name": "one-device",
+                    "match": format!("device.id == '{DEVICE_ID}'"),
+                    "yaml": assigned,
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let pushed = time::timeout(Duration::from_secs(10), session.message())
+            .await
+            .expect("the daemon should receive its assigned configuration")
+            .unwrap()
+            .expect("the daemon stream should stay open");
+        let Some(Message::DaemonConfig(config)) = pushed.message else {
+            panic!("expected daemon config, got {:?}", pushed.message);
+        };
+        assert_eq!(config.revision, 2);
+        assert_eq!(config.yaml, assigned.as_bytes());
     }
 
     /// A device that reopens `Connect` past its open budget is refused, and

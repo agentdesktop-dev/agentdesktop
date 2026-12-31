@@ -39,7 +39,8 @@ use auth::{
 };
 use handlers::{
     api_not_found, audit_events, daemon_config, daemon_config_revision, daemon_config_revisions,
-    delete_device, device, devices, overview, settings, update_daemon_config, usage_report,
+    delete_device, device, devices, named_daemon_config, overview, settings, update_daemon_config,
+    update_named_daemon_config, usage_report,
 };
 
 /// Embedded UI file lookup by path, e.g. `|path| Assets::get(path).map(|file| file.data)`.
@@ -228,6 +229,10 @@ pub fn router(
         .route(
             "/api/v1/daemon-config",
             api(get(daemon_config).put(update_daemon_config)),
+        )
+        .route(
+            "/api/v1/daemon-config/configs/{name}",
+            api(get(named_daemon_config).put(update_named_daemon_config)),
         )
         .route(
             "/api/v1/daemon-config/revisions",

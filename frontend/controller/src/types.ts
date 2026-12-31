@@ -220,10 +220,29 @@ export type DaemonConfigDocument = {
   };
 };
 
+/** A named configuration and the CEL selector that assigns it to devices. */
+export type DaemonConfigAssignment = {
+  name: string;
+  match: string;
+  yaml: string;
+};
+
+export type SaveDaemonConfig = {
+  base_revision: number;
+  /** Saves only the document of this configuration, given as `yaml`. */
+  config?: string;
+  yaml: string;
+  assignments?: DaemonConfigAssignment[];
+  message?: string;
+};
+
 export type ActiveDaemonConfig = {
   controller_version?: string;
+  /** The default configuration, for devices no assignment matches. */
   config: DaemonConfigDocument | null;
   yaml: string | null;
+  /** The named configurations, in the order their selectors are tried. */
+  assignments?: DaemonConfigAssignment[];
   revision: number | null;
   sha256: string | null;
   source: "file" | "database" | null;
@@ -244,6 +263,10 @@ export type DaemonConfigAuthor = {
   display: string | null;
 };
 
+/** The new state after a save, as far as the response tells it. */
+export type SavedDaemonConfig = Pick<ActiveDaemonConfig, "revision"> &
+  Partial<ActiveDaemonConfig>;
+
 export type DaemonConfigRevisionSummary = {
   revision: number;
   sha256: string;
@@ -254,6 +277,7 @@ export type DaemonConfigRevisionSummary = {
 
 export type DaemonConfigRevision = DaemonConfigRevisionSummary & {
   yaml: string;
+  assignments?: DaemonConfigAssignment[];
 };
 
 export type DaemonConfigRevisionList = {
